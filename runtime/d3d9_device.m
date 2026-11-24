@@ -311,6 +311,8 @@ static void make_backbuffer(device *d) {
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
     d->layer.drawableSize = CGSizeMake(w, h);
+    extern void pe2_set_mode(uint32_t, int, int);
+    if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
     set_default_viewport(d);
 }
 COM(IDirect3D9, CreateDevice, 7) {

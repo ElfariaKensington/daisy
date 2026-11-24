@@ -545,6 +545,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             fprintf(stderr, " | %s", d->rt[0] == d->bb ? "BB" : "offscreen");
             if (vs) fprintf(stderr, " | vsname vs_%016llx", fnv64(vs->code, 4 * vs->ncode));
             if (ps) fprintf(stderr, " psname ps_%016llx", fnv64(ps->code, 4 * ps->ncode));
+            fprintf(stderr, " | st %u ops %u/%u/%u fn %u ref %u mask %#x wm %#x dsfmt %u atest %u/%u/%u", rs[52], rs[53], rs[54], rs[55], rs[56], rs[57], rs[58], rs[59], dsr ? dsr->fmt : 0, rs[15], rs[25], rs[24]);
             fprintf(stderr, " | sc %u [%d,%d,%d,%d] cwm %#x srgb %u", rs[174], s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3], rs[168], rs[194]);
             fprintf(stderr, " | c4 %.3g %.3g %.3g %.3g", s->vsf[4][0], s->vsf[4][1], s->vsf[4][2], s->vsf[4][3]);
             for (int ci = 5; ci <= 10; ci++) fprintf(stderr, " c%d %.3g %.3g %.3g %.3g", ci, s->vsf[ci][0], s->vsf[ci][1], s->vsf[ci][2], s->vsf[ci][3]);

@@ -88,7 +88,9 @@ COM(IDirectInput8A, EnumDevices, 5) { return 0; }
 COM(IDirectInput8A, GetDeviceStatus, 2) { return 0; }
 COM(IDirectInputDevice8A, QueryInterface, 3) { return 0x80004002; }
 COM(IDirectInputDevice8A, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
-COM(IDirectInputDevice8A, Release, 1) { didev *d = P(a[0]); if (d->kind == 2 && d->acquired) pe2_set_mouse_capture(0); return --d->ref; }
+COM(IDirectInputDevice8A, Release, 1) { didev *d = P(a[0]); uint32_t r = --d->ref;
+    if (!r && d->acquired) { d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0); }   /* only the last reference lets go of the mouse */
+    return r; }
 COM(IDirectInputDevice8A, GetCapabilities, 2) {
     uint32_t *c = P(a[1]); didev *d = P(a[0]); uint32_t sz = c[0]; memset(c + 1, 0, sz - 4);
     c[1] = 5; c[2] = d->kind == 1 ? 0x13 : 0x12; c[3] = d->kind == 2 ? 3 : 0; c[4] = d->kind == 1 ? 128 : 8; return 0;
@@ -97,7 +99,9 @@ COM(IDirectInputDevice8A, EnumObjects, 4) { return 0; }
 COM(IDirectInputDevice8A, GetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, SetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, Acquire, 1) {
-    didev *d = P(a[0]); d->acquired = 1;
+    didev *d = P(a[0]); if (d->acquired) return 1;   /* S_FALSE, no effect: pending motion must survive */
+    d->acquired = 1;
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput acquire kind %u exclusive %u\n", d->kind, d->exclusive);
     if (d->kind == 2) { if (d->exclusive && !getenv("PE2_NO_MOUSE_CAPTURE")) pe2_set_mouse_capture(1); pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0; }
     return 0;
 }
@@ -109,7 +113,7 @@ COM(IDirectInputDevice8A, GetDeviceState, 3) {
     if (d->kind == 1) { memcpy(P(a[2]), pe2_dik, a[1] < 256 ? a[1] : 256); return 0; }
     int32_t *m = P(a[2]); memset(m, 0, a[1]);
     m[0] = pe2_mouse_dx; m[1] = pe2_mouse_dy; m[2] = pe2_mouse_dz; pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0;
-    memcpy((uint8_t *)P(a[2]) + 12, pe2_mouse_btn, a[1] >= 20 ? 8 : 4);
+    for (int b = 0; b < (a[1] >= 20 ? 8 : 4); b++) { ((uint8_t *)P(a[2]))[12 + b] = pe2_mouse_btn[b] | pe2_mouse_press[b]; pe2_mouse_press[b] = 0; }
     return 0;
 }
 COM(IDirectInputDevice8A, GetDeviceData, 5) {
@@ -125,7 +129,11 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
         if (pe2_mouse_dx) { EMIT(0, (uint32_t)pe2_mouse_dx); pe2_mouse_dx = 0; }
         if (pe2_mouse_dy) { EMIT(4, (uint32_t)pe2_mouse_dy); pe2_mouse_dy = 0; }
         if (pe2_mouse_dz) { EMIT(8, (uint32_t)pe2_mouse_dz); pe2_mouse_dz = 0; }
-        for (int b = 0; b < 8; b++) if (pe2_mouse_btn[b] != d->lastbtn[b]) { EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
+        for (int b = 0; b < 8 && out && n < cap; b++) if (pe2_mouse_press[b] && !pe2_mouse_btn[b] && !d->lastbtn[b]) {
+            /* pressed and released since the last read: report the press now, the release on the next read */
+            EMIT(12 + b, 0x80); d->lastbtn[b] = 0x80; pe2_mouse_press[b] = 0;
+        } else if (pe2_mouse_btn[b] != d->lastbtn[b]) {
+            pe2_mouse_press[b] = 0; EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
     }
     *(uint32_t *)P(a[3]) = n < cap ? n : cap;
     return 0;

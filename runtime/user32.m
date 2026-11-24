@@ -9,6 +9,10 @@
 
 uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
+uint8_t pe2_mouse_press[8];          /* pressed since the last DInput read: a click shorter than one frame is not lost */
+static uint8_t g_vk_press[8];        /* the same for GetAsyncKeyState */
+static double g_rx, g_ry;            /* sub-pixel motion not yet reported */
+static double g_cx, g_cy;            /* cursor in client pixels while the system cursor is decoupled */
 int pe2_mouse_captured;
 
 typedef struct { uint32_t hwnd, wndproc, style, exstyle, userdata, cls; int w, h, visible, fs;
@@ -105,10 +109,11 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
 @end
 @implementation PE2Delegate
 - (BOOL)windowShouldClose:(NSWindow *)s { (void)s; post(self.hwnd, 0x10, 0, 0); return NO; }   /* WM_CLOSE */
-- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; post(self.hwnd, 0x1C, 1, 0); post(self.hwnd, 6, 1, 0); post(self.hwnd, 7, 0, 0); }
+- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; if (pe2_mouse_captured) { CGAssociateMouseAndMouseCursorPosition(false); [NSCursor hide]; } post(self.hwnd, 0x1C, 1, 0); post(self.hwnd, 6, 1, 0); post(self.hwnd, 7, 0, 0); }
 - (void)windowDidResignKey:(NSNotification *)n {
-    (void)n; post(self.hwnd, 8, 0, 0); post(self.hwnd, 6, 0, 0); post(self.hwnd, 0x1C, 0, 0);
-    memset(pe2_dik, 0, 256); memset(pe2_vk, 0, 256); memset(pe2_mouse_btn, 0, 8);
+    (void)n; if (pe2_mouse_captured) { CGAssociateMouseAndMouseCursorPosition(true); [NSCursor unhide]; }   /* never leave the desktop without a mouse */
+    post(self.hwnd, 8, 0, 0); post(self.hwnd, 6, 0, 0); post(self.hwnd, 0x1C, 0, 0);
+    memset(pe2_dik, 0, 256); memset(pe2_vk, 0, 256); memset(pe2_mouse_btn, 0, 8); memset(pe2_mouse_press, 0, 8); memset(g_vk_press, 0, 8);
 }
 @end
 
@@ -122,14 +127,50 @@ static void app_init(void) {
 }
 
 static uint32_t focus_hwnd(void) { for (uint32_t i = 0; i < g_nw; i++) if (g_w[i].hwnd && g_w[i].win.isKeyWindow) return g_w[i].hwnd; return g_nw ? g_w[0].hwnd : 0; }
+/* A fullscreen game runs in its own display mode (800x600, say) that the layer scales and letterboxes onto the screen;
+   everything the game sees must be in mode pixels. A windowed view has scale 1 and no bars. */
+static double view_scale(wnd *w) {
+    NSSize v = w->view.bounds.size;
+    double s = fmin(v.width / w->w, v.height / w->h);
+    return s > 0 ? s : 1;
+}
+static void view_to_client(wnd *w, double vx, double vy, double *x, double *y) {   /* vy measured from the top */
+    NSSize v = w->view.bounds.size; double s = w->fs ? view_scale(w) : 1;
+    double ox = w->fs ? (v.width - w->w * s) / 2 : 0, oy = w->fs ? (v.height - w->h * s) / 2 : 0;
+    *x = (vx - ox) / s; *y = (vy - oy) / s;
+    if (w->fs) { *x = fmax(0, fmin(w->w - 1, *x)); *y = fmax(0, fmin(w->h - 1, *y)); }
+}
+/* the display mode a fullscreen D3D device set */
+void pe2_set_mode(uint32_t h, int mw, int mh) { wnd *w = W(h); if (w && w->fs && mw > 0 && mh > 0) { w->w = mw; w->h = mh; } }
+static NSSize mode_size(void) {
+    for (uint32_t i = 0; i < g_nw; i++) if (g_w[i].hwnd && g_w[i].fs) return NSMakeSize(g_w[i].w, g_w[i].h);
+    return NSScreen.mainScreen.frame.size;
+}
+static void mouse_moved(wnd *w, double dx, double dy) {
+    g_rx += dx; g_ry += dy;
+    int32_t ix = (int32_t)g_rx, iy = (int32_t)g_ry; g_rx -= ix; g_ry -= iy;
+    pe2_mouse_dx += ix; pe2_mouse_dy += iy;
+    if (w && pe2_mouse_captured) {
+        double s = w->fs ? view_scale(w) : 1;
+        g_cx = fmax(0, fmin(w->w - 1, g_cx + dx / s)); g_cy = fmax(0, fmin(w->h - 1, g_cy + dy / s));
+    }
+}
+static uint32_t mk_flags(void) { return (pe2_mouse_btn[0] ? 1 : 0) | (pe2_mouse_btn[1] ? 2 : 0) | (pe2_mouse_btn[2] ? 16 : 0); }
 static void client_point(wnd *w, NSEvent *e, int32_t *x, int32_t *y) {
-    NSPoint p = [w->view convertPoint:e.locationInWindow fromView:nil];
-    *x = (int32_t)p.x; *y = (int32_t)(w->h - p.y);
+    double cx, cy;
+    if (pe2_mouse_captured) { cx = g_cx; cy = g_cy; }       /* the system cursor is frozen: use the integrated one */
+    else {
+        NSPoint p = [w->view convertPoint:e.locationInWindow fromView:nil];
+        view_to_client(w, p.x, w->view.bounds.size.height - p.y, &cx, &cy);
+        g_cx = cx; g_cy = cy;
+    }
+    *x = (int32_t)cx; *y = (int32_t)cy;
 }
 
 void pe2_set_mouse_capture(int on) {
     if (on == pe2_mouse_captured) return;
     pe2_mouse_captured = on;
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: mouse capture %d\n", on);
     CGAssociateMouseAndMouseCursorPosition(on ? false : true);
     if (on) [NSCursor hide]; else [NSCursor unhide];
 }
@@ -156,20 +197,21 @@ void pe2_pump_events(void) {
                 continue;
             }
             case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
-                pe2_mouse_dx += (int32_t)e.deltaX; pe2_mouse_dy += (int32_t)e.deltaY;
-                if (w) { client_point(w, e, &x, &y); post(h, 0x200, 0, (uint16_t)x | (uint32_t)(uint16_t)y << 16); }
+                mouse_moved(w, e.deltaX, e.deltaY);
+                if (w) { client_point(w, e, &x, &y); post(h, 0x200, mk_flags(), (uint16_t)x | (uint32_t)(uint16_t)y << 16); }
                 break;
             case NSEventTypeLeftMouseDown: case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseDown: case NSEventTypeRightMouseUp:
             case NSEventTypeOtherMouseDown: case NSEventTypeOtherMouseUp: {
                 int down = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown;
                 int b = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp ? 0 :
                         e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseUp ? 1 : (int)(e.buttonNumber > 7 ? 7 : e.buttonNumber);
-                pe2_mouse_btn[b] = down ? 0x80 : 0;
-                uint8_t vk = b == 0 ? 1 : b == 1 ? 2 : 4; pe2_vk[vk] = down ? 0x80 : 0;
+                pe2_mouse_btn[b] = down ? 0x80 : 0; if (down) pe2_mouse_press[b] = 0x80;
+                uint8_t vk = b == 0 ? 1 : b == 1 ? 2 : 4; pe2_vk[vk] = down ? 0x80 : 0; if (down) g_vk_press[vk] = 1;
                 if (w) {
                     client_point(w, e, &x, &y);
                     uint32_t m = b == 0 ? (down ? 0x201 : 0x202) : b == 1 ? (down ? 0x204 : 0x205) : (down ? 0x207 : 0x208);
-                    post(h, m, 0, (uint16_t)x | (uint32_t)(uint16_t)y << 16);
+                    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: button %d %s at client (%d,%d) captured %d mode %dx%d\n", b, down ? "down" : "up", x, y, pe2_mouse_captured, w->w, w->h);
+                    post(h, m, mk_flags(), (uint16_t)x | (uint32_t)(uint16_t)y << 16);
                 }
                 break;
             }
@@ -273,6 +315,7 @@ NATIVE(user32, GetClientRect, 2) { wnd *w = W(a[0]); int32_t *r = P(a[1]); r[0] 
 NATIVE(user32, GetWindowRect, 2) {
     wnd *w = W(a[0]); int32_t *r = P(a[1]);
     if (!w) { r[0] = r[1] = 0; NSRect s = NSScreen.mainScreen.frame; r[2] = s.size.width; r[3] = s.size.height; return 1; }
+    if (w->fs) { r[0] = r[1] = 0; r[2] = w->w; r[3] = w->h; return 1; }
     NSRect f = w->win.frame, s = NSScreen.mainScreen.frame;
     r[0] = f.origin.x; r[1] = s.size.height - (f.origin.y + f.size.height); r[2] = r[0] + f.size.width; r[3] = r[1] + f.size.height; return 1;
 }
@@ -283,12 +326,12 @@ NATIVE(user32, GetWindowInfo, 2) {
     return 1;
 }
 NATIVE(user32, ClientToScreen, 2) {
-    wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w) return 1;
+    wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w || w->fs) return 1;
     NSRect c = [w->win contentRectForFrameRect:w->win.frame], s = NSScreen.mainScreen.frame;
     p[0] += c.origin.x; p[1] += s.size.height - (c.origin.y + c.size.height); return 1;
 }
 NATIVE(user32, ScreenToClient, 2) {
-    wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w) return 1;
+    wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w || w->fs) return 1;
     NSRect c = [w->win contentRectForFrameRect:w->win.frame], s = NSScreen.mainScreen.frame;
     p[0] -= c.origin.x; p[1] -= s.size.height - (c.origin.y + c.size.height); return 1;
 }
@@ -297,10 +340,24 @@ int pe2_autoclick_pos(int32_t *x, int32_t *y);
 NATIVE(user32, GetCursorPos, 1) {
     int32_t *p = P(a[0]);
     if (pe2_autoclick_pos(&p[0], &p[1])) { uint32_t b[2] = {focus_hwnd(), a[0]}; n_user32_ClientToScreen(b); return 1; }
+    wnd *fw = W(focus_hwnd());
+    if (fw && fw->fs) {
+        double x = g_cx, y = g_cy;
+        if (!pe2_mouse_captured) { NSPoint m = NSEvent.mouseLocation; NSRect f = fw->win.frame; view_to_client(fw, m.x - f.origin.x, f.origin.y + f.size.height - m.y, &x, &y); }
+        p[0] = (int32_t)x; p[1] = (int32_t)y; return 1;
+    }
     NSPoint m = NSEvent.mouseLocation; NSRect s = NSScreen.mainScreen.frame;
     p[0] = m.x; p[1] = s.size.height - m.y; return 1;
 }
-NATIVE(user32, SetCursorPos, 2) { CGWarpMouseCursorPosition(CGPointMake((int32_t)a[0], (int32_t)a[1])); return 1; }
+NATIVE(user32, SetCursorPos, 2) {
+    wnd *fw = W(focus_hwnd());
+    if (fw && fw->fs) {
+        g_cx = (int32_t)a[0]; g_cy = (int32_t)a[1];
+        NSSize v = fw->view.bounds.size; double s = view_scale(fw);
+        CGWarpMouseCursorPosition(CGPointMake((v.width - fw->w * s) / 2 + g_cx * s, (v.height - fw->h * s) / 2 + g_cy * s));
+        return 1;
+    }
+    CGWarpMouseCursorPosition(CGPointMake((int32_t)a[0], (int32_t)a[1])); return 1; }
 static uint32_t g_wl_user;
 NATIVE(user32, GetWindowLongA, 2) {
     wnd *w = W(a[0]); if (!w) return 0;
@@ -369,7 +426,7 @@ NATIVE(user32, GetTopWindow, 1) { return focus_hwnd(); }
 NATIVE(user32, GetWindow, 2) { return 0; }
 NATIVE(user32, GetWindowThreadProcessId, 2) { if (a[1]) *(uint32_t *)P(a[1]) = getpid(); return 1; }
 NATIVE(user32, GetSystemMetrics, 1) {
-    NSRect s = NSScreen.mainScreen.frame;
+    NSRect s = {.size = mode_size()};
     switch (a[0]) { case 0: case 16: case 78: return s.size.width; case 1: case 17: case 79: return s.size.height; case 4: return 22; case 5: case 6: return 1; case 7: case 8: return 3; case 32: case 33: return 4; case 43: return 3; default: return 0; }
 }
 NATIVE(user32, SystemParametersInfoA, 4) { if (a[2]) memset(P(a[2]), 0, 4); return 1; }
@@ -401,7 +458,10 @@ NATIVE(user32, ShowCursor, 1) {
     if (was && !now) [NSCursor hide]; else if (!was && now) [NSCursor unhide];
     return (uint32_t)g_cursor_count;
 }
-NATIVE(user32, GetAsyncKeyState, 1) { return pe2_vk[a[0] & 0xff] ? 0x8000 : 0; }
+NATIVE(user32, GetAsyncKeyState, 1) {
+    uint32_t k = a[0] & 0xff; int hit = k < 8 && g_vk_press[k]; if (k < 8) g_vk_press[k] = 0;
+    return (pe2_vk[k] || hit ? 0x8000 : 0) | (hit ? 1 : 0);
+}
 NATIVE(user32, GetKeyState, 1) { return pe2_vk[a[0] & 0xff] ? 0xff80 : 0; }
 NATIVE(user32, GetKeyboardState, 1) { memcpy(P(a[0]), pe2_vk, 256); return 1; }
 NATIVE(user32, GetKeyboardLayout, 1) { return 0x04090409; }
@@ -441,6 +501,28 @@ void pe2_autoclick_frame(uint64_t f) {
         while (s && *s && nev < 32) { if (sscanf(s, "%d,%d,%llu", &ev[nev].x, &ev[nev].y, &ev[nev].at) == 3) nev++; s = strchr(s, ';'); if (s) s++; }
     }
     uint32_t h = focus_hwnd();
+    /* PE2_AUTOCLICK_EV=1: go through the real NSEvent path instead, exactly as a user's mouse does, with a click
+       whose press and release land in the same pump. */
+    static int evmode = -1; if (evmode < 0) evmode = getenv("PE2_AUTOCLICK_EV") != 0;
+    if (evmode) {
+        wnd *w = W(h); if (!w) return;
+        double s = view_scale(w); NSSize v = w->view.bounds.size; if (!w->fs) s = 1;
+        for (int i = 0; i < nev; i++) {
+            int64_t d = (int64_t)f - (int64_t)ev[i].at;
+            if (d != 0 && d != 3 && d != 20) continue;
+            CGPoint pt = CGPointMake((v.width - w->w * s) / 2 + ev[i].x * s, (v.height - w->h * s) / 2 + ev[i].y * s);
+            CGEventType seq[2] = {d == 20 ? kCGEventLeftMouseDown : kCGEventMouseMoved, kCGEventLeftMouseUp};
+            for (int k = 0; k < (d == 20 ? 2 : 1); k++) {
+                CGEventRef ce = CGEventCreateMouseEvent(NULL, seq[k], pt, kCGMouseButtonLeft);
+                if (d != 20) {
+                    CGEventSetDoubleValueField(ce, kCGMouseEventDeltaX, d == 0 ? -8000 : ev[i].x * (pe2_mouse_captured ? s : 1));
+                    CGEventSetDoubleValueField(ce, kCGMouseEventDeltaY, d == 0 ? -8000 : ev[i].y * (pe2_mouse_captured ? s : 1));
+                }
+                [NSApp postEvent:[NSEvent eventWithCGEvent:ce] atStart:NO]; CFRelease(ce);
+            }
+        }
+        return;
+    }
     for (int i = 0; i < nev; i++) {
         int64_t d = (int64_t)f - (int64_t)ev[i].at;
         if (d == 0) { pe2_mouse_dx -= 4000; pe2_mouse_dy -= 4000; }

@@ -423,7 +423,12 @@ void pe2_init(int argc, char **argv) {
     g_peb = pages_alloc(0x1000);
     pe2_teb = pe2_new_teb(8u << 20);
     const char *root = getenv("PE2_ROOT");
-    char *exe_dir = strdup(argv[0]); char *sl = strrchr(exe_dir, '/');
+    /* the real path of the executable: a Desktop alias or symlink to the app must still find the game next to it */
+    char exe_real[4096]; uint32_t esz = sizeof exe_real; char exe_raw[4096];
+    extern int _NSGetExecutablePath(char *, uint32_t *);
+    const char *exe_path = argv[0];
+    if (_NSGetExecutablePath(exe_raw, &esz) == 0 && realpath(exe_raw, exe_real)) exe_path = exe_real;
+    char *exe_dir = strdup(exe_path); char *sl = strrchr(exe_dir, '/');
     if (sl) *sl = 0; else strcpy(exe_dir, ".");
     /* inside an app bundle the game folder sits next to the .app: X.app/Contents/MacOS/exe -> dir of X.app */
     size_t el = strlen(exe_dir);

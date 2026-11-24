@@ -11,7 +11,7 @@ uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
 int pe2_mouse_captured;
 
-typedef struct { uint32_t hwnd, wndproc, style, exstyle, userdata, cls; int w, h, visible;
+typedef struct { uint32_t hwnd, wndproc, style, exstyle, userdata, cls; int w, h, visible, fs;
                  NSWindow *win; NSView *view; CAMetalLayer *layer; } wnd;
 static wnd g_w[64]; static uint32_t g_nw;
 #define HWND_BASE 0x00010010u
@@ -90,6 +90,14 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)keyDown:(NSEvent *)e { (void)e; }      /* handled in the pump; this stops the system beep */
 - (void)keyUp:(NSEvent *)e { (void)e; }
+@end
+
+/* borderless windows cannot take keyboard focus unless they say so */
+@interface PE2Window : NSWindow
+@end
+@implementation PE2Window
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
 @end
 
 @interface PE2Delegate : NSObject <NSWindowDelegate>
@@ -204,17 +212,30 @@ NATIVE(user32, CreateWindowExA, 12) {
     if (cw > 4096) cw = 800; if (ch > 4096) ch = 600;
     w->w = cw; w->h = ch;
     NSRect r = NSMakeRect(100, 100, cw, ch);
-    w->win = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-                                           backing:NSBackingStoreBuffered defer:NO];
+    NSRect scr = NSScreen.mainScreen.frame;
+    /* a popup with no caption as large as the screen is a game's fullscreen window: borderless, covering the screen,
+       menu bar and Dock hidden; the 4:3 back buffer is letterboxed by the layer */
+    int fullscreen = (a[3] & 0x80000000u) && !(a[3] & 0x00C00000u) && cw >= scr.size.width * 0.9 && !getenv("PE2_WINDOWED");
+    if (fullscreen) {
+        r = scr;
+        w->win = [[PE2Window alloc] initWithContentRect:r styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        w->win.level = NSMainMenuWindowLevel + 1;
+        [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+    } else
+        w->win = [[PE2Window alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+                                               backing:NSBackingStoreBuffered defer:NO];
     w->view = [[PE2View alloc] initWithFrame:NSMakeRect(0, 0, cw, ch)];
     w->view.wantsLayer = YES;
     w->win.contentView = w->view;
     w->layer = (CAMetalLayer *)w->view.layer;
     w->layer.drawableSize = CGSizeMake(cw, ch);
+    w->layer.contentsGravity = kCAGravityResizeAspect;
+    w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
     w->win.title = [NSString stringWithUTF8String:a[2] ? (char *)P(a[2]) : "Battlefield 2"];
     w->win.acceptsMouseMovedEvents = YES;
     PE2Delegate *d = [PE2Delegate new]; d.hwnd = w->hwnd; w->win.delegate = d;
-    [w->win center];
+    w->fs = fullscreen;
+    if (!fullscreen) [w->win center];
     if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: CreateWindowEx %s %dx%d style %#x -> %#x\n", cn, cw, ch, a[3], w->hwnd);
     /* WM_NCCREATE / WM_CREATE get a CREATESTRUCTA */
     uint32_t *cs = lo_alloc(48, 1);
@@ -236,7 +257,7 @@ NATIVE(user32, UpdateWindow, 1) { return 1; }
 NATIVE(user32, IsWindowVisible, 1) { wnd *w = W(a[0]); return w && w->visible; }
 NATIVE(user32, SetWindowPos, 7) {
     wnd *w = W(a[0]); if (!w) return 0;
-    if (!(a[6] & 1) && (int32_t)a[4] > 0 && (int32_t)a[5] > 0) {     /* SWP_NOSIZE not set */
+    if (!w->fs && !(a[6] & 1) && (int32_t)a[4] > 0 && (int32_t)a[5] > 0) {     /* SWP_NOSIZE not set; fullscreen stays */
         NSRect cr = [w->win contentRectForFrameRect:w->win.frame];
         int nw = a[4], nh = a[5];
         if (!(w->style & 0x00C00000)) { cr.size = NSMakeSize(nw, nh); }   /* popup: size is the client size */

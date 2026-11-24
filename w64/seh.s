@@ -60,3 +60,14 @@ _w64_longjmp:        # rcx = buffer, edx = value
     movdqu 96(%rcx),%xmm6; movdqu 112(%rcx),%xmm7; movdqu 128(%rcx),%xmm8; movdqu 144(%rcx),%xmm9; movdqu 160(%rcx),%xmm10
     movdqu 176(%rcx),%xmm11; movdqu 192(%rcx),%xmm12; movdqu 208(%rcx),%xmm13; movdqu 224(%rcx),%xmm14; movdqu 240(%rcx),%xmm15
     movq 80(%rcx),%rdx; movq 16(%rcx),%rsp; jmp *%rdx
+.p2align 4
+.globl _w64_missing_tab
+_w64_missing_tab:
+.set idx, 0
+.rept 4096
+    movl $idx,%edi
+    jmp 1f
+    .p2align 4
+    .set idx, idx+1
+.endr
+1:  andq $-16,%rsp; call _w64_missing

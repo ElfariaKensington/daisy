@@ -1,6 +1,6 @@
 #!/bin/bash
 cd "$(dirname "$0")/../.."; B=build/dx; mkdir -p $B; PY=".venv/bin/python -I"; D=~/Work/pe2mac-data/z64
-$PY pe2mac/pe64.py build $D/py/vcruntime140.dll vcrt $B/vcrt --base 0x200000000 && $PY pe2mac/pe64.py build $D/dxc/d3dcompiler_47.dll dxc $B/dxc --base 0x240000000 || exit 1
+$PY pe2mac/pe64.py build $D/py/vcruntime140.dll vcrt $B/vcrt --base 0x200000000 && $PY pe2mac/pe64.py build $D/dxc/d3dcompiler_47.dll dxc $B/dxc --base 0x240000000 --tables-ok || exit 1
 sed -i '' "s|$B/||" $B/*.s; R=pe2mac-run/dx; ssh daisy-host "mkdir -p $R/w64 $R/tests/d3d11 $R/out"; rsync -a $B/*.s $B/*.bin $B/*.flags daisy-host:$R/; rsync -a w64/ daisy-host:$R/w64/; rsync -a tests/d3d11/ daisy-host:$R/tests/d3d11/
 ssh daisy-host bash -s <<'X'
 cd pe2mac-run/dx; clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -o compile tests/d3d11/compile.c w64/*.c w64/*.s vcrt.s dxc.s $(cat vcrt.flags dxc.flags) || exit 1

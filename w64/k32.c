@@ -14,6 +14,7 @@
 #include <sys/time.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 extern const w64_mod *w64_main;
 void *w64_module(const char *), *w64_proc(void *, const char *);
 #define K(nm, ret, ...) W64(KERNEL32, nm, ret, __VA_ARGS__)
@@ -97,7 +98,7 @@ K(GetProcessHeap, void *, void) { return (void *)0x7000; }
 K(HeapCreate, void *, uint32_t f, uint64_t a, uint64_t b) { return (void *)0x7010; }
 K(HeapDestroy, int, void *h) { return 1; }
 K(HeapAlloc, void *, void *h, uint32_t f, uint64_t n) { return f & 8 ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
-K(HeapReAlloc, void *, void *h, uint32_t f, void *p, uint64_t n) { return realloc(p, n); }
+K(HeapReAlloc, void *, void *h, uint32_t f, void *p, uint64_t n) { size_t old = malloc_size(p); if (f & 0x10) return n <= old ? p : 0; uint8_t *q = realloc(p, n ? n : 1); if (q && (f & 8) && n > old) memset(q + old, 0, n - old); return q; }
 K(HeapFree, int, void *h, uint32_t f, void *p) { free(p); return 1; }
 K(LocalAlloc, void *, uint32_t f, uint64_t n) { return f & 0x40 ? calloc(1, n) : malloc(n); }
 K(LocalFree, void *, void *p) { free(p); return 0; }
@@ -106,13 +107,14 @@ static struct { uint64_t a, n; } g_va[4096]; static pthread_mutex_t g_vam = PTHR
 static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PROT_EXEC; default: return -1; } }
 K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     int pr = prot(p); if (pr < 0) { fprintf(stderr, "w64: VirtualAlloc writable+executable (run-time code) not supported\n"); err(87); return 0; }
+    if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     n = ((a & 4095) + n + 4095) & ~4095ull; a &= ~4095ull; pthread_mutex_lock(&g_vam); void *r = 0;
     for (int i = 0; a && i < 4096; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if ((t & 0x1000) && mprotect((void *)a, n, pr) == 0) r = (void *)a; pthread_mutex_unlock(&g_vam); return r; }
     if (a) { uint64_t w = a; r = mmap((void *)w, n, t & 0x1000 ? pr : PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); if (r != (void *)w) { if (r != MAP_FAILED) munmap(r, n); r = 0; } }
     else { uint8_t *m = mmap(0, n + 0x10000, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m != MAP_FAILED) { uint64_t b = ((uint64_t)m + 0xffff) & ~0xffffull; if (b > (uint64_t)m) munmap(m, b - (uint64_t)m); uint64_t e = (uint64_t)m + n + 0x10000; if (e > b + n) munmap((void *)(b + n), e - b - n); if (t & 0x1000) mprotect((void *)b, n, pr); r = (void *)b; } }
     if (r) { int i = 0; while (i < 4096 && g_va[i].n) i++; if (i < 4096) { g_va[i].a = (uint64_t)r; g_va[i].n = n; } } else err(8);
     pthread_mutex_unlock(&g_vam); return r; }
-K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < 4096; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else { mmap((void *)a, n, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0); } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
+K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < 4096; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } if (mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
 K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = getenv(n); if (!v) { err(203); return 0; } return snprintf(b, c, "%s", v); }
 K(OutputDebugStringA, void, const char *s) { fprintf(stderr, "%s", s); }
@@ -122,18 +124,19 @@ W64(advapi32, RegOpenKeyExA, int, void *k, const char *s, uint32_t o, uint32_t a
 W64(advapi32, RegOpenKeyExW, int, void *k, const void *s, uint32_t o, uint32_t a, void **h) { return 2; }
 W64(advapi32, RegCloseKey, int, void *k) { return 0; }
 K(GetFullPathNameA, uint32_t, const char *n, uint32_t c, char *b, char **fp) { char t[1024]; int k = snprintf(t, 1024, n[0] && n[1] == ':' ? "%s" : "C:\\daisy\\%s", n); for (char *q = t; *q; q++) if (*q == '/') *q = '\\'; if (!b || c <= (uint32_t)k) return k + 1; strcpy(b, t); if (fp) { char *r = strrchr(b, '\\'); *fp = r ? r + 1 : b; } return k; }
-K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
+K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; if (c < n) { err(122); return 0; } for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
 K(GetFileAttributesW, uint32_t, const uint16_t *n) { err(2); return 0xffffffff; }
 /* files: C:\daisy is the program's folder (W64_ROOT, default the current directory); handles are 0x100 + descriptor */
-static void hpath(const char *w, char *o, int n) { const char *r = getenv("W64_ROOT"); if (!strncmp(w, "\\\\?\\", 4)) w += 4; if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; }
+static int hpath(const char *w, char *o, int n) { const char *r = getenv("W64_ROOT"); int k; if (!strncmp(w, "\\\\?\\", 4)) w += 4; if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) k = snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else k = snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); if (k < 0 || k >= n) { err(206); return 0; } for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; return 1; }
+static int wide(const uint16_t *w, char *o, int n) { if (!w || !w_KERNEL32_WideCharToMultiByte(65001, 0, w, -1, (uint8_t *)o, n, 0, 0)) { err(206); return 0; } return 1; }
 static void herr(void) { err(errno == ENOENT ? 2 : errno == EACCES ? 5 : errno == EEXIST ? 80 : errno == ENOTDIR ? 3 : 31); }
 static uint64_t cfile(const char *w, uint32_t acc, uint32_t disp) {
-    char p[1024]; hpath(w, p, 1024); int fl = (acc & 0x40000000) || (acc & 2) ? ((acc & 0x80000000) || (acc & 1) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    char p[1024]; if (!hpath(w, p, 1024)) return ~0ull; int fl = (acc & 0x40000000) || (acc & 2) ? ((acc & 0x80000000) || (acc & 1) ? O_RDWR : O_WRONLY) : O_RDONLY;
     if (acc & 0x10000000) fl = O_RDWR;
     int had = access(p, F_OK) == 0; if (disp == 1) fl |= O_CREAT | O_EXCL; else if (disp == 2) fl |= O_CREAT | O_TRUNC; else if (disp == 4) fl |= O_CREAT; else if (disp == 5) fl |= O_TRUNC;
     int d = open(p, fl, 0644); if (d < 0) { herr(); return ~0ull; } err(had && (disp == 2 || disp == 4) ? 183 : 0); return 0x100 + d; }
 K(CreateFileA, uint64_t, const char *n, uint32_t acc, uint32_t sh, void *sa, uint32_t disp, uint32_t fl, void *t) { return cfile(n, acc, disp); }
-K(CreateFileW, uint64_t, const uint16_t *n, uint32_t acc, uint32_t sh, void *sa, uint32_t disp, uint32_t fl, void *t) { char b[1024]; w_KERNEL32_WideCharToMultiByte(65001, 0, n, -1, (uint8_t *)b, 1024, 0, 0); return cfile(b, acc, disp); }
+K(CreateFileW, uint64_t, const uint16_t *n, uint32_t acc, uint32_t sh, void *sa, uint32_t disp, uint32_t fl, void *t) { char b[1024]; if (!wide(n, b, 1024)) return ~0ull; return cfile(b, acc, disp); }
 #define FD(h) ((int)(h) - 0x100)
 K(ReadFile, int, uint64_t h, void *b, uint32_t n, uint32_t *got, uint64_t *ov) { ssize_t r = ov ? pread(FD(h), b, n, ov[2]) : read(FD(h), b, n); if (got) *got = r < 0 ? 0 : (uint32_t)r; if (r < 0) { herr(); return 0; } if (ov) { ov[0] = 0; ov[1] = r; if (!r && n) { err(38); return 0; } } return 1; }
 K(WriteFile, int, uint64_t h, const void *b, uint32_t n, uint32_t *got, uint64_t *ov) { ssize_t r = ov ? pwrite(FD(h), b, n, ov[2]) : write(FD(h), b, n); if (got) *got = r < 0 ? 0 : (uint32_t)r; if (r < 0) { herr(); return 0; } return 1; }
@@ -141,7 +144,7 @@ K(GetFileSizeEx, int, uint64_t h, int64_t *o) { struct stat s; if (fstat(FD(h), 
 K(GetFileSize, uint32_t, uint64_t h, uint32_t *hi) { struct stat s; if (fstat(FD(h), &s)) { herr(); return ~0u; } if (hi) *hi = (uint32_t)(s.st_size >> 32); err(0); return (uint32_t)s.st_size; }
 K(SetFilePointer, uint32_t, uint64_t h, int32_t lo, int32_t *hi, uint32_t m) { int64_t o = hi ? (int64_t)*hi << 32 | (uint32_t)lo : lo; off_t r = lseek(FD(h), o, m); if (r < 0) { err(131); return ~0u; } if (hi) *hi = (int32_t)(r >> 32); err(0); return (uint32_t)r; }
 K(SetFilePointerEx, int, uint64_t h, int64_t o, int64_t *n, uint32_t m) { off_t r = lseek(FD(h), o, m); if (r < 0) { err(131); return 0; } if (n) *n = r; return 1; }
-K(DeleteFileW, int, const uint16_t *n) { char b[1024], p[1024]; w_KERNEL32_WideCharToMultiByte(65001, 0, n, -1, (uint8_t *)b, 1024, 0, 0); hpath(b, p, 1024); if (unlink(p)) { herr(); return 0; } return 1; }
+K(DeleteFileW, int, const uint16_t *n) { char b[1024], p[1024]; if (!wide(n, b, 1024) || !hpath(b, p, 1024)) return 0; if (unlink(p)) { herr(); return 0; } return 1; }
 typedef struct { int kind, fd; uint64_t size; uint32_t prot; } mapobj;
 static uint64_t cmap(uint64_t h, uint32_t p, uint64_t n) { mapobj *o = calloc(1, sizeof *o); o->kind = 5; o->prot = p & 0xff; if (h == ~0ull) { char t[] = "/tmp/w64mapXXXXXX"; o->fd = mkstemp(t); unlink(t); if (ftruncate(o->fd, n)) { close(o->fd); free(o); err(8); return 0; } } else { struct stat s; o->fd = dup(FD(h)); fstat(o->fd, &s); if (!n) n = s.st_size; else if (n > (uint64_t)s.st_size && p == 4 && ftruncate(o->fd, n)) { herr(); return 0; } if (!n) { close(o->fd); free(o); err(1006); return 0; } } o->size = n; err(0); return (uint64_t)o; }
 K(CreateFileMappingA, uint64_t, uint64_t h, void *sa, uint32_t p, uint32_t hi, uint32_t lo, const void *n) { return cmap(h, p, (uint64_t)hi << 32 | lo); }

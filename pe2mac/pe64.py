@@ -71,6 +71,7 @@ class PE64:
                         if ins is None or ins.id == 0: break
                         seen.add(pc); mn = ins.mnemonic
                         if mn[0] == 'j' and ins.op_str.startswith('0x'): work.append(int(ins.op_str, 16))
+                        if mn == 'jmp' and not ins.op_str.startswith('0x'): s.indirect = getattr(s, 'indirect', 0) + 1
                         if mn in ('jmp', 'ret', 'int3', 'ud2'): break
                         pc += ins.size
                 for x in here:
@@ -82,7 +83,7 @@ class PE64:
                 q = t[k+1:k+9]; rex = q[0] if len(q) == 8 and 0x40 <= q[0] < 0x50 else 0; q = q[1:] if rex else q[:7]
                 if len(q) < 7 or q[0] != 0x8b or q[1] & 0xc7 != 4 or q[2] != 0x25: continue
                 disp = struct.unpack('<I', q[3:7])[0]
-                if disp > 0x1800 or disp & 3 or va + k in good: continue
+                if disp > 0x1800 or disp & 3 or va + k in good: continue   # other gs forms in unlisted leaf code are not seen: OPEN
                 r = (q[1] >> 3) | ((rex & 4) << 1); w = 8 if rex & 8 else 4
                 if infn[va+k]: bad[va+k] = 'hidden from the decoder'
                 else: good[va+k] = (9 if rex else 8, (R64 if w == 8 else R32)[r], w, disp)
@@ -103,7 +104,7 @@ def thunk(reg, size, disp, at, slot, back):
     c += b'\xe9' + struct.pack('<i', back - (at + len(c) + 5))
     return bytes(c)
 
-def build(path, pfx, out, base=None, nogs=False):
+def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
     p = PE64(path)
     if not p.is64 or p.machine != 0x8664: raise SystemExit(f'{path}: not a 64-bit x86 program')
     base = base or p.base; delta = base - p.base; nrel = 0
@@ -120,6 +121,9 @@ def build(path, pfx, out, base=None, nogs=False):
             r += sz
     good, bad = p.gs_sites()
     if bad and not nogs: raise SystemExit(f'{path}: {len(bad)} gs accesses not handled, e.g. ' + '; '.join(f'{a:#x} {t}' for a, t in list(bad.items())[:4]))
+    # functions with jump tables cannot be fully walked: dropping a refusal there is a judgement the person building makes
+    if getattr(p, 'tables', 0) and getattr(p, 'indirect', 0) and not tables_ok: raise SystemExit(f'{path}: {p.tables} gs-looking byte runs sit in functions with jump tables; check them, then pass --tables-ok')
+    if getattr(p, 'tables', 0): print(f'  note: {p.tables} gs-looking byte runs taken as jump-table data')
     tr = len(p.img); slot, code = tr, bytearray(16); cs = tr + 0x1000
     tc = bytearray()
     for a, (sz, reg, w, disp) in sorted(good.items()):
@@ -176,5 +180,5 @@ if __name__ == '__main__':
     a = sys.argv[1:]
     if a[:1] == ['inspect']: [inspect(x) for x in a[1:]]
     elif a[:1] == ['build']:
-        build(a[1], a[2], a[3], int(a[a.index('--base')+1], 0) if '--base' in a else None, '--no-gs' in a)
+        build(a[1], a[2], a[3], int(a[a.index('--base')+1], 0) if '--base' in a else None, '--no-gs' in a, '--tables-ok' in a)
     else: raise SystemExit(__doc__)

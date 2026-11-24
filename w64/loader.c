@@ -50,17 +50,10 @@ void *w64_export(const w64_mod *m, const char *name) {
     for (uint32_t i = 0; i < d[6]; i++) if (!strcmp(AT(m, nm[i], char), name)) return AT(m, fn[od[i]], void);
     return 0;
 }
-/* a missing function stops with its name when it is called, never silently */
-static __thread const char *unused_;
-static void missing(const char *what) { (void)unused_; fprintf(stderr, "w64: MISSING %s called\n", what); fflush(stderr); _exit(70); }
-static void *missing_stub(const char *what) {
-    static uint8_t *pg; static int used; if (!pg || used > 4000) { pg = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); used = 0; }
-    else mprotect(pg, 4096, PROT_READ | PROT_WRITE);
-    uint8_t *c = pg + used; used += 32;
-    c[0] = 0x48; c[1] = 0xbf; memcpy(c + 2, &what, 8); void *f = missing; c[10] = 0x48; c[11] = 0xb8; memcpy(c + 12, &f, 8);
-    c[20] = 0x48; c[21] = 0x83; c[22] = 0xe4; c[23] = 0xf0; c[24] = 0xff; c[25] = 0xd0;   /* and rsp,-16; call rax */
-    mprotect(pg, 4096, PROT_READ | PROT_EXEC); return c;
-}
+/* a missing function stops with its name when it is called, never silently; the stubs are part of the binary (seh.s) */
+static const char *g_miss[4096]; static int g_nmiss; extern uint8_t w64_missing_tab[];
+void w64_missing(uint32_t i) { fprintf(stderr, "w64: MISSING %s called\n", g_miss[i]); fflush(stderr); _exit(70); }
+static void *missing_stub(const char *what) { if (g_nmiss == 4096) { fprintf(stderr, "w64: too many missing functions\n"); abort(); } g_miss[g_nmiss] = what; return w64_missing_tab + 16 * g_nmiss++; }
 int w64_load(const w64_mod *m) {
     uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], miss = 0, n = 0;
     if (nt[0] != 0x4550) { fprintf(stderr, "w64: %s is not mapped at %#llx\n", m->name, m->base); return 1; }

@@ -733,6 +733,7 @@ int shader_info(const uint32_t *tok, size_t ntok, shader_info_t *info, char *err
     return 0;
 }
 
+#ifdef DAISY_BUILDER   /* build tool only: never part of a built app */
 char *shader_to_msl(const uint32_t *tok, size_t ntok, const shader_key *key, const vlink *pslink, char *err, size_t errcap) {
     prog p; memset(&p, 0, sizeof p); p.tok = tok; p.ntok = ntok;
     if (parse(&p)) { snprintf(err, errcap, "%s", p.err); free(p.ins); return 0; }
@@ -742,3 +743,4 @@ char *shader_to_msl(const uint32_t *tok, size_t ntok, const shader_key *key, con
     free(p.ins);
     return s;
 }
+#endif

@@ -3,13 +3,13 @@
 import os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 src, out = sys.argv[1], sys.argv[2]
-# regenerate sources from saved bytecode with the current translator (tools/shtool), when bytecode was harvested
+# regenerate sources from saved bytecode with the current rewriter (tools/shtool), when bytecode was harvested
 here = os.path.dirname(os.path.abspath(__file__)); shtool = os.path.join(here, '..', 'build', 'shtool')
-if any(f.endswith('.dxbc') for f in os.listdir(src)):
-    subprocess.run(['clang', '-O1', '-o', shtool, os.path.join(here, 'shtool.c'), os.path.join(here, '..', 'runtime', 'd3d9_shader.c')], check=True)
+if any(f.endswith(('.dxbc', '.recipe')) for f in os.listdir(src)):
+    subprocess.run(['clang', '-O1', '-w', '-DDAISY_BUILDER', '-o', shtool, os.path.join(here, 'shtool.c'), os.path.join(here, '..', 'runtime', 'd3d9_shader.c'), os.path.join(here, '..', 'runtime', 'd3d9_ff.c')], check=True)
     for f in sorted(os.listdir(src)):
-        if f.endswith('.dxbc'):
-            subprocess.run([shtool, os.path.join(src, f), os.path.join(src, f[:-5] + '.metal'), f[:-5]], check=False)
+        if f.endswith(('.dxbc', '.recipe')):
+            subprocess.run([shtool, os.path.join(src, f), os.path.join(src, f.rsplit('.', 1)[0] + '.metal'), f.rsplit('.', 1)[0]], check=False)
 files = sorted(f for f in os.listdir(src) if f.endswith('.metal'))
 tmp = tempfile.mkdtemp()
 def one(f):

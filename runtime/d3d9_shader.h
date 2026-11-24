@@ -36,3 +36,6 @@ typedef struct {
 } ff_key;
 char *ff_vs_msl(const ff_key *k, const vlink *pslink);
 char *ff_ps_msl(const ff_key *k);
+/* What the build needs to make one shader. kind: 0 vertex, 1 pixel, 2 fixed-function vertex, 3 fixed-function pixel */
+#define SHADER_RECIPE_MAGIC 0x31524344u
+typedef struct { uint32_t magic, kind, ncode; char name[48]; shader_key key; vlink link; ff_key ff; } shader_recipe;   /* then ncode words */

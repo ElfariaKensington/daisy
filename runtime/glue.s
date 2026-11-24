@@ -1,4 +1,4 @@
-# Native <-> rewritten-code glue. Rewritten code: r14 = translation table, r15 = TEB, r10/r11 scratch, 32-bit stack
+# Native <-> rewritten-code glue. Rewritten code: r14 = address map, r15 = TEB, r10/r11 scratch, 32-bit stack
 # below 4 GB. r13 holds the native stack pointer while game code runs.
 .intel_syntax noprefix
 .text

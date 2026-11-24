@@ -1,4 +1,4 @@
-/* pe2mac loader: maps rewritten PE modules at their (rebased) addresses, fills the translation table, resolves
+/* pe2mac loader: maps rewritten PE modules at their (rebased) addresses, fills the address map, resolves
    imports against other rewritten modules or native implementations, runs TLS setup and DllMain, and provides
    the native<->game call paths. */
 #include "pe2.h"
@@ -415,7 +415,7 @@ void pe2_init(int argc, char **argv) {
         if (vm_allocate(mach_task_self(), &va, sz, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot reserve the range of %s", r->name);
     }
     g_table = mmap((void *)0x200000000ull, 1ull << 34, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (g_table == MAP_FAILED || (uintptr_t)g_table < 0x100000000ull) fatal("%s", "cannot map the translation table above 4 GB");
+    if (g_table == MAP_FAILED || (uintptr_t)g_table < 0x100000000ull) fatal("%s", "cannot map the address map above 4 GB");
     for (uint32_t i = 0; i < g_nnat; i++) { make_stub(native_stub(i), i, pe2_bridge); pe2_argbytes[i] = g_nat[i].argbytes; }
     mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");

@@ -78,22 +78,6 @@ typedef struct {
     uint32_t blend[10];                    /* enable, src, dst, op, sep, srcA, dstA, opA, masks(4x4 bits), prim class */
 } pkey;
 
-static id<MTLLibrary> library(device *d, char *src) {
-    NSString *s = [NSString stringWithUTF8String:src];
-    id<MTLLibrary> lib = d->libs[s];
-    if (lib) return lib;
-    MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO;
-    NSError *err = nil;
-    lib = [d->dev newLibraryWithSource:s options:o error:&err];
-    [o release];
-    if (!lib) {
-        static int shown; if (shown++ < 6) fprintf(stderr, "d3d: MSL compile failed: %s\n----\n%s\n----\n", err.localizedDescription.UTF8String, src);
-        return nil;
-    }
-    d->libs[s] = lib; [lib release];
-    return lib;
-}
-
 static MTLBlendFactor bf(uint32_t b, int alpha) {
     switch (b) {
     case 1: return MTLBlendFactorZero; case 2: return MTLBlendFactorOne; case 3: return MTLBlendFactorSourceColor; case 4: return MTLBlendFactorOneMinusSourceColor;
@@ -108,20 +92,30 @@ static MTLBlendOperation bop(uint32_t o) {
     switch (o) { case 2: return MTLBlendOperationSubtract; case 3: return MTLBlendOperationReverseSubtract; case 4: return MTLBlendOperationMin; case 5: return MTLBlendOperationMax; default: return MTLBlendOperationAdd; }
 }
 
-/* Every game shader is one Metal function named after its bytecode (vs_/ps_<fnv64>), plus a suffix for the rare
-   draw-state variants (ps1.x texture kinds, shadow compare, points, a ps3 reading what a vs3 does not write).
-   The app ships them precompiled in Resources/shaders.metallib; anything missing is generated here, logged, and its
-   source saved to PE2_HARVEST_DIR so the next library build includes it. */
+/* Every shader is one Metal function in Resources/shaders.metallib, made when the app was built (tools/build_shaderlib.py):
+   vs_/ps_<hash of its bytecode>, plus a suffix for draw-state variants; ffv_/ffp_<hash of the state> for fixed function.
+   The app cannot make shaders. One that is missing is a build defect: it is reported, its recipe is written to
+   PE2_LEARN_DIR for the next build, and the draw is skipped. */
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
 static id<MTLLibrary> g_aot; static int g_aot_tried;
+static void load_library(device *d) {
+    if (g_aot_tried || !d) return;
+    g_aot_tried = 1;
+    NSString *p = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
+    NSError *e = nil;
+    if (p) g_aot = [d->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
+    fprintf(stderr, "d3d: shader library %s (%lu functions)\n", g_aot ? "loaded" : "NOT FOUND", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
+}
+static void learn(const char *name, uint32_t kind, const shader_key *k, const vlink *l, const ff_key *f, const uint32_t *code, uint32_t n) {
+    static int misses; if (misses++ < 40) fprintf(stderr, "d3d: MISSING SHADER %s\n", name);
+    const char *dir = getenv("PE2_LEARN_DIR"); if (!dir) return;
+    char path[1024]; snprintf(path, sizeof path, "%s/%s.recipe", dir, name); if (access(path, F_OK) == 0) return;
+    shader_recipe r; memset(&r, 0, sizeof r); r.magic = SHADER_RECIPE_MAGIC; r.kind = kind; r.ncode = n; snprintf(r.name, sizeof r.name, "%s", name);
+    if (k) r.key = *k; if (l) r.link = *l; if (f) r.ff = *f;
+    FILE *o = fopen(path, "wb"); if (!o) return; fwrite(&r, sizeof r, 1, o); if (n) fwrite(code, 4, n, o); fclose(o);
+}
 static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
-    if (!g_aot_tried) {
-        g_aot_tried = 1;
-        NSString *p = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
-        NSError *e = nil;
-        if (p) g_aot = [d->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
-        fprintf(stderr, "d3d: precompiled shader library %s (%lu functions)\n", g_aot ? "loaded" : "not found", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
-    }
+    load_library(d);
     shader_key k = *k0;
     vlink link = {0};
     uint32_t variant = 0;
@@ -143,45 +137,34 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
     NSString *ns = [NSString stringWithUTF8String:name];
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
-    snprintf(k.fname, sizeof k.fname, "%s", name);
-    char err[256] = "";
-    char *src = shader_to_msl(sh->code, sh->ncode, &k, link.n ? &link : 0, err, sizeof err);
-    if (err[0]) fprintf(stderr, "d3d: %s: %s\n", name, err);
-    static int misses; if (misses++ < 20 || getenv("PE2_TRACE_D3D")) fprintf(stderr, "d3d: %s not precompiled, generating it\n", name);
-    const char *hd = getenv("PE2_HARVEST_DIR");
-    if (hd && src) { char path[1024]; snprintf(path, sizeof path, "%s/%s.metal", hd, name); FILE *f = fopen(path, "w"); if (f) { fputs(src, f); fclose(f); } }
-    id<MTLLibrary> lib = src ? library(d, src) : nil;
-    free(src);
-    return lib ? [lib newFunctionWithName:ns] : nil;
+    learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
+    return nil;
 }
-
-/* Creation-time harvest (PE2_HARVEST_DIR): write every shader's default-variant source as the game creates it,
-   so the library build covers shaders a test run never draws. */
+static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
+    struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
+    char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
+    id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
+    if (!fn) learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
+    return fn;
+}
+/* PE2_LEARN_DIR: every shader the game creates, drawn or not */
 void d3d_harvest_shader(res *sh) {
-    const char *hd = getenv("PE2_HARVEST_DIR"); if (!hd) return;
-    shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
+    if (!getenv("PE2_LEARN_DIR")) return;
+    load_library(0); shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
     for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
-    snprintf(k.fname, sizeof k.fname, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
-    char path[1024]; snprintf(path, sizeof path, "%s/%s.metal", hd, k.fname);
-    if (access(path, F_OK) == 0) return;
-    /* the bytecode too, so the library can be regenerated offline when the translator changes (tools/shtool) */
-    { char bp[1024]; snprintf(bp, sizeof bp, "%s/%s.dxbc", hd, k.fname); FILE *bf = fopen(bp, "wb"); if (bf) { fwrite(sh->code, 4, sh->ncode, bf); fclose(bf); } }
-    char err[256] = ""; char *src = shader_to_msl(sh->code, sh->ncode, &k, 0, err, sizeof err);
-    if (err[0]) fprintf(stderr, "d3d: harvest %s: %s\n", k.fname, err);
-    if (src) { FILE *f = fopen(path, "w"); if (f) { fputs(src, f); fclose(f); } free(src); }
+    char name[48]; snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
+    if (g_aot && [g_aot.functionNames containsObject:[NSString stringWithUTF8String:name]]) return;
+    vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
 }
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
     NSData *key = [NSData dataWithBytes:k length:sizeof *k];
     id<MTLRenderPipelineState> p = d->pipes[key];
     if (p) return (id)p == (id)[NSNull null] ? nil : p;
     id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
-    if (!vs || !ps) {                                   /* fixed function: generated per state, compiled at runtime */
-        vlink link = {0}; if (ps) link = ps->info.link;
-        char *vsrc = vs ? 0 : ff_vs_msl(&k->ff, ps ? &link : 0), *psrc = ps ? 0 : ff_ps_msl(&k->ff);
-        id<MTLLibrary> vl = vsrc ? library(d, vsrc) : nil, pl = psrc ? library(d, psrc) : nil;
-        free(vsrc); free(psrc);
-        if (!vs) vf = vl ? [vl newFunctionWithName:@"vs_main"] : nil;
-        if (!ps) pf = pl ? [pl newFunctionWithName:@"ps_main"] : nil;
+    if (!vs || !ps) {
+        load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
+        if (!vs) vf = ff_function(&k->ff, &link, 0);
+        if (!ps) pf = ff_function(&k->ff, &link, 1);
     }
     if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];

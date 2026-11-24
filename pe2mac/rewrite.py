@@ -8,12 +8,12 @@ re-emitted as 64-bit code that keeps the original 32-bit register semantics:
   * The stack keeps 4-byte slots: push/pop/call/ret/leave/pushfd/popfd/pushad/popad are expanded into lea esp + mov.
   * Registers r8-r15 do not exist in 32-bit code, so they are free for the rewrite:
       r10d = original target of an indirect branch (kept for crash reports)
-      r9   = translated target of an indirect call
+      r9   = new target of an indirect call
       r11  = scratch
-      r14  = translation table base: new_address = dword [r14 + original_address*4]
+      r14  = address map base: new_address = dword [r14 + original_address*4]
       r15  = this thread's TEB (fs:[x] becomes [r15d + x])
     r14/r15 are callee-saved in the System V ABI, so native code called from the game preserves them.
-  * Every indirect call/jump looks its target up in the translation table, so code pointers held in data (vtables,
+  * Every indirect call/jump looks its target up in the address map, so code pointers held in data (vtables,
     callbacks, switch tables, the import table) keep their original values. Direct branches go straight to labels.
   * Return addresses pushed by rewritten calls are NEW code addresses (the code is linked below 4 GB), so ret needs
     no lookup.
@@ -157,7 +157,7 @@ class Rewriter:
         REG = self.cs.reg_name
         self.insns = {}            # rva -> insn
         self.covered = {}          # byte rva -> start rva of the instruction covering it
-        self.entries = set()       # rvas that get a translation-table entry
+        self.entries = set()       # rvas that get a address-map entry
         self.problems = defaultdict(list)
         self.drop_why = {}
         self.pending_calls = set()
@@ -262,7 +262,7 @@ class Rewriter:
                 break
         dropped = len(pending)
         # any address a relocation points at that ended up decoded (switch-table targets, callbacks found late)
-        # must be reachable through the translation table
+        # must be reachable through the address map
         for c in cands:
             if c in self.insns:
                 self.entries.add(c)

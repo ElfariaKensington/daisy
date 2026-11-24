@@ -182,14 +182,26 @@ C(_beginthreadex, uint64_t, void *sa, uint32_t stk, WINAPI64 uint32_t (*f)(void 
 C(sprintf_s, int, char *o, uint64_t n, const char *s, ...) { mva a; __builtin_ms_va_start(a, s); int r = vfmt(o, n, s, a); __builtin_ms_va_end(a); return (uint64_t)r < n ? r : -1; }
 C(vsprintf_s, int, char *o, uint64_t n, const char *s, mva a) { int r = vfmt(o, n, s, a); return (uint64_t)r < n ? r : -1; }
 C(_vsnprintf, int, char *o, uint64_t n, const char *s, mva a) { char *t; mva b; __builtin_ms_va_copy(b, a); int r = vfmt(0, 0, s, b); t = malloc(r + 1); vfmt(t, r + 1, s, a); if (o) memcpy(o, t, (uint64_t)r + 1 <= n ? (uint64_t)r + 1 : n); free(t); return (uint64_t)r <= n ? r : -1; }
-static int vwfmt(uint16_t *o, uint64_t n, const uint16_t *f, mva a) { char nf[1024], out[4096]; int i = 0; for (; f[i] && i < 1000; i++) nf[i] = (char)f[i]; nf[i] = 0;
-    /* in a wide format %s is wide */ char g[1100]; int k = 0; for (i = 0; nf[i]; i++) { if (nf[i] == 's' && i && nf[i - 1] == '%') g[k++] = 'l'; g[k++] = nf[i]; } g[k] = 0;
-    int r = vfmt(out, 4096, g, a); for (i = 0; i <= r && (uint64_t)i < n; i++) o[i] = (uint8_t)out[i]; if (n) o[(uint64_t)r < n ? (uint64_t)r : n - 1] = 0; return (uint64_t)r < n ? r : -1; }
+static int vwfmt(uint16_t *o, uint64_t n, const uint16_t *f, mva a) {   /* in a wide format a bare %s is wide */
+    size_t L = 0; while (f[L]) L++; char *g = malloc(2 * L + 1); size_t k = 0;
+    for (size_t i = 0; i < L; i++) { if (f[i] == '%') { g[k++] = '%'; size_t j = i + 1; while (j < L && strchr("-+ #0123456789.*", (char)f[j]) && f[j] < 128) g[k++] = (char)f[j++]; if (j < L && f[j] == '%') g[k++] = '%'; else if (j < L) { if (f[j] == 's') g[k++] = 'l'; g[k++] = (char)f[j]; } i = j; } else g[k++] = (char)f[i]; }
+    g[k] = 0; mva b; __builtin_ms_va_copy(b, a); int r = vfmt(0, 0, g, b); char *out = malloc((size_t)r + 1); vfmt(out, (size_t)r + 1, g, a); free(g);
+    uint64_t i = 0; for (; i < (uint64_t)r && i + 1 < n; i++) o[i] = (uint8_t)out[i];
+    if (n) o[i] = 0;
+    free(out); return (uint64_t)r < n ? r : -1; }
 C(swprintf_s, int, uint16_t *o, uint64_t n, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
 C(_vsnwprintf, int, uint16_t *o, uint64_t n, const uint16_t *f, mva a) { return vwfmt(o, n, f, a); }
 C(_snwprintf_s, int, uint16_t *o, uint64_t n, uint64_t c, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
 C(sscanf, int, const char *s, const char *f, ...) { mva a; __builtin_ms_va_start(a, f); void *p[10]; for (int i = 0; i < 10; i++) p[i] = __builtin_va_arg(a, void *); __builtin_ms_va_end(a);
-    char g[256]; int k = 0; for (int i = 0; f[i] && k < 254; i++) { if (f[i] == 'l' && f[i + 1] != 'f' && f[i + 1] != 'l' && f[i + 1] != 'g' && i && f[i - 1] == '%') continue; g[k++] = f[i]; } g[k] = 0;
+    char g[512]; int k = 0, ns = 0;   /* Windows l on an integer is 32-bit: drop it, whatever flags or width precede it */
+    for (int i = 0; f[i] && k < 500; i++) {
+        g[k++] = f[i]; if (f[i] != '%') continue;
+        i++; int star = 0; while (f[i] == '*' || isdigit((uint8_t)f[i])) { star |= f[i] == '*'; if (k < 500) g[k++] = f[i]; i++; }
+        if (f[i] == 'l' && f[i + 1] && strchr("diuxXon", f[i + 1])) i++;
+        if (!f[i]) break;
+        ns += f[i] != '%' && !star; if (k < 500) g[k++] = f[i];
+    }
+    g[k] = 0; if (ns > 10) { fprintf(stderr, "w64: sscanf with more than 10 values not handled\n"); abort(); }
     return sscanf(s, g, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); }
 C(strcat_s, int, char *d, uint64_t n, const char *s) { if (strlen(d) + strlen(s) >= n) { *d = 0; return 34; } strcat(d, s); return 0; }
 C(strncpy_s, int, char *d, uint64_t n, const char *s, uint64_t c) { uint64_t l = strnlen(s, c == ~0ull ? n - 1 : c); if (l >= n) { *d = 0; return 34; } memcpy(d, s, l); d[l] = 0; return 0; }

@@ -41,23 +41,24 @@ def main():
         else:
             mb = base; base = (base + size + 0xffff) & ~0xffff
         jobs.append((path, prefix(name), mb, os.path.join(outdir, prefix(name))))
-        regs.append((os.path.basename(path), prefix(name)))
+        regs.append((os.path.basename(path), prefix(name), size))
     if base > 0x1f000000: raise SystemExit('modules do not fit below 0x1f000000')
     with ProcessPoolExecutor(max_workers=6) as ex:
         for r in ex.map(one, jobs): print(r)
     with open(os.path.join(outdir, 'modules.c'), 'w') as f:
         f.write('#include "../../runtime/pe2.h"\n')
-        for _, p in regs: f.write(f'extern const pe2_moddesc {p}_mod;\n')
+        for _, p, _s in regs: f.write(f'extern const pe2_moddesc {p}_mod;\n')
         f.write('const pe2_modreg pe2_modules[] = {\n')
-        for n, p in regs: f.write(f'    {{"{n}", &{p}_mod}},\n')
-        f.write('    {0, 0}};\n')
+        for n, p, sz in regs: f.write(f'    {{"{n}", &{p}_mod, {sz:#x}}},\n')
+        f.write('    {0, 0, 0}};\n')
         f.write(f'const char *pe2_program_exe = "{os.path.basename(find(gamedir, exe))}";\n')
     rt = os.path.join(HERE, 'runtime')
-    srcs = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith(('.c', '.s'))]
+    srcs = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith(('.c', '.s', '.m'))]
     objs = [j[3] + '.o' for j in jobs]
     exe_out = os.path.join(outdir, os.path.splitext(os.path.basename(exe))[0].lower())
     cmd = CC + ['-O1', '-g', '-Wall', '-Wno-unused-function', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
-          ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-w']
+          ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-w',
+           '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'CoreGraphics']
     r = subprocess.run(cmd, capture_output=True, text=True)
     print(r.stderr[-4000:] if r.returncode else 'linked ' + exe_out)
     sys.exit(r.returncode)

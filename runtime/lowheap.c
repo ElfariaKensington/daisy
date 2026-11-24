@@ -64,8 +64,11 @@ static void reserve_region(void) {
     if (getenv("PE2_VMMAP")) fprintf(stderr, "pe2: low heap %llu MB in %u ranges\n", total >> 20, g_nfree);
 }
 
+/* sizes come from game code: anything that would wrap the 32-bit rounding below is refused */
+#define MAX_ALLOC 0x7fff0000u
 static uint32_t pages_alloc_locked(uint32_t size) {
     if (!g_free) reserve_region();
+    if (size == 0 || size > MAX_ALLOC) return 0;
     size = (size + 0xfff) & ~0xfffu;
     for (uint32_t i = 0; i < g_nfree; i++)
         if (g_free[i].len >= size) {
@@ -85,6 +88,7 @@ uint32_t pages_alloc(uint32_t size) {
 }
 
 void pages_free(uint32_t addr, uint32_t size) {
+    if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
     /* zero by remapping, so the next pages_alloc hands out zeroed memory */
     mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -119,6 +123,7 @@ static void init_classes(void) {
 static uint32_t cls_for(uint32_t n) { for (uint32_t i = 0; i < ncls; i++) if (cls_size[i] >= n) return i; return LARGE; }
 
 void *lo_alloc(uint32_t size, int zero) {
+    if (size > MAX_ALLOC) return 0;
     uint32_t need = size + 16;
     pthread_mutex_lock(&g_lock);
     if (!ncls) init_classes();

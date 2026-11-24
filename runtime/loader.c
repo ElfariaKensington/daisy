@@ -141,8 +141,16 @@ uint32_t pe2_get_proc(uint32_t h, const char *name, uint32_t ordinal) {
 }
 
 static const pe2_modreg *find_reg(const char *name) {
+    /* the system msvcrt.dll is served by the game's own (rewritten) msvcr71.dll, which exports the same names */
+    if (!strcasecmp(name, "msvcrt.dll")) name = "msvcr71.dll";
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name)) return r;
     return 0;
+}
+
+/* address of a native function by (dll, name); unresolved names get a reporting stub so a COM vtable is never 0 */
+uint32_t pe2_native_addr(const char *dll, const char *name) {
+    uint32_t a = native_lookup(dll, name, 0);
+    return a ? a : missing_stub(dll, name);
 }
 
 static void tls_for_thread(uint8_t *teb);
@@ -151,6 +159,7 @@ static uint32_t load_module(const char *name);
 uint32_t pe2_load_library(const char *name) {
     char tmp[80]; snprintf(tmp, sizeof tmp, "%s", base_name(name));
     if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
+    if (!strcasecmp(tmp, "msvcrt.dll")) snprintf(tmp, sizeof tmp, "msvcr71.dll");
     uint32_t h = pe2_module_by_name(tmp);
     if (h) return h;
     if (!find_reg(tmp)) return 0;
@@ -177,9 +186,8 @@ static uint32_t load_module(const char *name) {
     uint32_t pe = rd32(b + 0x3c), opt = pe + 24;
     uint16_t nsec = rd16(b + pe + 6), optsz = rd16(b + pe + 20), chars = rd16(b + pe + 22);
     uint32_t hbase = rd32(b + opt + 28), size = (rd32(b + opt + 56) + 0xfff) & ~0xfffu, base = r->desc->base;
-    vm_address_t va = base;
-    pe2_claim(base, base + size);
-    if (vm_allocate(mach_task_self(), &va, size, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot map %s at its base", name);
+    /* the range was reserved at startup (pe2_init), before Metal and the GPU driver could map anything there */
+    if (r->size < size) fatal("module %s is larger than its reservation", name);
     uint8_t *img = P(base);
     memcpy(img, b, rd32(b + opt + 60));
     for (int i = 0; i < nsec; i++) {
@@ -214,6 +222,7 @@ static uint32_t load_module(const char *name) {
         const char *dll = (char *)img + rd32(img + d + 12);
         uint32_t oft = rd32(img + d), ft = rd32(img + d + 16);
         uint32_t h = find_reg(dll) ? pe2_load_library(dll) : 0;
+        if (!strcasecmp(dll, "msvcrt.dll") && !h) h = pe2_load_library("msvcr71.dll");
         for (uint32_t k = 0;; k++) {
             uint32_t e = rd32(img + (oft ? oft : ft) + 4 * k);
             if (!e) break;
@@ -339,6 +348,12 @@ void pe2_init(int argc, char **argv) {
     pe2_claim(0x00010000, PE2_STUBS + PE2_STUBS_SZ);    /* module window + stubs */
     vm_address_t a = PE2_STUBS;
     if (vm_allocate(mach_task_self(), &a, PE2_STUBS_SZ, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("%s", "cannot map stubs");
+    /* reserve every module's range now: system frameworks loaded later must not land where a DLL goes */
+    for (const pe2_modreg *r = pe2_modules; r->name; r++) {
+        uint32_t sz = (r->size + 0xfff) & ~0xfffu; vm_address_t va = r->desc->base;
+        pe2_claim(r->desc->base, r->desc->base + sz);
+        if (vm_allocate(mach_task_self(), &va, sz, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot reserve the range of %s", r->name);
+    }
     g_table = mmap((void *)0x200000000ull, 1ull << 34, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (g_table == MAP_FAILED || (uintptr_t)g_table < 0x100000000ull) fatal("%s", "cannot map the translation table above 4 GB");
     for (uint32_t i = 0; i < g_nnat; i++) { make_stub(native_stub(i), i, pe2_bridge); pe2_argbytes[i] = g_nat[i].argbytes; }
@@ -349,6 +364,11 @@ void pe2_init(int argc, char **argv) {
     const char *root = getenv("PE2_ROOT");
     char *exe_dir = strdup(argv[0]); char *sl = strrchr(exe_dir, '/');
     if (sl) *sl = 0; else strcpy(exe_dir, ".");
+    /* inside an app bundle the game folder sits next to the .app: X.app/Contents/MacOS/exe -> dir of X.app */
+    size_t el = strlen(exe_dir);
+    if (el > 20 && !strcmp(exe_dir + el - 15, "/Contents/MacOS")) {
+        exe_dir[el - 15] = 0; char *b = strrchr(exe_dir, '/'); if (b) *b = 0; else strcpy(exe_dir, ".");
+    }
     char *abs_root = realpath(root ? root : exe_dir, 0);      /* absolute: the game changes the cwd */
     if (!abs_root) fatal("cannot resolve root %s", root ? root : exe_dir);
     pe2_root = abs_root;

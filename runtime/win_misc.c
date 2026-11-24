@@ -233,11 +233,6 @@ BOTH(116, WSACleanup, 0, { return 0; })
 NATIVE(ws2_32, WSAIoctl, 9) { set_last_error(10045); return 0xffffffff; }
 
 /* ---------------- user32 (server side), shell32, dbghelp, psapi ---------------- */
-NATIVE(user32, PeekMessageA, 5) { return 0; }
-NATIVE(user32, TranslateMessage, 1) { return 0; }
-NATIVE(user32, DispatchMessageA, 1) { return 0; }
-NATIVE(user32, MessageBoxA, 4) { fprintf(stderr, "pe2: MessageBox [%s] %s\n", a[2] ? (char *)P(a[2]) : "", a[1] ? (char *)P(a[1]) : ""); return 1; }
-NATIVE(user32, SystemParametersInfoA, 4) { if (a[2]) memset(P(a[2]), 0, 4); return 1; }
 static const char *csidl_path(uint32_t c) {
     switch (c & 0xff) {
     case 0x05: return "C:\\Documents and Settings\\Player\\My Documents";

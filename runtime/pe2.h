@@ -15,7 +15,7 @@
 
 typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
 typedef struct { uint32_t base, count; const pe2_entry *map; } pe2_moddesc;      /* emitted by the rewriter */
-typedef struct { const char *name; const pe2_moddesc *desc; } pe2_modreg;        /* emitted by the build */
+typedef struct { const char *name; const pe2_moddesc *desc; uint32_t size; } pe2_modreg;   /* emitted by the build */
 
 typedef uint64_t (*pe2_fn)(uint32_t *a);
 typedef struct { const char *dll, *name; pe2_fn fn; uint32_t argbytes; uint32_t ordinal; uint32_t flags; } pe2_native;
@@ -69,6 +69,13 @@ uint32_t pe2_get_proc(uint32_t hmod, const char *name, uint32_t ordinal);
 uint32_t pe2_module_by_name(const char *name);
 const char *pe2_module_name(uint32_t hmod);
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n);
+uint32_t pe2_native_addr(const char *dll, const char *name);
+/* COM: an object in low memory whose first dword points at a vtable of native stubs.
+   Methods are natives registered under the interface name (dll "<Iface>.dll"), stdcall with `this` first. */
+uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
+void    *com_new(uint32_t vtbl, uint32_t size);   /* zeroed object, [0] = vtbl, [1] = refcount 1 */
+#define COM(iface, m, n) NATIVE(iface, m, n)
+#define H_WINDOW 20
 uint32_t pe2_find_resource(uint32_t hmod, uint32_t name, uint32_t type, uint32_t *size);
 uint8_t *pe2_new_teb(uint32_t stack_size);
 void     pe2_thread_attach(int attach);

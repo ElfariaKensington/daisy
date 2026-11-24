@@ -48,6 +48,7 @@ static resv *resv_find(uint32_t addr) {
     return 0;
 }
 NATIVE(kernel32, VirtualAlloc, 4) {
+    if (a[1] == 0 || a[1] > 0x7fff0000u) { set_last_error(8); return 0; }
     uint32_t addr = a[0], size = (a[1] + 0xfff) & ~0xfffu;
     pthread_mutex_lock(&g_vl);
     resv *r = addr ? resv_find(addr) : 0;

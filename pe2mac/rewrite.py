@@ -290,8 +290,10 @@ class Rewriter:
         if m in UNSUPPORTED:
             self.problems[f'unsupported:{m}'].append(rva)
             return ['ud2']
-        if m in ('int3', 'hlt', 'int', 'ud2'):
+        if m in ('int3', 'hlt', 'int', 'ud2', 'int1', 'icebp', 'into'):
             return ['ud2']
+        if m in ('jmp', 'call') and ops and ops[0].type == X.X86_OP_MEM and ops[0].size == 6:
+            return ['ud2']                     # far transfer through a 16:32 pointer: never real code here
         if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):
             raise ValueError('lock on control flow')
         if (m in JCC or m in ('jecxz', 'jmp', 'call')) and ops[0].type == X.X86_OP_IMM \

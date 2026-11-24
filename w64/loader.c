@@ -98,3 +98,4 @@ void *w64_proc(void *h, const char *fn) {
 const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a - g_mods[i]->base < g_mods[i]->size) return g_mods[i]; return 0; }
 int w64_argc; char **w64_argv; const w64_mod *w64_main;
 int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
+void *w64_proc_or_missing(const char *dll, const char *name) { void *f = find_native(dll, name); if (f) return f; char *w; asprintf(&w, "%s!%s", dll, name); return missing_stub(w); }

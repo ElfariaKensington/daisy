@@ -244,3 +244,5 @@ static WINAPI64 void op_del(void *p) { free(p); }
 static WINAPI64 void ti_dtor(void *p) {}
 #define CXX(id, nm, f) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_cxx_##id = {"msvcrt.dll", nm, (void *)f};
 CXX(1, "??2@YAPEAX_K@Z", op_new) CXX(2, "??_U@YAPEAX_K@Z", op_new) CXX(3, "??3@YAXPEAX@Z", op_del) CXX(4, "??_V@YAXPEAX@Z", op_del) CXX(5, "??1type_info@@UEAA@XZ", ti_dtor)
+S1(abs, int, int) S1(exp2f, float, float) S1(log2f, float, float)
+S1(fabs, double, double) S1(fabsf, float, float)

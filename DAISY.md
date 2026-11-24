@@ -134,3 +134,11 @@ only Apple's own libraries linked. Control: the build before this audit fails it
 - 32-bit address map and load-written import stubs: REMOVED. Every code pointer (immediates, vtables, switch tables) is
   rewritten to the address of the new code: 123,971 in BF2.exe alone. Indirect calls are direct jumps. BF2 to the spawn
   screen, 150 s, no crash, 0 missing shaders. Export and entry lookups happen only while binding imports at load.
+
+## 10. D3D11 (2026-11-24) PROVEN on the test Mac, RTX 5060
+- pe2mac/dxbc.py (build tool): DXBC shader models 4-5 to Metal. 14/14 samples decode to exactly the reference disassembly and compile.
+- w64/d3d11.m: our own D3D11 calls on Metal, method tables generated from the public headers (gen_vtbl.py).
+- tests/d3d11/run.sh: a 64-bit Windows D3D11 program, pixels and words read back and compared. Shaders only from the library.
+- Not done: geometry, hull, domain shaders; deferred contexts; predication; UAVs in pixel shaders; append/consume counters;
+  typed-image atomics; dual-source blend outputs; swap chain (needs the 64-bit window code); speed (state is rebound every draw).
+- Shaders of a real game are collected by a learn run (W64_LEARN_DIR) as the game creates them; nothing in its archives is opened.

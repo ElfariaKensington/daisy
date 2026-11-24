@@ -94,3 +94,15 @@ New work:
 | Wine | LGPL-2.1 | Reference for gs: handling on macOS (MR 6866: swap GSBASE through private _thread_set_tsd_base) |
 | Elevator, arXiv 2605.08419 | paper | Whole-program static x86-64 -> arm64, no heuristics |
 Copy-protection lesson: bo2-mac needs already-decrypted executables and ships no way to remove SteamStub.
+
+## 7. 64-bit base (2026-11-24) PROVEN on the test Mac
+`tests/w64/run.sh`: a real 64-bit zlib1.dll (msys2, zlib 1.4) and a probe DLL run natively: 11/11, crc/adler 48/48 and
+compress/uncompress 36/36 against macOS zlib; control (gs rewrite off) crashes.
+- pe2mac/pe64.py: code bytes kept as they are at fixed addresses, relocations applied at build, gs: reads rewritten to a
+  jump to a flag-safe thunk (a pthread key read through gs:[key*8], public API only). No code discovery is needed.
+- `pe64.py inspect <exe>`: bits, APIs, gs forms, protection found (reported and refused, never removed).
+- w64/: loader (imports, exports, TLS, DllMain, threads) + 40-odd functions. A missing function exits with its name.
+- Not done: gs forms other than mov reg,gs:[const] (build stops); C++/SEH exceptions (.pdata unwinding); TLS callbacks on
+  thread start; delay-load; forwarded exports; DLL thread-attach calls; D3D11; x64 EXE start-up.
+- gs: sites are found by decoding; data mixed into code could hide one. Cross-check with a byte scan before a big program.
+- The linker needs -no_compact_unwind with far segments.

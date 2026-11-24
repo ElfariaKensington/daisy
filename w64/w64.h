@@ -1,0 +1,16 @@
+/* 64-bit runtime: loads modules that pe64.py placed at fixed addresses. */
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#define WINAPI64 __attribute__((ms_abi))
+typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
+typedef struct { const char *dll, *name; void *fn; } w64_native;
+#define W64(dll, nm, ret, ...) static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \
+    __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)w_##dll##_##nm}; \
+    static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)
+/* a C function whose Windows name is the same as the macOS one */
+void  w64_init(void);                       /* once, main thread */
+void  w64_thread_attach(void);              /* each thread, before it runs Windows code */
+int   w64_load(const w64_mod *m);           /* bind imports, TLS, DllMain; 0 on success */
+void *w64_export(const w64_mod *m, const char *name);
+uint8_t *w64_teb(void);

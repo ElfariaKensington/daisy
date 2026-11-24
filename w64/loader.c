@@ -1,0 +1,100 @@
+#include "w64.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <pthread.h>
+#include <mach-o/getsect.h>
+#include <mach-o/dyld.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static pthread_key_t g_key;
+static uint32_t g_tls_count;
+static struct { const uint8_t *start; uint64_t len, zero; } g_tls[64];
+static const w64_mod *g_mods[64]; static int g_nmods;
+#define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
+uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
+
+void w64_thread_attach(void) {
+    if (w64_teb()) return;
+    uint8_t *t = calloc(1, 0x2000), *sp = pthread_get_stackaddr_np(pthread_self());
+    *(uint64_t *)(t + 0x08) = (uint64_t)sp;
+    *(uint64_t *)(t + 0x10) = (uint64_t)sp - pthread_get_stacksize_np(pthread_self());
+    *(uint64_t *)(t + 0x30) = (uint64_t)t;
+    uint64_t tid; pthread_threadid_np(0, &tid);
+    *(uint64_t *)(t + 0x40) = getpid(); *(uint64_t *)(t + 0x48) = tid;
+    void **arr = calloc(64, 8); *(void ***)(t + 0x58) = arr;
+    for (uint32_t i = 0; i < g_tls_count; i++) { arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len); }
+    pthread_setspecific(g_key, t);
+}
+void w64_init(void) {
+    if (pthread_key_create(&g_key, 0)) abort();
+    w64_thread_attach();
+    /* the thunks read gs:[key*8]: prove that is where this macOS keeps the slot before any Windows code runs */
+    uint64_t v; __asm__("movq %%gs:(%1), %0" : "=r"(v) : "r"((uint64_t)g_key * 8));
+    if (v != (uint64_t)w64_teb()) { fprintf(stderr, "w64: thread slot is not at gs:[key*8]\n"); abort(); }
+}
+static void *find_native(const char *dll, const char *fn) {
+    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
+    for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, dll) && !strcmp(r[i].name, fn)) return r[i].fn;
+    return 0;
+}
+void *w64_export(const w64_mod *m, const char *name) {
+    uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), *d = AT(m, nt[(24 + 112) / 4], uint32_t);
+    if (!nt[(24 + 112) / 4]) return 0;
+    uint32_t *fn = AT(m, d[7], uint32_t), *nm = AT(m, d[8], uint32_t); uint16_t *od = AT(m, d[9], uint16_t);
+    for (uint32_t i = 0; i < d[6]; i++) if (!strcmp(AT(m, nm[i], char), name)) return AT(m, fn[od[i]], void);
+    return 0;
+}
+/* a missing function stops with its name when it is called, never silently */
+static __thread const char *unused_;
+static void missing(const char *what) { (void)unused_; fprintf(stderr, "w64: MISSING %s called\n", what); fflush(stderr); _exit(70); }
+static void *missing_stub(const char *what) {
+    static uint8_t *pg; static int used; if (!pg || used > 4000) { pg = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); used = 0; }
+    else mprotect(pg, 4096, PROT_READ | PROT_WRITE);
+    uint8_t *c = pg + used; used += 32;
+    c[0] = 0x48; c[1] = 0xbf; memcpy(c + 2, &what, 8); void *f = missing; c[10] = 0x48; c[11] = 0xb8; memcpy(c + 12, &f, 8);
+    c[20] = 0x48; c[21] = 0x83; c[22] = 0xe4; c[23] = 0xf0; c[24] = 0xff; c[25] = 0xd0;   /* and rsp,-16; call rax */
+    mprotect(pg, 4096, PROT_READ | PROT_EXEC); return c;
+}
+int w64_load(const w64_mod *m) {
+    uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], miss = 0, n = 0;
+    if (nt[0] != 0x4550) { fprintf(stderr, "w64: %s is not mapped at %#llx\n", m->name, m->base); return 1; }
+    *(uint64_t *)m->slot = (uint64_t)g_key * 8;
+    for (uint32_t *d = AT(m, imp, uint32_t); imp && d[3]; d += 5) {
+        const char *dll = AT(m, d[3], char); uint64_t *t = AT(m, d[0] ? d[0] : d[4], uint64_t), *iat = AT(m, d[4], uint64_t);
+        const w64_mod *from = 0; for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, dll)) from = g_mods[i];
+        for (; *t; t++, iat++, n++) {
+            char ord[16]; const char *fn = ord; if (*t >> 63) snprintf(ord, 16, "#%d", (int)(*t & 0xffff)); else fn = AT(m, (uint32_t)*t + 2, char);
+            void *f = from ? w64_export(from, fn) : find_native(dll, fn);
+            if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
+            *iat = (uint64_t)f;
+        }
+    }
+    uint64_t *td = tls ? AT(m, tls, uint64_t) : 0;
+    if (td && g_tls_count < 64) {
+        uint32_t i = g_tls_count++; g_tls[i].start = (void *)td[0]; g_tls[i].len = td[1] - td[0]; g_tls[i].zero = (uint32_t)td[4];
+        *(uint32_t *)td[2] = i;
+        void **arr = *(void ***)(w64_teb() + 0x58); arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len);
+        for (uint64_t *cb = (uint64_t *)td[3]; cb && *cb; cb++) ((WINAPI64 void (*)(void *, uint32_t, void *))*cb)((void *)m->base, 1, 0);
+    }
+    g_mods[g_nmods++] = m;
+    int dll = (nt[22 / 4] >> 16) & 0x2000, ok = 1;
+    if (dll && m->entry) ok = ((WINAPI64 int (*)(void *, uint32_t, void *))(m->base + m->entry))((void *)m->base, 1, 0);
+    fprintf(stderr, "w64: %s at %#llx, %u imports (%u missing), DllMain %s\n", m->name, m->base, n, miss, ok ? "ok" : "FAILED");
+    return !ok;
+}
+/* A handle to one of our own (native) DLLs is the address of its name; a built module's handle is its base. */
+void *w64_module(const char *name) {
+    char b[128]; snprintf(b, sizeof b, "%s%s", name, strchr(name, '.') ? "" : ".dll");
+    for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
+    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
+    for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
+    return 0;
+}
+void *w64_proc(void *h, const char *fn) {
+    if (!h || (uint64_t)fn < 0x10000) return 0;
+    for (int i = 0; i < g_nmods; i++) if ((void *)g_mods[i]->base == h) return w64_export(g_mods[i], fn);
+    return find_native(h, fn);
+}

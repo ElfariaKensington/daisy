@@ -1,0 +1,92 @@
+/* pe2mac runtime: shared declarations. */
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+/* Address layout (all game-visible memory is below 4 GB; the host binary is linked at 0xA0000000) */
+#define PE2_STUBS      0x1f000000u   /* import/native stubs, 32 bytes each */
+#define PE2_STUBS_SZ   0x00100000u
+#define PE2_HEAP_LO    0x20000000u   /* low heap + VirtualAlloc + stacks + TEBs */
+#define PE2_HEAP_HI    0x9f000000u
+
+#define P(x)   ((void *)(uintptr_t)(uint32_t)(x))
+#define A32(p) ((uint32_t)(uintptr_t)(p))
+
+typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
+typedef struct { uint32_t base, count; const pe2_entry *map; } pe2_moddesc;      /* emitted by the rewriter */
+typedef struct { const char *name; const pe2_moddesc *desc; } pe2_modreg;        /* emitted by the build */
+
+typedef uint64_t (*pe2_fn)(uint32_t *a);
+typedef struct { const char *dll, *name; pe2_fn fn; uint32_t argbytes; uint32_t ordinal; uint32_t flags; } pe2_native;
+#define PE2_RET_DOUBLE 1
+
+/* Define a native Windows function. a[0..] are the 32-bit stack arguments. N = stdcall argument count (bytes popped
+   = 4*N); use CDECL for caller-cleans. The return value is edx:eax. */
+#define PE2_REG(dll, nm, bytes, ord, fl)                                                                         \
+    static uint64_t n_##dll##_##nm(uint32_t *a);                                                                 \
+    __attribute__((used, section("__DATA,pe2nat"))) static const pe2_native r_##dll##_##nm =                     \
+        {#dll ".dll", #nm, n_##dll##_##nm, bytes, ord, fl};                                                      \
+    static uint64_t n_##dll##_##nm(uint32_t *a)
+#define NATIVE(dll, nm, n)        PE2_REG(dll, nm, 4 * (n), 0, 0)
+#define CDECL(dll, nm)            PE2_REG(dll, nm, 0, 0, 0)
+#define NATIVE_ORD(dll, nm, o, n) PE2_REG(dll, nm, 4 * (n), o, 0)
+
+/* TEB layout (Windows x86 offsets that game code reads through fs:) */
+#define TEB_SEH      0x00
+#define TEB_STACKTOP 0x04
+#define TEB_STACKLIM 0x08
+#define TEB_SELF     0x18
+#define TEB_PID      0x20
+#define TEB_TID      0x24
+#define TEB_TLSPTR   0x2c
+#define TEB_PEB      0x30
+#define TEB_LASTERR  0x34
+#define TEB_TLSSLOTS 0xe10
+#define TEB_FRET     0xff0     /* double result handed to the bridge (private) */
+#define TEB_FRETFLAG 0xff8
+#define TEB_SIZE     0x2000     /* second page: native/game call chain */
+
+extern __thread uint8_t *pe2_teb;
+static inline uint32_t *teb32(uint32_t off) { return (uint32_t *)(pe2_teb + off); }
+static inline void set_last_error(uint32_t e) { *teb32(TEB_LASTERR) = e; }
+static inline uint64_t ret_double(double d) { memcpy(pe2_teb + TEB_FRET, &d, 8); *teb32(TEB_FRETFLAG) = 1; return 0; }
+
+/* low memory */
+void    *lo_alloc(uint32_t size, int zero);
+void     lo_free(void *p);
+void    *lo_realloc(void *p, uint32_t size, int zero);
+uint32_t lo_size(void *p);
+uint32_t pages_alloc(uint32_t size);             /* page-aligned, zeroed; 0 on failure */
+void     pages_free(uint32_t addr, uint32_t size);
+void     pe2_claim(uint32_t lo, uint32_t hi);
+char    *lo_strdup(const char *s);
+
+/* loader */
+void     pe2_init(int argc, char **argv);
+uint32_t pe2_load_library(const char *name);     /* HMODULE or 0 */
+uint32_t pe2_get_proc(uint32_t hmod, const char *name, uint32_t ordinal);
+uint32_t pe2_module_by_name(const char *name);
+const char *pe2_module_name(uint32_t hmod);
+uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n);
+uint32_t pe2_find_resource(uint32_t hmod, uint32_t name, uint32_t type, uint32_t *size);
+uint8_t *pe2_new_teb(uint32_t stack_size);
+void     pe2_thread_attach(int attach);
+void     pe2_run(const char *exe);
+extern const char *pe2_root;      /* host directory that is drive C: */
+extern const char *pe2_gamedir_win;  /* e.g. C:\BF2 */
+
+/* strings & paths */
+char    *w2u(const uint16_t *w);                 /* malloc'd UTF-8 */
+uint32_t u2w(const char *s, uint16_t *out, uint32_t cap);   /* returns chars written excl NUL */
+uint32_t wlen(const uint16_t *w);
+char    *win2host(const char *winpath);          /* malloc'd host path */
+void     host_errno_to_win(void);
+
+/* handles */
+enum { H_FILE = 1, H_EVENT, H_MUTEX, H_SEM, H_THREAD, H_FIND, H_CONSOLE, H_PROCESS, H_MAPPING, H_CHANGE };
+typedef struct hobj hobj;
+uint32_t h_new(int type, void *obj);
+void    *h_get(uint32_t h, int type);
+int      h_type(uint32_t h);
+int      h_close(uint32_t h);

@@ -1,0 +1,265 @@
+/* advapi32 (registry), ws2_32/wsock32 (sockets), user32/shell32/dbghelp/psapi pieces the server needs. */
+#include "pe2.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---------------- registry: flat store "KEY\tNAME\tTYPE\tDATA" persisted in $PE2_ROOT/registry.txt ---------------- */
+typedef struct { char *key, *name; uint32_t type, len; uint8_t *data; } regval;
+static regval g_rv[4096]; static uint32_t g_nrv; static char *g_keys[4096]; static uint32_t g_nkeys;
+static pthread_mutex_t g_rl = PTHREAD_MUTEX_INITIALIZER; static int g_rloaded;
+static char *lower_dup(const char *s) { char *d = strdup(s); for (char *p = d; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; return d; }
+static void key_add(const char *k) { for (uint32_t i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) return; if (g_nkeys < 4096) g_keys[g_nkeys++] = strdup(k); }
+static void reg_load(void) {
+    if (g_rloaded) return; g_rloaded = 1;
+    char p[1024]; snprintf(p, sizeof p, "%s/registry.txt", pe2_root);
+    FILE *f = fopen(p, "r"); if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        char *k = strtok(line, "\t\n"), *n = strtok(0, "\t\n"), *t = strtok(0, "\t\n"), *d = strtok(0, "\n");
+        if (!k) continue;
+        char *lk = lower_dup(k); key_add(lk);
+        if (!n || !t) { free(lk); continue; }
+        /* every parent key exists too */
+        for (char *q = lk; (q = strchr(q, '\\')); q++) { *q = 0; key_add(lk); *q = '\\'; }
+        regval *v = &g_rv[g_nrv++]; v->key = lk; v->name = lower_dup(strcmp(n, "@") ? n : ""); v->type = atoi(t);
+        if (!d) d = "";
+        if (v->type == 4) { uint32_t x = strtoul(d, 0, 0); v->data = malloc(4); memcpy(v->data, &x, 4); v->len = 4; }
+        else { v->len = strlen(d) + 1; v->data = (uint8_t *)strdup(d); }
+    }
+    fclose(f);
+}
+static void reg_save(void) {
+    char p[1024], t[1040]; snprintf(p, sizeof p, "%s/registry.txt", pe2_root); snprintf(t, sizeof t, "%s.tmp", p);
+    FILE *f = fopen(t, "w"); if (!f) return;
+    for (uint32_t i = 0; i < g_nkeys; i++) fprintf(f, "%s\n", g_keys[i]);
+    for (uint32_t i = 0; i < g_nrv; i++) {
+        regval *v = &g_rv[i];
+        if (v->type == 4) fprintf(f, "%s\t%s\t4\t%u\n", v->key, *v->name ? v->name : "@", *(uint32_t *)v->data);
+        else if (v->type == 1 || v->type == 2) fprintf(f, "%s\t%s\t%u\t%.*s\n", v->key, *v->name ? v->name : "@", v->type, (int)(v->len ? v->len - 1 : 0), v->data);
+    }
+    fclose(f); rename(t, p);
+}
+static const char *root_name(uint32_t h) {
+    switch (h) { case 0x80000000: return "hkey_classes_root"; case 0x80000001: return "hkey_current_user";
+                 case 0x80000002: return "hkey_local_machine"; case 0x80000003: return "hkey_users"; default: return 0; }
+}
+static char *key_path(uint32_t h, const char *sub) {
+    const char *base = root_name(h); if (!base) base = h_get(h, H_MAPPING);
+    if (!base) return 0;
+    char *r = malloc(strlen(base) + (sub ? strlen(sub) : 0) + 2);
+    if (sub && *sub) sprintf(r, "%s\\%s", base, sub); else strcpy(r, base);
+    char *l = lower_dup(r); free(r);
+    size_t n = strlen(l); while (n && l[n - 1] == '\\') l[--n] = 0;
+    return l;
+}
+static int key_exists(const char *k) { for (uint32_t i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) return 1; return 0; }
+NATIVE(advapi32, RegOpenKeyExA, 5) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], P(a[1])); int ok = k && key_exists(k);
+    pthread_mutex_unlock(&g_rl);
+    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: RegOpenKey %s -> %s\n", k ? k : "?", ok ? "ok" : "missing");
+    if (!ok) { free(k); return 2; }
+    *(uint32_t *)P(a[4]) = h_new(H_MAPPING, k); return 0;
+}
+NATIVE(advapi32, RegOpenKeyA, 3) { uint32_t b[5] = {a[0], a[1], 0, 0, a[2]}; return n_advapi32_RegOpenKeyExA(b); }
+NATIVE(advapi32, RegCreateKeyExA, 9) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], P(a[1])); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
+    int existed = key_exists(k);
+    for (char *q = k; (q = strchr(q, '\\')); q++) { *q = 0; key_add(k); *q = '\\'; }
+    key_add(k); reg_save();
+    pthread_mutex_unlock(&g_rl);
+    *(uint32_t *)P(a[7]) = h_new(H_MAPPING, k); if (a[8]) *(uint32_t *)P(a[8]) = existed ? 2 : 1;
+    return 0;
+}
+NATIVE(advapi32, RegCloseKey, 1) { if (!root_name(a[0])) { free(h_get(a[0], H_MAPPING)); h_close(a[0]); } return 0; }
+static regval *val_find(const char *k, const char *name) {
+    char *n = lower_dup(name ? name : "");
+    for (uint32_t i = 0; i < g_nrv; i++) if (!strcmp(g_rv[i].key, k) && !strcmp(g_rv[i].name, n)) { free(n); return &g_rv[i]; }
+    free(n); return 0;
+}
+NATIVE(advapi32, RegQueryValueExA, 6) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], 0); regval *v = k ? val_find(k, P(a[1])) : 0;
+    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: RegQueryValue %s\\%s -> %s\n", k ? k : "?", a[1] ? (char *)P(a[1]) : "@", v ? "ok" : "missing");
+    free(k);
+    if (!v) { pthread_mutex_unlock(&g_rl); return 2; }
+    if (a[3]) *(uint32_t *)P(a[3]) = v->type;
+    uint32_t ret = 0;
+    if (a[5]) {
+        uint32_t cap = *(uint32_t *)P(a[5]);
+        if (a[4] && cap < v->len) ret = 234; else if (a[4]) memcpy(P(a[4]), v->data, v->len);
+        *(uint32_t *)P(a[5]) = v->len;
+    }
+    pthread_mutex_unlock(&g_rl); return ret;
+}
+NATIVE(advapi32, RegSetValueExA, 6) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], 0); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
+    regval *v = val_find(k, P(a[1]));
+    if (!v && g_nrv < 4096) { v = &g_rv[g_nrv++]; v->key = k; v->name = lower_dup(a[1] ? (char *)P(a[1]) : ""); } else free(k);
+    if (v) { free(v->data); v->type = a[3]; v->len = a[5]; v->data = malloc(a[5] + 1); memcpy(v->data, P(a[4]), a[5]); v->data[a[5]] = 0; reg_save(); }
+    pthread_mutex_unlock(&g_rl); return 0;
+}
+NATIVE(advapi32, RegDeleteValueA, 2) { return 0; }
+NATIVE(advapi32, RegEnumKeyExA, 8) { return 259; }
+NATIVE(advapi32, RegEnumValueA, 8) { return 259; }
+NATIVE(advapi32, GetUserNameA, 2) { strcpy(P(a[0]), "Player"); *(uint32_t *)P(a[1]) = 7; return 1; }
+
+/* ---------------- sockets ---------------- */
+static void wsa_err(void) {
+    uint32_t e;
+    switch (errno) {
+    case EWOULDBLOCK: e = 10035; break; case EINPROGRESS: e = 10036; break; case EALREADY: e = 10037; break;
+    case ENOTSOCK: e = 10038; break; case EMSGSIZE: e = 10040; break; case EADDRINUSE: e = 10048; break;
+    case EADDRNOTAVAIL: e = 10049; break; case ENETUNREACH: e = 10051; break; case ECONNABORTED: e = 10053; break;
+    case ECONNRESET: e = 10054; break; case ENOBUFS: e = 10055; break; case EISCONN: e = 10056; break;
+    case ENOTCONN: e = 10057; break; case ETIMEDOUT: e = 10060; break; case ECONNREFUSED: e = 10061; break;
+    case EHOSTUNREACH: e = 10065; break; case EBADF: e = 10009; break; default: e = 10022;
+    }
+    set_last_error(e);
+}
+/* Windows sockaddr starts with u16 family; BSD has u8 len, u8 family */
+static socklen_t sa_in(uint32_t p, uint32_t len, struct sockaddr_storage *o) {
+    memset(o, 0, sizeof *o); if (!p) return 0;
+    if (len > sizeof *o) len = sizeof *o;
+    memcpy(o, P(p), len); uint16_t fam; memcpy(&fam, P(p), 2);
+    ((struct sockaddr *)o)->sa_family = fam; ((struct sockaddr *)o)->sa_len = len;
+    return len;
+}
+static void sa_out(struct sockaddr_storage *s, socklen_t n, uint32_t p, uint32_t plen) {
+    if (!p) return;
+    uint16_t fam = ((struct sockaddr *)s)->sa_family;
+    uint32_t cap = plen ? *(uint32_t *)P(plen) : n;
+    uint32_t k = n < cap ? n : cap;
+    memcpy(P(p), s, k); if (k >= 2) memcpy(P(p), &fam, 2);
+    if (plen) *(uint32_t *)P(plen) = n;
+}
+/* ws2_32 and wsock32 share ordinals except 10-12: ws2_32 10 ioctlsocket, 11 inet_addr, 12 inet_ntoa;
+   wsock32 10 inet_addr, 11 inet_ntoa, 12 ioctlsocket */
+#define BOTH2(ord_ws2, ord_wsock, nm, n, ...) \
+    static uint64_t sk_##nm(uint32_t *a) __VA_ARGS__ \
+    NATIVE_ORD(ws2_32, nm, ord_ws2, n) { return sk_##nm(a); } \
+    NATIVE_ORD(wsock32, nm, ord_wsock, n) { return sk_##nm(a); }
+#define BOTH(ord, nm, n, ...) BOTH2(ord, ord, nm, n, __VA_ARGS__)
+BOTH(23, socket, 3, { int s = socket(a[0], a[1], a[2]); if (s < 0) { wsa_err(); return 0xffffffff; } int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); return s; })
+BOTH(3, closesocket, 1, { return close(a[0]) ? (wsa_err(), 0xffffffff) : 0; })
+BOTH(2, bind, 3, { struct sockaddr_storage s; socklen_t l = sa_in(a[1], a[2], &s); return bind(a[0], (struct sockaddr *)&s, l) ? (wsa_err(), 0xffffffff) : 0; })
+BOTH(4, connect, 3, { struct sockaddr_storage s; socklen_t l = sa_in(a[1], a[2], &s); return connect(a[0], (struct sockaddr *)&s, l) ? (wsa_err(), 0xffffffff) : 0; })
+BOTH(13, listen, 2, { return listen(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
+BOTH(1, accept, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; int r = accept(a[0], (struct sockaddr *)&s, &l); if (r < 0) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[1], a[2]); return r; })
+BOTH(5, getpeername, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; if (getpeername(a[0], (struct sockaddr *)&s, &l)) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[1], a[2]); return 0; })
+BOTH(6, getsockname, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; if (getsockname(a[0], (struct sockaddr *)&s, &l)) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[1], a[2]); return 0; })
+BOTH(16, recv, 4, { ssize_t r = recv(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+BOTH(19, send, 4, { ssize_t r = send(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+BOTH(17, recvfrom, 6, { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(a[0], P(a[1]), a[2], a[3], (struct sockaddr *)&s, &l); if (r < 0) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[4], a[5]); return r; })
+BOTH(20, sendto, 6, { struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
+BOTH(21, setsockopt, 5, {
+    int lvl = a[1], opt = a[2];
+    if (lvl == 0xffff && opt == 0x80) { uint16_t *w = P(a[3]); struct linger lg = {w[0], w[1]}; setsockopt(a[0], SOL_SOCKET, SO_LINGER, &lg, sizeof lg); return 0; }
+    if (lvl == 0xffff && opt == 0xfffffffb) return 0;    /* SO_DONTLINGER */
+    if (setsockopt(a[0], lvl, opt, P(a[3]), a[4])) { if (errno == ENOPROTOOPT || errno == EINVAL) return 0; wsa_err(); return 0xffffffff; }
+    return 0;
+})
+BOTH(7, getsockopt, 5, { socklen_t l = *(uint32_t *)P(a[4]); if (getsockopt(a[0], a[1], a[2], P(a[3]), &l)) { wsa_err(); return 0xffffffff; } *(uint32_t *)P(a[4]) = l; return 0; })
+BOTH2(10, 12, ioctlsocket, 3, {
+    if (a[1] == 0x8004667e) { int fl = fcntl(a[0], F_GETFL); fcntl(a[0], F_SETFL, *(uint32_t *)P(a[2]) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK); return 0; }
+    if (a[1] == 0x4004667f) { int n = 0; ioctl(a[0], FIONREAD, &n); *(uint32_t *)P(a[2]) = n; return 0; }
+    set_last_error(10045); return 0xffffffff;
+})
+BOTH(18, select, 5, {
+    uint32_t *sets[3] = {a[1] ? P(a[1]) : 0, a[2] ? P(a[2]) : 0, a[3] ? P(a[3]) : 0};
+    struct pollfd pf[192]; int kind[192], n = 0; short ev[3] = {POLLIN, POLLOUT, POLLPRI};
+    for (int k = 0; k < 3; k++) if (sets[k]) for (uint32_t i = 0; i < sets[k][0] && i < 64; i++) { pf[n].fd = sets[k][1 + i]; pf[n].events = ev[k]; kind[n++] = k; }
+    int ms = -1; if (a[4]) { int32_t *tv = P(a[4]); ms = tv[0] * 1000 + tv[1] / 1000; }
+    int r = poll(pf, n, ms); if (r < 0) { wsa_err(); return 0xffffffff; }
+    for (int k = 0; k < 3; k++) if (sets[k]) sets[k][0] = 0;
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        short want = ev[kind[i]] | (kind[i] == 0 ? POLLHUP | POLLERR : kind[i] == 2 ? POLLERR : 0);
+        if (pf[i].revents & want) { uint32_t *s = sets[kind[i]]; s[1 + s[0]++] = pf[i].fd; total++; }
+    }
+    return total;
+})
+static uint64_t sk_fdisset(uint32_t *a) { uint32_t *s = P(a[1]); for (uint32_t i = 0; i < s[0]; i++) if (s[1 + i] == a[0]) return 1; return 0; }
+NATIVE_ORD(ws2_32, __WSAFDIsSet, 151, 2) { return sk_fdisset(a); }
+NATIVE_ORD(wsock32, __WSAFDIsSet, 151, 2) { return sk_fdisset(a); }
+BOTH(8, htonl, 1, { return htonl(a[0]); })
+BOTH(14, ntohl, 1, { return ntohl(a[0]); })
+BOTH(9, htons, 1, { return htons((uint16_t)a[0]); })
+BOTH(15, ntohs, 1, { return ntohs((uint16_t)a[0]); })
+BOTH2(11, 10, inet_addr, 1, { struct in_addr x; return inet_aton(P(a[0]), &x) ? x.s_addr : 0xffffffff; })
+static __thread char *t_ntoa;
+BOTH2(12, 11, inet_ntoa, 1, { if (!t_ntoa) t_ntoa = lo_alloc(32, 1); struct in_addr x = {a[0]}; strcpy(t_ntoa, inet_ntoa(x)); return A32(t_ntoa); })
+BOTH(57, gethostname, 2, { char h[256]; gethostname(h, sizeof h); char *d = strchr(h, '.'); if (d) *d = 0; snprintf(P(a[0]), a[1], "%s", h); return 0; })
+static __thread uint32_t *t_hostent;
+static uint64_t hostent_for(const char *name, uint32_t addr) {
+    struct addrinfo hint = {0}, *res = 0; hint.ai_family = AF_INET;
+    char tmp[64];
+    if (!name) { struct in_addr x = {addr}; snprintf(tmp, sizeof tmp, "%s", inet_ntoa(x)); name = tmp; }
+    if (getaddrinfo(name, 0, &hint, &res) || !res) { set_last_error(11001); return 0; }
+    if (!t_hostent) t_hostent = lo_alloc(512, 1);
+    uint32_t *h = t_hostent; memset(h, 0, 512);
+    char *nm = (char *)(h + 40); snprintf(nm, 128, "%s", name);
+    uint32_t *list = h + 8, *addrs = h + 24; int n = 0;
+    for (struct addrinfo *r = res; r && n < 8; r = r->ai_next) { addrs[n] = ((struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr; list[n] = A32(&addrs[n]); n++; }
+    freeaddrinfo(res);
+    h[0] = A32(nm); h[1] = A32(h + 6); h[2] = 2 | (4 << 16); h[3] = A32(list);
+    return A32(h);
+}
+BOTH(52, gethostbyname, 1, { return hostent_for(P(a[0]), 0); })
+BOTH(51, gethostbyaddr, 3, { return hostent_for(0, *(uint32_t *)P(a[0])); })
+BOTH(53, getprotobyname, 1, { set_last_error(11001); return 0; })
+BOTH(55, getservbyname, 2, { set_last_error(11001); return 0; })
+BOTH(56, getservbyport, 2, { set_last_error(11001); return 0; })
+BOTH(111, WSAGetLastError, 0, { return *teb32(TEB_LASTERR); })
+BOTH(112, WSASetLastError, 1, { set_last_error(a[0]); return 0; })
+BOTH(115, WSAStartup, 2, { uint8_t *d = P(a[1]); memset(d, 0, 400); *(uint16_t *)d = a[0]; *(uint16_t *)(d + 2) = 0x202; strcpy((char *)d + 4, "WinSock 2.0"); *(uint16_t *)(d + 390) = 32767; return 0; })
+BOTH(116, WSACleanup, 0, { return 0; })
+NATIVE(ws2_32, WSAIoctl, 9) { set_last_error(10045); return 0xffffffff; }
+
+/* ---------------- user32 (server side), shell32, dbghelp, psapi ---------------- */
+NATIVE(user32, PeekMessageA, 5) { return 0; }
+NATIVE(user32, TranslateMessage, 1) { return 0; }
+NATIVE(user32, DispatchMessageA, 1) { return 0; }
+NATIVE(user32, MessageBoxA, 4) { fprintf(stderr, "pe2: MessageBox [%s] %s\n", a[2] ? (char *)P(a[2]) : "", a[1] ? (char *)P(a[1]) : ""); return 1; }
+NATIVE(user32, SystemParametersInfoA, 4) { if (a[2]) memset(P(a[2]), 0, 4); return 1; }
+static const char *csidl_path(uint32_t c) {
+    switch (c & 0xff) {
+    case 0x05: return "C:\\Documents and Settings\\Player\\My Documents";
+    case 0x1a: return "C:\\Documents and Settings\\Player\\Application Data";
+    case 0x1c: return "C:\\Documents and Settings\\Player\\Local Settings\\Application Data";
+    case 0x23: return "C:\\Documents and Settings\\All Users\\Application Data";
+    case 0x26: return "C:\\Program Files";
+    default: return "C:\\Documents and Settings\\Player";
+    }
+}
+static void mkdirs_host(const char *win) {
+    char *h = win2host(win);
+    for (char *p = h + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(h, 0755); *p = '/'; }
+    mkdir(h, 0755); free(h);
+}
+NATIVE(shell32, SHGetFolderPathW, 5) { const char *p = csidl_path(a[1]); mkdirs_host(p); u2w(p, P(a[4]), 260); return 0; }
+NATIVE(shell32, SHGetFolderPathA, 5) { const char *p = csidl_path(a[1]); mkdirs_host(p); snprintf(P(a[4]), 260, "%s", p); return 0; }
+NATIVE(shell32, SHGetSpecialFolderPathA, 4) { const char *p = csidl_path(a[2]); mkdirs_host(p); snprintf(P(a[1]), 260, "%s", p); return 1; }
+NATIVE(shell32, SHFileOperationW, 1) { return 0; }
+NATIVE(shell32, ShellExecuteExA, 1) { set_last_error(2); return 0; }
+NATIVE(shell32, ShellExecuteA, 6) { return 2; }
+NATIVE(dbghelp, MiniDumpWriteDump, 7) { return 0; }
+NATIVE(psapi, GetModuleInformation, 4) { memset(P(a[2]), 0, a[3]); return 0; }
+NATIVE(psapi, GetProcessMemoryInfo, 3) { memset(P(a[1]), 0, a[2]); return 1; }
+NATIVE(psapi, EnumProcessModules, 4) { *(uint32_t *)P(a[3]) = 0; return 1; }

@@ -1,0 +1,637 @@
+/* kernel32: memory, threads, synchronization, process, environment, modules, exceptions, time, locale. */
+#include "pe2.h"
+#include <errno.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+#include <ctype.h>
+
+#define TRUE_ 1
+static int trace(void) { static int t = -1; if (t < 0) t = getenv("PE2_TRACE") != 0; return t; }
+
+/* ---------------- heap / virtual memory ---------------- */
+NATIVE(kernel32, HeapCreate, 3) { return 0x00150000; }
+NATIVE(kernel32, HeapDestroy, 1) { return 1; }
+NATIVE(kernel32, GetProcessHeap, 0) { return 0x00150000; }
+NATIVE(kernel32, HeapAlloc, 3) { void *p = lo_alloc(a[2], a[1] & 8); if (!p) set_last_error(8); return A32(p); }
+NATIVE(kernel32, HeapFree, 3) { lo_free(P(a[2])); return 1; }
+NATIVE(kernel32, HeapReAlloc, 4) {
+    if (a[1] & 0x10) { if (a[3] <= lo_size(P(a[2]))) return a[2]; set_last_error(8); return 0; }   /* in place only */
+    return A32(lo_realloc(P(a[2]), a[3], a[1] & 8));
+}
+NATIVE(kernel32, HeapSize, 3) { return lo_size(P(a[2])); }
+NATIVE(kernel32, HeapValidate, 3) { return 1; }
+NATIVE(kernel32, HeapCompact, 2) { return 0x100000; }
+NATIVE(kernel32, HeapWalk, 2) { set_last_error(259); return 0; }
+NATIVE(kernel32, LocalAlloc, 2) { return A32(lo_alloc(a[1], a[0] & 0x40)); }
+NATIVE(kernel32, LocalFree, 1) { lo_free(P(a[0])); return 0; }
+NATIVE(kernel32, GlobalAlloc, 2) { return A32(lo_alloc(a[1], a[0] & 0x40)); }
+NATIVE(kernel32, GlobalFree, 1) { lo_free(P(a[0])); return 0; }
+NATIVE(kernel32, GlobalLock, 1) { return a[0]; }
+NATIVE(kernel32, GlobalUnlock, 1) { return 1; }
+
+typedef struct { uint32_t base, size; } resv;
+static resv g_resv[16384]; static uint32_t g_nresv;
+static pthread_mutex_t g_vl = PTHREAD_MUTEX_INITIALIZER;
+static resv *resv_find(uint32_t addr) {
+    for (uint32_t i = 0; i < g_nresv; i++) if (addr >= g_resv[i].base && addr < g_resv[i].base + g_resv[i].size) return &g_resv[i];
+    return 0;
+}
+NATIVE(kernel32, VirtualAlloc, 4) {
+    uint32_t addr = a[0], size = (a[1] + 0xfff) & ~0xfffu;
+    pthread_mutex_lock(&g_vl);
+    resv *r = addr ? resv_find(addr) : 0;
+    pthread_mutex_unlock(&g_vl);
+    if (addr) {
+        if (r) return addr & ~0xfffu;            /* commit inside a reservation: memory is already there and zero */
+        set_last_error(487); return 0;           /* cannot place at an arbitrary address */
+    }
+    uint32_t base = pages_alloc(size);
+    if (!base) { set_last_error(8); return 0; }
+    pthread_mutex_lock(&g_vl);
+    if (g_nresv < 16384) g_resv[g_nresv++] = (resv){base, size};
+    pthread_mutex_unlock(&g_vl);
+    return base;
+}
+NATIVE(kernel32, VirtualFree, 3) {
+    pthread_mutex_lock(&g_vl);
+    resv *r = resv_find(a[0]);
+    if (!r) { pthread_mutex_unlock(&g_vl); set_last_error(487); return 0; }
+    if (a[2] & 0x8000) {                                    /* MEM_RELEASE */
+        resv v = *r; *r = g_resv[--g_nresv];
+        pthread_mutex_unlock(&g_vl);
+        pages_free(v.base, v.size);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_vl);
+    uint32_t s = a[0] & ~0xfffu, n = (a[1] + (a[0] & 0xfff) + 0xfff) & ~0xfffu;   /* MEM_DECOMMIT: zero it */
+    mmap(P(s), n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    return 1;
+}
+NATIVE(kernel32, VirtualProtect, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 4; return 1; }
+NATIVE(kernel32, VirtualQuery, 3) {
+    uint32_t *m = P(a[1]); uint32_t page = a[0] & ~0xfffu;
+    pthread_mutex_lock(&g_vl); resv *r = resv_find(a[0]); pthread_mutex_unlock(&g_vl);
+    m[0] = page; m[1] = r ? r->base : page; m[2] = 4;
+    m[3] = r ? r->base + r->size - page : 0x1000; m[4] = 0x1000; m[5] = 4; m[6] = 0x20000;
+    return 28;
+}
+NATIVE(kernel32, VirtualLock, 2) { return 1; }
+NATIVE(kernel32, IsBadReadPtr, 2) { return a[0] == 0; }
+NATIVE(kernel32, IsBadWritePtr, 2) { return a[0] == 0; }
+NATIVE(kernel32, IsBadCodePtr, 1) { return a[0] == 0; }
+
+NATIVE(kernel32, GetSystemInfo, 1) {
+    uint32_t *s = P(a[0]); int n = 1; size_t l = sizeof n; sysctlbyname("hw.logicalcpu", &n, &l, 0, 0);
+    s[0] = 0; s[1] = 0x1000; s[2] = 0x10000; s[3] = 0x7ffeffff; s[4] = n >= 32 ? 0xffffffffu : (1u << n) - 1;
+    s[5] = n; s[6] = 586; s[7] = 0x10000; s[8] = 6 | (0x0f00 << 16);
+    return 0;
+}
+NATIVE(kernel32, GlobalMemoryStatus, 1) {
+    uint32_t *m = P(a[0]);
+    m[0] = 32; m[1] = 30; m[2] = 0x7fff0000; m[3] = 0x60000000; m[4] = 0x7fff0000; m[5] = 0x60000000; m[6] = 0x7ffe0000; m[7] = 0x60000000;
+    return 0;
+}
+
+/* ---------------- TLS ---------------- */
+static uint64_t g_tlsmask; static pthread_mutex_t g_tl = PTHREAD_MUTEX_INITIALIZER;
+NATIVE(kernel32, TlsAlloc, 0) {
+    pthread_mutex_lock(&g_tl);
+    for (int i = 0; i < 64; i++) if (!(g_tlsmask >> i & 1)) { g_tlsmask |= 1ull << i; pthread_mutex_unlock(&g_tl); return i; }
+    pthread_mutex_unlock(&g_tl); return 0xffffffff;
+}
+NATIVE(kernel32, TlsFree, 1) { pthread_mutex_lock(&g_tl); g_tlsmask &= ~(1ull << (a[0] & 63)); pthread_mutex_unlock(&g_tl); return 1; }
+NATIVE(kernel32, TlsGetValue, 1) { set_last_error(0); return a[0] < 64 ? *teb32(TEB_TLSSLOTS + 4 * a[0]) : 0; }
+NATIVE(kernel32, TlsSetValue, 2) { if (a[0] >= 64) return 0; *teb32(TEB_TLSSLOTS + 4 * a[0]) = a[1]; return 1; }
+
+/* ---------------- interlocked ---------------- */
+NATIVE(kernel32, InterlockedIncrement, 1) { return (uint32_t)atomic_fetch_add((_Atomic int32_t *)P(a[0]), 1) + 1; }
+NATIVE(kernel32, InterlockedDecrement, 1) { return (uint32_t)atomic_fetch_sub((_Atomic int32_t *)P(a[0]), 1) - 1; }
+NATIVE(kernel32, InterlockedExchange, 2) { return (uint32_t)atomic_exchange((_Atomic int32_t *)P(a[0]), (int32_t)a[1]); }
+NATIVE(kernel32, InterlockedExchangeAdd, 2) { return (uint32_t)atomic_fetch_add((_Atomic int32_t *)P(a[0]), (int32_t)a[1]); }
+NATIVE(kernel32, InterlockedCompareExchange, 3) {
+    int32_t exp = a[2]; atomic_compare_exchange_strong((_Atomic int32_t *)P(a[0]), &exp, (int32_t)a[1]); return (uint32_t)exp;
+}
+
+/* ---------------- critical sections: struct {DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount} ---------------- */
+/* cs[4] (LockSemaphore) holds 0x80000000 | index of a native recursive mutex; deleted indices are reused */
+#define MAXCS (1u << 20)
+static pthread_mutex_t **g_cs; static uint32_t g_ncs, *g_csfree, g_ncsfree; static pthread_mutex_t g_csl = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t *cs_mutex(uint32_t *cs) {
+    if (!cs[4]) {
+        pthread_mutex_lock(&g_csl);
+        if (!cs[4]) {
+            if (!g_cs) { g_cs = calloc(MAXCS, sizeof *g_cs); g_csfree = malloc(MAXCS * sizeof *g_csfree); }
+            uint32_t idx;
+            if (g_ncsfree) idx = g_csfree[--g_ncsfree];
+            else {
+                if (g_ncs + 1 >= MAXCS) { fprintf(stderr, "pe2: too many critical sections\n"); exit(70); }
+                idx = ++g_ncs;
+                pthread_mutex_t *m = malloc(sizeof *m); pthread_mutexattr_t at; pthread_mutexattr_init(&at);
+                pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(m, &at);
+                g_cs[idx] = m;
+            }
+            cs[4] = idx | 0x80000000u;
+        }
+        pthread_mutex_unlock(&g_csl);
+    }
+    return g_cs[cs[4] & 0x7fffffff];
+}
+NATIVE(kernel32, InitializeCriticalSection, 1) { uint32_t *cs = P(a[0]); memset(cs, 0, 24); cs[1] = 0xffffffff; cs_mutex(cs); return 0; }
+NATIVE(kernel32, InitializeCriticalSectionAndSpinCount, 2) { uint32_t *cs = P(a[0]); memset(cs, 0, 24); cs[1] = 0xffffffff; cs_mutex(cs); return 1; }
+NATIVE(kernel32, DeleteCriticalSection, 1) {
+    uint32_t *cs = P(a[0]);
+    if (cs[4] & 0x80000000u) {
+        pthread_mutex_lock(&g_csl); g_csfree[g_ncsfree++] = cs[4] & 0x7fffffff; pthread_mutex_unlock(&g_csl);
+        cs[4] = 0;
+    }
+    return 0;
+}
+NATIVE(kernel32, EnterCriticalSection, 1) {
+    uint32_t *cs = P(a[0]); pthread_mutex_lock(cs_mutex(cs));
+    cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 0;
+}
+NATIVE(kernel32, TryEnterCriticalSection, 1) {
+    uint32_t *cs = P(a[0]); if (pthread_mutex_trylock(cs_mutex(cs))) return 0;
+    cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 1;
+}
+NATIVE(kernel32, LeaveCriticalSection, 1) {
+    uint32_t *cs = P(a[0]); cs[1]--; if (--cs[2] == 0) cs[3] = 0; pthread_mutex_unlock(cs_mutex(cs)); return 0;
+}
+
+/* ---------------- waitable objects ---------------- */
+typedef struct { int manual, signaled; int32_t count, max; uint32_t owner; int rec; uint32_t exitcode; pthread_t th;
+                 uint32_t start, param, suspended; uint8_t *teb; } wobj;
+static pthread_mutex_t g_wl = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_wc = PTHREAD_COND_INITIALIZER;
+static void wake(void) { pthread_cond_broadcast(&g_wc); }
+
+NATIVE(kernel32, CreateEventA, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
+NATIVE(kernel32, CreateEventW, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
+NATIVE(kernel32, SetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
+NATIVE(kernel32, ResetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 0; pthread_mutex_unlock(&g_wl); return 1; }
+NATIVE(kernel32, PulseEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
+NATIVE(kernel32, CreateSemaphoreA, 4) { wobj *o = calloc(1, sizeof *o); o->count = a[1]; o->max = a[2]; set_last_error(0); return h_new(H_SEM, o); }
+NATIVE(kernel32, ReleaseSemaphore, 3) {
+    wobj *o = h_get(a[0], H_SEM); if (!o) return 0;
+    pthread_mutex_lock(&g_wl);
+    if (a[2]) *(uint32_t *)P(a[2]) = o->count;
+    if (o->count + (int32_t)a[1] > o->max) { pthread_mutex_unlock(&g_wl); set_last_error(298); return 0; }
+    o->count += a[1]; wake(); pthread_mutex_unlock(&g_wl); return 1;
+}
+static uint32_t mutex_create(uint32_t initial) {
+    wobj *o = calloc(1, sizeof *o);
+    if (initial) { o->owner = *teb32(TEB_TID); o->rec = 1; }
+    set_last_error(0); return h_new(H_MUTEX, o);
+}
+NATIVE(kernel32, CreateMutexA, 3) { return mutex_create(a[1]); }
+NATIVE(kernel32, CreateMutexW, 3) { return mutex_create(a[1]); }
+NATIVE(kernel32, ReleaseMutex, 1) {
+    wobj *o = h_get(a[0], H_MUTEX); if (!o) return 0;
+    pthread_mutex_lock(&g_wl);
+    if (o->owner != *teb32(TEB_TID)) { pthread_mutex_unlock(&g_wl); set_last_error(288); return 0; }
+    if (--o->rec == 0) { o->owner = 0; wake(); }
+    pthread_mutex_unlock(&g_wl); return 1;
+}
+
+static int try_take(uint32_t h, int consume) {
+    int t = h_type(h); wobj *o = h_get(h, 0); uint32_t me = *teb32(TEB_TID);
+    switch (t) {
+    case H_EVENT: if (!o->signaled) return 0; if (consume && !o->manual) o->signaled = 0; return 1;
+    case H_SEM: if (o->count <= 0) return 0; if (consume) o->count--; return 1;
+    case H_MUTEX: if (o->owner && o->owner != me) return 0; if (consume) { o->owner = me; o->rec++; } return 1;
+    case H_THREAD: return o->signaled;
+    case H_CHANGE: return 0;
+    default: return 1;
+    }
+}
+static uint32_t wait_many(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+    uint64_t ns = (uint64_t)dl.tv_nsec + (uint64_t)(ms % 1000) * 1000000; dl.tv_sec += ms / 1000 + ns / 1000000000; dl.tv_nsec = ns % 1000000000;
+    pthread_mutex_lock(&g_wl);
+    for (;;) {
+        if (all) {
+            int ok = 1; for (uint32_t i = 0; i < n; i++) ok &= try_take(hs[i], 0);
+            if (ok) { for (uint32_t i = 0; i < n; i++) try_take(hs[i], 1); pthread_mutex_unlock(&g_wl); return 0; }
+        } else for (uint32_t i = 0; i < n; i++) if (try_take(hs[i], 1)) { pthread_mutex_unlock(&g_wl); return i; }
+        if (ms == 0) break;
+        if (ms == 0xffffffff) pthread_cond_wait(&g_wc, &g_wl);
+        else if (pthread_cond_timedwait(&g_wc, &g_wl, &dl) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&g_wl);
+    return 0x102;
+}
+NATIVE(kernel32, WaitForSingleObject, 2) {
+    if (a[0] == 0xffffffff || a[0] == 0xfffffffe) { if (a[1]) usleep(a[1] == 0xffffffff ? 1000000 : a[1] * 1000); return 0x102; }
+    if (!h_type(a[0])) { set_last_error(6); return 0xffffffff; }
+    if (h_type(a[0]) == H_FILE) {               /* console input: signaled when stdin has data */
+        extern int file_fd(uint32_t); int fd = file_fd(a[0]);
+        if (fd == 0) { struct pollfd p = {0, POLLIN, 0}; return poll(&p, 1, a[1] == 0xffffffff ? -1 : (int)a[1]) > 0 ? 0 : 0x102; }
+        return 0;
+    }
+    return wait_many(1, &a[0], 0, a[1]);
+}
+NATIVE(kernel32, WaitForMultipleObjects, 4) { return wait_many(a[0], P(a[1]), a[2], a[3]); }
+
+/* ---------------- threads ---------------- */
+static void *thread_main(void *arg) {
+    wobj *o = arg;
+    pe2_teb = o->teb;
+    *teb32(TEB_TID) = (uint32_t)pthread_mach_thread_np(pthread_self());
+    pthread_mutex_lock(&g_wl);
+    while (o->suspended) pthread_cond_wait(&g_wc, &g_wl);
+    pthread_mutex_unlock(&g_wl);
+    pe2_thread_attach(1);
+    uint32_t r = (uint32_t)pe2_callback(o->start, &o->param, 1);
+    pthread_mutex_lock(&g_wl); o->exitcode = r; o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl);
+    return 0;
+}
+static __thread wobj *t_self;
+NATIVE(kernel32, CreateThread, 6) {
+    wobj *o = calloc(1, sizeof *o);
+    o->start = a[2]; o->param = a[3]; o->suspended = (a[4] & 4) != 0; o->exitcode = 259;
+    o->teb = pe2_new_teb(a[1]);
+    uint32_t h = h_new(H_THREAD, o);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
+    if (pthread_create(&o->th, &at, thread_main, o)) { h_close(h); set_last_error(8); return 0; }
+    pthread_detach(o->th);
+    uint32_t tid = (uint32_t)pthread_mach_thread_np(o->th);
+    ((uint32_t *)o->teb)[TEB_TID / 4] = tid;
+    if (a[5]) *(uint32_t *)P(a[5]) = tid;
+    if (trace()) fprintf(stderr, "pe2: CreateThread start=%#x tid=%u\n", a[2], tid);
+    return h;
+}
+NATIVE(kernel32, ResumeThread, 1) {
+    wobj *o = h_get(a[0], H_THREAD); if (!o) return 0xffffffff;
+    pthread_mutex_lock(&g_wl); uint32_t prev = o->suspended; o->suspended = 0; wake(); pthread_mutex_unlock(&g_wl);
+    return prev;
+}
+NATIVE(kernel32, SuspendThread, 1) { return 0; }
+NATIVE(kernel32, ExitThread, 1) {
+    (void)t_self; pe2_thread_attach(0);
+    /* the thread object is found through the TEB: mark every thread handle whose TEB is ours */
+    pthread_mutex_lock(&g_wl);
+    for (uint32_t h = 0x1000; h < 0x1000 + 4 * 65536; h += 4) {
+        wobj *o = h_type(h) == H_THREAD ? h_get(h, H_THREAD) : 0;
+        if (o && o->teb == pe2_teb) { o->exitcode = a[0]; o->signaled = 1; }
+    }
+    wake(); pthread_mutex_unlock(&g_wl);
+    pthread_exit(0);
+}
+NATIVE(kernel32, TerminateThread, 2) { fprintf(stderr, "pe2: TerminateThread not supported\n"); return 0; }
+NATIVE(kernel32, GetExitCodeThread, 2) { wobj *o = h_get(a[0], H_THREAD); if (!o) return 0; *(uint32_t *)P(a[1]) = o->signaled ? o->exitcode : 259; return 1; }
+NATIVE(kernel32, SetThreadPriority, 2) { return 1; }
+NATIVE(kernel32, GetThreadPriority, 1) { return 0; }
+NATIVE(kernel32, GetCurrentThread, 0) { return 0xfffffffe; }
+NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
+NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
+NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
+NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
+NATIVE(kernel32, SleepEx, 2) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
+NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
+NATIVE(kernel32, DuplicateHandle, 7) {
+    uint32_t src = a[1];
+    if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->exitcode = 259; src = h_new(H_THREAD, o); }
+    if (a[3]) *(uint32_t *)P(a[3]) = src;
+    return 1;
+}
+NATIVE(kernel32, CloseHandle, 1) {
+    int t = h_type(a[0]);
+    if (t == H_FILE) { extern void file_close(uint32_t); file_close(a[0]); }
+    if (!h_close(a[0])) { set_last_error(6); return 0; }
+    return 1;
+}
+
+/* ---------------- process ---------------- */
+NATIVE(kernel32, ExitProcess, 1) { fflush(0); if (trace()) fprintf(stderr, "pe2: ExitProcess(%u)\n", a[0]); _exit(a[0]); }
+NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) _exit(a[1]); return 0; }
+NATIVE(kernel32, CreateProcessA, 10) { set_last_error(2); return 0; }
+NATIVE(kernel32, CreateProcessW, 10) { set_last_error(2); return 0; }
+NATIVE(kernel32, OpenProcess, 3) { set_last_error(5); return 0; }
+NATIVE(kernel32, GetExitCodeProcess, 2) { *(uint32_t *)P(a[1]) = 259; return 1; }
+NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
+NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
+NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }
+NATIVE(kernel32, SetProcessAffinityMask, 2) { return 1; }
+NATIVE(kernel32, SetProcessWorkingSetSize, 3) { return 1; }
+NATIVE(kernel32, GetProcessTimes, 5) { for (int i = 1; i < 5; i++) memset(P(a[i]), 0, 8); return 1; }
+NATIVE(kernel32, GetThreadTimes, 5) { for (int i = 1; i < 5; i++) memset(P(a[i]), 0, 8); return 1; }
+NATIVE(kernel32, CreatePipe, 4) { set_last_error(120); return 0; }
+NATIVE(kernel32, PeekNamedPipe, 6) { set_last_error(120); return 0; }
+NATIVE(kernel32, GetOverlappedResult, 4) { set_last_error(120); return 0; }
+NATIVE(kernel32, GetLastError, 0) { return *teb32(TEB_LASTERR); }
+NATIVE(kernel32, SetLastError, 1) { set_last_error(a[0]); return 0; }
+NATIVE(kernel32, SetErrorMode, 1) { return 0; }
+NATIVE(kernel32, SetHandleCount, 1) { return a[0]; }
+NATIVE(kernel32, IsDebuggerPresent, 0) { return 0; }
+NATIVE(kernel32, Beep, 2) { return 1; }
+NATIVE(kernel32, OutputDebugStringA, 1) { if (trace()) fprintf(stderr, "dbg: %s", (char *)P(a[0])); return 0; }
+NATIVE(kernel32, GetVersion, 0) { return 0x0a280105; }    /* Windows XP, build 2600 */
+NATIVE(kernel32, GetVersionExA, 1) {
+    uint32_t *v = P(a[0]); uint32_t sz = v[0];
+    v[1] = 5; v[2] = 1; v[3] = 2600; v[4] = 2; strcpy((char *)&v[5], "Service Pack 2");
+    if (sz >= 156) { uint16_t *x = (uint16_t *)((char *)v + 148); x[0] = 2; x[1] = 0; x[2] = 0x100; }
+    return 1;
+}
+NATIVE(kernel32, GetComputerNameA, 2) { strcpy(P(a[0]), "MAC"); *(uint32_t *)P(a[1]) = 3; return 1; }
+
+/* ---------------- environment / command line ---------------- */
+static const char *g_env[64] = {"ALLUSERSPROFILE=C:\\Documents and Settings\\All Users", "COMPUTERNAME=MAC",
+    "NUMBER_OF_PROCESSORS=4", "OS=Windows_NT", "PATH=C:\\WINDOWS\\system32;C:\\WINDOWS", "PROCESSOR_ARCHITECTURE=x86",
+    "SystemDrive=C:", "SystemRoot=C:\\WINDOWS", "TEMP=C:\\TEMP", "TMP=C:\\TEMP", "USERNAME=Player",
+    "USERPROFILE=C:\\Documents and Settings\\Player", "windir=C:\\WINDOWS", 0};
+static int env_find(const char *k) {
+    size_t n = strlen(k);
+    for (int i = 0; g_env[i]; i++) if (!strncasecmp(g_env[i], k, n) && g_env[i][n] == '=') return i;
+    return -1;
+}
+NATIVE(kernel32, GetEnvironmentStrings, 0) {
+    size_t tot = 1; for (int i = 0; g_env[i]; i++) tot += strlen(g_env[i]) + 1;
+    char *b = lo_alloc(tot, 1), *p = b;
+    for (int i = 0; g_env[i]; i++) { strcpy(p, g_env[i]); p += strlen(p) + 1; }
+    return A32(b);
+}
+NATIVE(kernel32, GetEnvironmentStringsW, 0) {
+    size_t tot = 1; for (int i = 0; g_env[i]; i++) tot += strlen(g_env[i]) + 1;
+    uint16_t *b = lo_alloc(tot * 2, 1), *p = b;
+    for (int i = 0; g_env[i]; i++) p += u2w(g_env[i], p, 1024) + 1;
+    return A32(b);
+}
+NATIVE(kernel32, FreeEnvironmentStringsA, 1) { lo_free(P(a[0])); return 1; }
+NATIVE(kernel32, FreeEnvironmentStringsW, 1) { lo_free(P(a[0])); return 1; }
+NATIVE(kernel32, GetEnvironmentVariableA, 3) {
+    int i = env_find(P(a[0])); if (i < 0) { set_last_error(203); return 0; }
+    const char *v = strchr(g_env[i], '=') + 1; uint32_t n = strlen(v);
+    if (n + 1 > a[2]) return n + 1;
+    strcpy(P(a[1]), v); return n;
+}
+static void env_set(const char *k, const char *v) {
+    int i = env_find(k);
+    char *e = 0; if (v) { e = malloc(strlen(k) + strlen(v) + 2); sprintf(e, "%s=%s", k, v); }
+    if (i >= 0) { if (e) g_env[i] = e; else { while (g_env[i]) { g_env[i] = g_env[i + 1]; i++; } } }
+    else if (e) { int n = 0; while (g_env[n]) n++; if (n < 63) { g_env[n] = e; g_env[n + 1] = 0; } }
+}
+NATIVE(kernel32, SetEnvironmentVariableA, 2) { env_set(P(a[0]), a[1] ? P(a[1]) : 0); return 1; }
+NATIVE(kernel32, SetEnvironmentVariableW, 2) { char *k = w2u(P(a[0])), *v = a[1] ? w2u(P(a[1])) : 0; env_set(k, v); return 1; }
+
+static char *g_cmdline; static uint16_t *g_cmdlinew;
+void pe2_set_cmdline(const char *exe_win, int argc, char **argv) {
+    size_t n = strlen(exe_win) + 4; for (int i = 0; i < argc; i++) n += strlen(argv[i]) + 3;
+    char *c = malloc(n), *p = c; p += sprintf(p, "\"%s\"", exe_win);
+    for (int i = 0; i < argc; i++) p += sprintf(p, strchr(argv[i], ' ') ? " \"%s\"" : " %s", argv[i]);
+    g_cmdline = lo_strdup(c); g_cmdlinew = lo_alloc(n * 2 + 2, 1); u2w(c, g_cmdlinew, n + 1); free(c);
+}
+NATIVE(kernel32, GetCommandLineA, 0) { return A32(g_cmdline); }
+NATIVE(kernel32, GetCommandLineW, 0) { return A32(g_cmdlinew); }
+NATIVE(kernel32, GetStartupInfoA, 1) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; return 0; }
+NATIVE(kernel32, GetStartupInfoW, 1) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; return 0; }
+
+/* ---------------- modules ---------------- */
+extern uint32_t pe2_exe_base;
+NATIVE(kernel32, GetModuleHandleA, 1) {
+    if (!a[0]) return pe2_exe_base;
+    uint32_t h = pe2_module_by_name(P(a[0])); if (!h) set_last_error(126); return h;
+}
+NATIVE(kernel32, GetModuleHandleW, 1) {
+    if (!a[0]) return pe2_exe_base;
+    char *n = w2u(P(a[0])); uint32_t h = pe2_module_by_name(n); free(n); if (!h) set_last_error(126); return h;
+}
+static uint32_t modfilename(uint32_t h, char *out, uint32_t cap) {
+    const char *n = pe2_module_name(h ? h : pe2_exe_base);
+    if (!n) { set_last_error(126); return 0; }
+    char tmp[300]; int k = snprintf(tmp, sizeof tmp, "%s\\%s", pe2_gamedir_win, n);
+    if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
+    if (!cap) return 0;
+    snprintf(out, cap, "%s", tmp);
+    return (uint32_t)k < cap ? (uint32_t)k : cap;
+}
+NATIVE(kernel32, GetModuleFileNameA, 3) { return modfilename(a[0], P(a[1]), a[2]); }
+NATIVE(kernel32, GetModuleFileNameW, 3) { char t[300]; uint32_t n = modfilename(a[0], t, sizeof t); if (!n) return 0; return u2w(t, P(a[1]), a[2]); }
+NATIVE(kernel32, LoadLibraryA, 1) {
+    uint32_t h = pe2_load_library(P(a[0]));
+    if (trace() || !h) fprintf(stderr, "pe2: LoadLibrary(%s) = %#x\n", (char *)P(a[0]), h);
+    if (!h) set_last_error(126);
+    return h;
+}
+NATIVE(kernel32, LoadLibraryExA, 3) { uint32_t h = pe2_load_library(P(a[0])); if (!h) { fprintf(stderr, "pe2: LoadLibraryEx(%s) failed\n", (char *)P(a[0])); set_last_error(126); } return h; }
+NATIVE(kernel32, LoadLibraryW, 1) { char *n = w2u(P(a[0])); uint32_t h = pe2_load_library(n); if (!h) fprintf(stderr, "pe2: LoadLibraryW(%s) failed\n", n); free(n); return h; }
+NATIVE(kernel32, FreeLibrary, 1) { return 1; }
+NATIVE(kernel32, DisableThreadLibraryCalls, 1) { return 1; }
+NATIVE(kernel32, GetProcAddress, 2) {
+    uint32_t r = a[1] >> 16 ? pe2_get_proc(a[0], P(a[1]), 0) : pe2_get_proc(a[0], 0, a[1]);
+    if (!r) {
+        if (trace() || 1) fprintf(stderr, "pe2: GetProcAddress(%s, %s) = 0\n", pe2_module_name(a[0]) ? pe2_module_name(a[0]) : "?", a[1] >> 16 ? (char *)P(a[1]) : "#ord");
+        set_last_error(127);
+    }
+    return r;
+}
+NATIVE(kernel32, FindResourceA, 3) { uint32_t r = pe2_find_resource(a[0] ? a[0] : pe2_exe_base, a[1], a[2], 0); if (!r) set_last_error(1813); return r; }
+NATIVE(kernel32, LoadResource, 2) { return a[1] ? (a[0] ? a[0] : pe2_exe_base) + *(uint32_t *)P(a[1]) : 0; }
+NATIVE(kernel32, SizeofResource, 2) { return a[1] ? ((uint32_t *)P(a[1]))[1] : 0; }
+NATIVE(kernel32, LockResource, 1) { return a[0]; }
+NATIVE(kernel32, FreeResource, 1) { return 0; }
+NATIVE(kernel32, FormatMessageA, 7) {
+    char tmp[64]; snprintf(tmp, sizeof tmp, "Error %u.\r\n", a[2]);
+    if (a[0] & 0x100) { char *b = lo_strdup(tmp); *(uint32_t *)P(a[4]) = A32(b); return strlen(tmp); }
+    if (!a[5]) return 0; snprintf(P(a[4]), a[5], "%s", tmp); return strlen(P(a[4]));
+}
+
+/* ---------------- structured exceptions (x86 SEH chain at fs:[0]) ---------------- */
+NATIVE(kernel32, RaiseException, 4) {
+    uint32_t rec[20] = {0}, ctx[180] = {0}, disp = 0;
+    rec[0] = a[0]; rec[1] = a[1] & 1; rec[4] = a[2] > 15 ? 15 : a[2];
+    for (uint32_t i = 0; i < rec[4]; i++) rec[5 + i] = ((uint32_t *)P(a[3]))[i];
+    ctx[0] = 0x10007;
+    if (trace()) fprintf(stderr, "pe2: RaiseException %#x\n", a[0]);
+    for (uint32_t f = *teb32(TEB_SEH); f != 0xffffffff && f; f = ((uint32_t *)P(f))[0]) {
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        uint32_t r = (uint32_t)pe2_callback(((uint32_t *)P(f))[1], args, 4);
+        if (r == 0) return 0;           /* ExceptionContinueExecution */
+        if (r != 1) break;              /* nested / collided: give up */
+    }
+    fprintf(stderr, "pe2: unhandled exception %#x (params %u: %#x %#x %#x)\n", a[0], rec[4], rec[5], rec[6], rec[7]);
+    fflush(0); _exit(74);
+}
+NATIVE(kernel32, RtlUnwind, 4) {
+    uint32_t rec_local[20] = {0}, ctx[180] = {0}, disp = 0;
+    uint32_t *rec = a[2] ? P(a[2]) : rec_local;
+    if (!a[2]) rec[0] = 0xc0000027;
+    rec[1] |= a[0] ? 2 : 6;            /* EXCEPTION_UNWINDING (| EXIT_UNWIND) */
+    uint32_t f = *teb32(TEB_SEH);
+    while (f != 0xffffffff && f && f != a[0]) {
+        uint32_t args[4] = {A32(rec), f, A32(ctx), A32(&disp)};
+        pe2_callback(((uint32_t *)P(f))[1], args, 4);
+        f = ((uint32_t *)P(f))[0];
+        *teb32(TEB_SEH) = f;
+    }
+    return 0;
+}
+NATIVE(kernel32, SetUnhandledExceptionFilter, 1) { return 0; }
+NATIVE(kernel32, UnhandledExceptionFilter, 1) { return 1; }
+
+/* ---------------- time ---------------- */
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_UPTIME_RAW, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static uint64_t unix_to_ft(uint64_t ns) { return ns / 100 + 116444736000000000ull; }
+static void put64(uint32_t p, uint64_t v) { memcpy(P(p), &v, 8); }
+static uint64_t get64(uint32_t p) { uint64_t v; memcpy(&v, P(p), 8); return v; }
+NATIVE(kernel32, GetTickCount, 0) { return (uint32_t)(mono_ns() / 1000000); }
+NATIVE(kernel32, QueryPerformanceFrequency, 1) { put64(a[0], 10000000); return 1; }
+NATIVE(kernel32, QueryPerformanceCounter, 1) { put64(a[0], mono_ns() / 100); return 1; }
+NATIVE(kernel32, GetSystemTimeAsFileTime, 1) { put64(a[0], unix_to_ft(now_ns())); return 0; }
+static void tm_to_st(struct tm *t, uint32_t ms, uint16_t *s) {
+    s[0] = t->tm_year + 1900; s[1] = t->tm_mon + 1; s[2] = t->tm_wday; s[3] = t->tm_mday;
+    s[4] = t->tm_hour; s[5] = t->tm_min; s[6] = t->tm_sec; s[7] = ms;
+}
+NATIVE(kernel32, GetLocalTime, 1) { uint64_t n = now_ns(); time_t s = n / 1000000000; struct tm t; localtime_r(&s, &t); tm_to_st(&t, n / 1000000 % 1000, P(a[0])); return 0; }
+NATIVE(kernel32, GetSystemTime, 1) { uint64_t n = now_ns(); time_t s = n / 1000000000; struct tm t; gmtime_r(&s, &t); tm_to_st(&t, n / 1000000 % 1000, P(a[0])); return 0; }
+NATIVE(kernel32, SetLocalTime, 1) { set_last_error(5); return 0; }
+NATIVE(kernel32, FileTimeToSystemTime, 2) {
+    uint64_t ft = get64(a[0]); if (ft < 116444736000000000ull) ft = 116444736000000000ull;
+    uint64_t ns = (ft - 116444736000000000ull) * 100; time_t s = ns / 1000000000; struct tm t; gmtime_r(&s, &t);
+    tm_to_st(&t, ns / 1000000 % 1000, P(a[1])); return 1;
+}
+NATIVE(kernel32, SystemTimeToFileTime, 2) {
+    uint16_t *s = P(a[0]); struct tm t = {0};
+    t.tm_year = s[0] - 1900; t.tm_mon = s[1] - 1; t.tm_mday = s[3]; t.tm_hour = s[4]; t.tm_min = s[5]; t.tm_sec = s[6];
+    put64(a[1], unix_to_ft((uint64_t)timegm(&t) * 1000000000ull + s[7] * 1000000ull)); return 1;
+}
+static int64_t tz_off_100ns(void) { time_t n = time(0); struct tm t; localtime_r(&n, &t); return (int64_t)t.tm_gmtoff * 10000000; }
+NATIVE(kernel32, FileTimeToLocalFileTime, 2) { put64(a[1], get64(a[0]) + tz_off_100ns()); return 1; }
+NATIVE(kernel32, LocalFileTimeToFileTime, 2) { put64(a[1], get64(a[0]) - tz_off_100ns()); return 1; }
+NATIVE(kernel32, SystemTimeToTzSpecificLocalTime, 3) {
+    uint64_t ft; uint32_t tmp[2]; uint32_t in[1] = {a[1]}; (void)in;
+    uint16_t *s = P(a[1]); struct tm t = {0};
+    t.tm_year = s[0] - 1900; t.tm_mon = s[1] - 1; t.tm_mday = s[3]; t.tm_hour = s[4]; t.tm_min = s[5]; t.tm_sec = s[6];
+    time_t u = timegm(&t); struct tm l; localtime_r(&u, &l); tm_to_st(&l, s[7], P(a[2])); (void)ft; (void)tmp; return 1;
+}
+NATIVE(kernel32, GetTimeZoneInformation, 1) {
+    uint8_t *z = P(a[0]); memset(z, 0, 172);
+    int32_t bias = (int32_t)(-tz_off_100ns() / 600000000); memcpy(z, &bias, 4);
+    u2w("Pacific Standard Time", (uint16_t *)(z + 4), 32);
+    return 0;
+}
+
+/* ---------------- locale and character conversion (code page 1252 treated as Latin-1) ---------------- */
+NATIVE(kernel32, GetACP, 0) { return 1252; }
+NATIVE(kernel32, GetOEMCP, 0) { return 437; }
+NATIVE(kernel32, IsValidCodePage, 1) { return 1; }
+NATIVE(kernel32, IsValidLocale, 2) { return 1; }
+NATIVE(kernel32, GetUserDefaultLCID, 0) { return 0x409; }
+NATIVE(kernel32, GetUserDefaultLangID, 0) { return 0x409; }
+NATIVE(kernel32, GetSystemDefaultLangID, 0) { return 0x409; }
+NATIVE(kernel32, GetThreadLocale, 0) { return 0x409; }
+NATIVE(kernel32, EnumSystemLocalesA, 2) { return 1; }
+NATIVE(kernel32, IsDBCSLeadByteEx, 2) { return 0; }
+NATIVE(kernel32, IsDBCSLeadByte, 1) { return 0; }
+NATIVE(kernel32, GetCPInfo, 2) { uint8_t *c = P(a[1]); memset(c, 0, 20); c[0] = 1; c[4] = '?'; return 1; }
+static const char *locale_str(uint32_t t) {
+    switch (t & 0xffff) {
+    case 0x1: return "0409"; case 0x3: return "ENU"; case 0x5: return "1"; case 0x7: return "USA";
+    case 0xb: return "437"; case 0x1004: return "1252"; case 0x1001: return "English"; case 0x1002: return "United States";
+    case 0xe: return "."; case 0xf: return ","; case 0x14: return "$"; case 0x1f: return "M/d/yyyy"; case 0x23: return "0";
+    case 0x24: return "2"; case 0x25: return "0"; case 0x1003: return "h:mm:ss tt"; case 0x28: return "AM"; case 0x29: return "PM";
+    case 0x4: return "English"; case 0x6: return "United States"; case 0x59: return "en"; case 0x5a: return "US";
+    default: return "";
+    }
+}
+NATIVE(kernel32, GetLocaleInfoA, 4) { const char *s = locale_str(a[1]); uint32_t n = strlen(s) + 1; if (!a[3]) return n; if (a[3] < n) { set_last_error(122); return 0; } memcpy(P(a[2]), s, n); return n; }
+NATIVE(kernel32, GetLocaleInfoW, 4) { const char *s = locale_str(a[1]); uint32_t n = strlen(s) + 1; if (!a[3]) return n; if (a[3] < n) { set_last_error(122); return 0; } u2w(s, P(a[2]), n); return n; }
+NATIVE(kernel32, MultiByteToWideChar, 6) {
+    const uint8_t *s = P(a[2]); int32_t n = a[3]; uint16_t *d = P(a[4]); uint32_t cap = a[5];
+    if (n == -1) n = strlen((const char *)s) + 1;
+    if (a[0] == 65001) {                                     /* UTF-8 */
+        char *tmp = malloc(n + 1); memcpy(tmp, s, n); tmp[n] = 0;
+        uint16_t *w = malloc((n + 1) * 2); uint32_t k = u2w(tmp, w, n + 1);
+        if (n && s[n - 1] == 0) k++;
+        if (cap) { if (k > cap) { free(tmp); free(w); set_last_error(122); return 0; } memcpy(d, w, k * 2); }
+        free(tmp); free(w); return k;
+    }
+    if (!cap) return n;
+    if ((uint32_t)n > cap) { set_last_error(122); return 0; }
+    for (int32_t i = 0; i < n; i++) d[i] = s[i];
+    return n;
+}
+NATIVE(kernel32, WideCharToMultiByte, 8) {
+    const uint16_t *s = P(a[2]); int32_t n = a[3]; uint8_t *d = P(a[4]); uint32_t cap = a[5];
+    if (n == -1) n = wlen(s) + 1;
+    if (a[0] == 65001) {
+        uint16_t *tmp = malloc((n + 1) * 2); memcpy(tmp, s, n * 2); tmp[n] = 0;
+        char *u = w2u(tmp); uint32_t k = strlen(u) + (n && s[n - 1] == 0 ? 1 : 0);
+        if (cap) { if (k > cap) { free(tmp); free(u); set_last_error(122); return 0; } memcpy(d, u, k); }
+        free(tmp); free(u); return k;
+    }
+    if (!cap) return n;
+    if ((uint32_t)n > cap) { set_last_error(122); return 0; }
+    for (int32_t i = 0; i < n; i++) d[i] = s[i] < 256 ? s[i] : '?';
+    if (a[7]) *(uint32_t *)P(a[7]) = 0;
+    return n;
+}
+static int cmp_flags(int c, uint32_t fl) { return (fl & 1) ? tolower(c) : c; }   /* NORM_IGNORECASE */
+static int sgn(int v) { return v < 0 ? 1 : v > 0 ? 3 : 2; }
+NATIVE(kernel32, CompareStringA, 6) {
+    const uint8_t *x = P(a[2]), *y = P(a[4]); int32_t nx = a[3], ny = a[5];
+    if (nx < 0) nx = strlen((const char *)x); if (ny < 0) ny = strlen((const char *)y);
+    for (int32_t i = 0; i < nx && i < ny; i++) { int c = cmp_flags(x[i], a[1]) - cmp_flags(y[i], a[1]); if (c) return sgn(c); }
+    return sgn(nx - ny);
+}
+NATIVE(kernel32, CompareStringW, 6) {
+    const uint16_t *x = P(a[2]), *y = P(a[4]); int32_t nx = a[3], ny = a[5];
+    if (nx < 0) nx = wlen(x); if (ny < 0) ny = wlen(y);
+    for (int32_t i = 0; i < nx && i < ny; i++) { int c = cmp_flags(x[i], a[1]) - cmp_flags(y[i], a[1]); if (c) return sgn(c); }
+    return sgn(nx - ny);
+}
+NATIVE(kernel32, LCMapStringA, 6) {
+    const uint8_t *s = P(a[2]); int32_t n = a[3]; uint8_t *d = P(a[4]);
+    if (n < 0) n = strlen((const char *)s) + 1;
+    if (!a[5]) return n;
+    for (int32_t i = 0; i < n && (uint32_t)i < a[5]; i++) d[i] = a[1] & 0x100 ? tolower(s[i]) : a[1] & 0x200 ? toupper(s[i]) : s[i];
+    return n;
+}
+NATIVE(kernel32, LCMapStringW, 6) {
+    const uint16_t *s = P(a[2]); int32_t n = a[3]; uint16_t *d = P(a[4]);
+    if (n < 0) n = wlen(s) + 1;
+    if (!a[5]) return n;
+    for (int32_t i = 0; i < n && (uint32_t)i < a[5]; i++) d[i] = s[i] < 128 ? (a[1] & 0x100 ? tolower(s[i]) : a[1] & 0x200 ? toupper(s[i]) : s[i]) : s[i];
+    return n;
+}
+static uint16_t ctype1(uint32_t c) {
+    uint16_t r = 0;
+    if (c < 256) {
+        if (isupper(c)) r |= 1; if (islower(c)) r |= 2; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8;
+        if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (c == ' ' || c == '\t') r |= 0x40; if (isxdigit(c)) r |= 0x80;
+        if (isalpha(c)) r |= 0x100;
+    } else r = 0x100;
+    return r;
+}
+NATIVE(kernel32, GetStringTypeA, 5) {
+    const uint8_t *s = P(a[2]); int32_t n = a[3]; uint16_t *o = P(a[4]);
+    if (n < 0) n = strlen((const char *)s) + 1;
+    for (int32_t i = 0; i < n; i++) o[i] = a[1] == 1 ? ctype1(s[i]) : 0;
+    return 1;
+}
+NATIVE(kernel32, GetStringTypeW, 4) {
+    const uint16_t *s = P(a[1]); int32_t n = a[2]; uint16_t *o = P(a[3]);
+    if (n < 0) n = wlen(s) + 1;
+    for (int32_t i = 0; i < n; i++) o[i] = a[0] == 1 ? ctype1(s[i]) : 0;
+    return 1;
+}
+NATIVE(kernel32, GetDateFormatA, 6) {
+    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else { uint32_t p[1] = {A32(st)}; n_kernel32_GetLocalTime(p); }
+    char t[32]; int k = snprintf(t, sizeof t, "%u/%u/%u", st[1], st[3], st[0]) + 1;
+    if (!a[5]) return k; snprintf(P(a[4]), a[5], "%s", t); return k;
+}
+NATIVE(kernel32, GetTimeFormatA, 6) {
+    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else { uint32_t p[1] = {A32(st)}; n_kernel32_GetLocalTime(p); }
+    char t[32]; int k = snprintf(t, sizeof t, "%02u:%02u:%02u", st[4], st[5], st[6]) + 1;
+    if (!a[5]) return k; snprintf(P(a[4]), a[5], "%s", t); return k;
+}

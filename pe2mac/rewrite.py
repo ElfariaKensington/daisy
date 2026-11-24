@@ -8,6 +8,7 @@ re-emitted as 64-bit code that keeps the original 32-bit register semantics:
   * The stack keeps 4-byte slots: push/pop/call/ret/leave/pushfd/popfd/pushad/popad are expanded into lea esp + mov.
   * Registers r8-r15 do not exist in 32-bit code, so they are free for the rewrite:
       r10d = original target of an indirect branch (kept for crash reports)
+      r9   = translated target of an indirect call
       r11  = scratch
       r14  = translation table base: new_address = dword [r14 + original_address*4]
       r15  = this thread's TEB (fs:[x] becomes [r15d + x])
@@ -39,10 +40,30 @@ UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds',
                'outsb', 'outsd', 'sysenter', 'retf', 'iretd', 'lcall', 'ljmp'}
 
 
+# The disassembler sometimes prints the wrong memory size for scalar SSE operands (e.g. comisd with xmmword),
+# which the assembler rejects. The size is fixed by the instruction, so set it from the mnemonic.
+SSE_DWORD = {'addss', 'subss', 'mulss', 'divss', 'sqrtss', 'maxss', 'minss', 'comiss', 'ucomiss', 'movss', 'cmpss',
+             'rcpss', 'rsqrtss', 'cvtss2sd', 'cvtss2si', 'cvttss2si', 'cvtsi2sd', 'cvtsi2ss', 'movd'}
+SSE_QWORD = {'addsd', 'subsd', 'mulsd', 'divsd', 'sqrtsd', 'maxsd', 'minsd', 'comisd', 'ucomisd', 'cmpsd', 'cvtsd2ss',
+             'cvtsd2si', 'cvttsd2si', 'movq', 'movlps', 'movhps', 'movlpd', 'movhpd', 'cvtps2pd', 'cvtdq2pd', 'cvtpi2ps',
+             'cvtpi2pd'}
+_SIZE_RE = __import__('re').compile(r'\b(xmmword|qword|dword) ptr')
+
+
+def fix_sse_size(m, text):
+    if 'ptr [' not in text or not ('xmm' in text or 'mm' in text):
+        return text
+    if m in SSE_DWORD:
+        return _SIZE_RE.sub('dword ptr', text)
+    if m in SSE_QWORD or (m == 'movsd' and 'xmm' in text):
+        return _SIZE_RE.sub('qword ptr', text)
+    return text
+
+
 class PE:
-    def __init__(self, path):
+    def __init__(self, path, newbase=None):
         self.path = path
-        self.b = b = open(path, 'rb').read()
+        self.b = b = bytearray(open(path, 'rb').read())
         pe = struct.unpack_from('<I', b, 0x3c)[0]
         if b[pe:pe + 4] != b'PE\0\0':
             raise SystemExit(f'{path}: not a PE file')
@@ -64,6 +85,15 @@ class PE:
             self.sections.append((name, va, vsize, rsize, rptr, chars))
         self.relocs = self._relocs()
         self.exports = self._exports()
+        self.orig_base = self.base
+        if newbase is not None and newbase != self.base:
+            # rebase now, so every address the disassembler prints is already the final one
+            delta = (newbase - self.base) & 0xffffffff
+            for r in self.relocs:
+                o = self.off(r)
+                if o is not None:
+                    struct.pack_into('<I', b, o, (struct.unpack_from('<I', b, o)[0] + delta) & 0xffffffff)
+            self.base = newbase
 
     def off(self, rva):
         for _, va, vs, rs, rp, _ in self.sections:
@@ -164,7 +194,8 @@ class Rewriter:
                             if speculative:
                                 return None
                             self.problems['reloc-not-on-field'].append(rva)
-                if speculative and (insn.mnemonic in UNSUPPORTED or insn.mnemonic in ('int3', 'hlt')):
+                # int3 after a call that never returns is ordinary padding: it ends the path, it does not disprove it
+                if speculative and insn.mnemonic in UNSUPPORTED:
                     return None
                 new[rva] = insn
                 m = insn.mnemonic
@@ -263,12 +294,17 @@ class Rewriter:
             return ['ud2']
         if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):
             raise ValueError('lock on control flow')
+        if (m in JCC or m in ('jecxz', 'jmp', 'call')) and ops[0].type == X.X86_OP_IMM \
+                and ops[0].imm - self.pe.base not in self.insns:
+            # only reachable through bytes that were never real code (data decoded after a no-return call)
+            return ['ud2']
         if m in JCC or m == 'jecxz' or (m == 'jmp' and ops[0].type == X.X86_OP_IMM):
             return [f'{m} {self.L(ops[0].imm - self.pe.base)}']
         if m == 'call':
             if ops[0].type == X.X86_OP_IMM:
                 return push_ret + [f'jmp {self.L(ops[0].imm - self.pe.base)}']
-            return [f'mov r10d, {self.operand(ops[0])}', 'mov r11d, dword ptr [r14 + r10*4]'] + push_ret + ['jmp r11']
+            # target in r9: r11 is needed to build the return address (r10 keeps the original target for crashes)
+            return [f'mov r10d, {self.operand(ops[0])}', 'mov r9d, dword ptr [r14 + r10*4]'] + push_ret + ['jmp r9']
         if m == 'jmp':
             return [f'mov r10d, {self.operand(ops[0])}', 'mov r11d, dword ptr [r14 + r10*4]', 'jmp r11']
         if m == 'ret':
@@ -293,7 +329,7 @@ class Rewriter:
             text = ', '.join(self.operand(o) for o in ops)
             pre = 'lock ' if insn.prefix[0] == 0xf0 else ''
             return [f'{pre}{m} {text}']
-        return [f'{m} {insn.op_str}'.rstrip()]
+        return [fix_sse_size(m, f'{m} {insn.op_str}'.rstrip())]
 
     def emit(self, out):
         pe = self.pe
@@ -319,8 +355,11 @@ class Rewriter:
         for rva in sorted(self.entries):
             if rva in self.insns:
                 w(f'    .long {rva + pe.base:#x}, 0\n    .quad {self.L(rva)}\n')
-        w(f'.globl _{self.prefix}_entrycount\n_{self.prefix}_entrycount:\n'
-          f'    .long {sum(1 for r in self.entries if r in self.insns)}\n')
+        n = sum(1 for r in self.entries if r in self.insns)
+        w(f'.globl _{self.prefix}_entrycount\n_{self.prefix}_entrycount:\n    .long {n}\n')
+        # module descriptor the loader reads: load base, entry count, entry map
+        w(f'.p2align 3\n.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .long {pe.base:#x}, {n}\n'
+          f'    .quad _{self.prefix}_entrymap\n')
 
 
 def main():
@@ -329,8 +368,9 @@ def main():
     ap.add_argument('pe')
     ap.add_argument('prefix')
     ap.add_argument('out')
+    ap.add_argument('--base', type=lambda v: int(v, 0))
     a = ap.parse_args()
-    pe = PE(a.pe)
+    pe = PE(a.pe, a.base)
     rw = Rewriter(pe, a.prefix)
     rw.discover()
     with open(a.out, 'w') as f:

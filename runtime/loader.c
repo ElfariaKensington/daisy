@@ -1,0 +1,372 @@
+/* pe2mac loader: maps rewritten PE modules at their (rebased) addresses, fills the translation table, resolves
+   imports against other rewritten modules or native implementations, runs TLS setup and DllMain, and provides
+   the native<->game call paths. */
+#include "pe2.h"
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+uint64_t pe2_call_game(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);
+extern char pe2_bridge[], pe2_missing[];
+extern const pe2_modreg pe2_modules[];          /* from the generated build file, NULL-terminated */
+
+__thread uint8_t *pe2_teb;
+static uint32_t *g_table;
+static const pe2_native *g_nat; static uint32_t g_nnat;
+uint32_t pe2_argbytes[8192];
+static uint32_t g_peb;
+const char *pe2_root = ".";
+const char *pe2_gamedir_win = "C:\\BF2";
+static const char *g_gamedir_host;
+
+/* ---------------- modules ---------------- */
+typedef struct {
+    char name[64]; uint32_t base, size, entry_rva, is_dll, tls_index, has_tls;
+    uint32_t tls_start, tls_end, tls_zero;
+} module;
+static module g_mods[64]; static uint32_t g_nmods;
+static uint32_t g_tls_count;
+static char g_missing[4096][96]; static uint32_t g_nmissing;
+static pthread_mutex_t g_ldr = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t rd32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t rd16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+static void fatal(const char *fmt, const char *a) { fprintf(stderr, "pe2: "); fprintf(stderr, fmt, a); fputc('\n', stderr); exit(70); }
+
+static int g_tracenat = -1;
+uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
+    if (g_tracenat < 0) g_tracenat = getenv("PE2_TRACE_NAT") != 0;
+    if (!g_tracenat) return g_nat[idx].fn(args);
+    uint64_t r = g_nat[idx].fn(args);
+    fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
+    return r;
+}
+
+void pe2_missing_c(uint32_t idx) {
+    fprintf(stderr, "pe2: game called unimplemented %s\n", idx < g_nmissing ? g_missing[idx] : "?");
+    fflush(stderr);
+    _exit(71);
+}
+
+static uint32_t make_stub(uint32_t at, uint32_t idx, void *target) {
+    uint8_t *s = P(at);
+    s[0] = 0x41; s[1] = 0xba; memcpy(s + 2, &idx, 4);                  /* mov r10d, idx */
+    s[6] = 0x49; s[7] = 0xbb; uint64_t t = (uint64_t)(uintptr_t)target; memcpy(s + 8, &t, 8);   /* movabs r11 */
+    s[16] = 0x41; s[17] = 0xff; s[18] = 0xe3;                           /* jmp r11 */
+    g_table[at] = at;
+    return at;
+}
+static uint32_t native_stub(uint32_t i) { return PE2_STUBS + 32 * i; }
+static uint32_t missing_stub(const char *dll, const char *name) {
+    uint32_t i = g_nmissing++;
+    if (i >= 4096) fatal("%s", "too many unresolved imports");
+    snprintf(g_missing[i], 96, "%s!%s", dll, name);
+    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_WRITE);
+    uint32_t s = make_stub(PE2_STUBS + 0x80000 + 32 * i, i, pe2_missing);
+    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
+    return s;
+}
+
+static int native_dll_known(const char *dll) {
+    for (uint32_t i = 0; i < g_nnat; i++) if (!strcasecmp(g_nat[i].dll, dll)) return 1;
+    return 0;
+}
+static uint32_t native_lookup(const char *dll, const char *name, uint32_t ordinal) {
+    for (uint32_t i = 0; i < g_nnat; i++) {
+        if (strcasecmp(g_nat[i].dll, dll)) continue;
+        if (name ? !strcmp(g_nat[i].name, name) : g_nat[i].ordinal == ordinal) return native_stub(i);
+    }
+    return 0;
+}
+/* pseudo HMODULEs for native DLLs: unique non-zero values in the stub page that no code is placed at */
+static const char *g_natdlls[128]; static uint32_t g_nnatdlls;
+static uint32_t native_hmod(const char *dll) {
+    for (uint32_t i = 0; i < g_nnatdlls; i++) if (!strcasecmp(g_natdlls[i], dll)) return PE2_STUBS + 0xf0000 + 0x100 * i;
+    if (!native_dll_known(dll)) return 0;
+    g_natdlls[g_nnatdlls] = strdup(dll);
+    return PE2_STUBS + 0xf0000 + 0x100 * g_nnatdlls++;
+}
+
+static module *mod_by_base(uint32_t b) { for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].base == b) return &g_mods[i]; return 0; }
+static const char *base_name(const char *p) { const char *s = strrchr(p, '\\'); if (!s) s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+uint32_t pe2_module_by_name(const char *name) {
+    const char *b = base_name(name);
+    char tmp[80]; snprintf(tmp, sizeof tmp, "%s", b);
+    if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
+    for (uint32_t i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i].name, tmp)) return g_mods[i].base;
+    return native_hmod(tmp);
+}
+const char *pe2_module_name(uint32_t h) {
+    module *m = mod_by_base(h);
+    if (m) return m->name;
+    if (h >= PE2_STUBS + 0xf0000 && (h - PE2_STUBS - 0xf0000) / 0x100 < g_nnatdlls) return g_natdlls[(h - PE2_STUBS - 0xf0000) / 0x100];
+    return 0;
+}
+
+static uint32_t export_of(uint32_t base, const char *name, uint32_t ordinal) {
+    uint8_t *img = P(base);
+    uint32_t pe = rd32(img + 0x3c), ed = rd32(img + pe + 24 + 96), esz = rd32(img + pe + 24 + 100);
+    if (!ed) return 0;
+    uint32_t obase = rd32(img + ed + 16), nf = rd32(img + ed + 20), nn = rd32(img + ed + 24);
+    uint32_t af = rd32(img + ed + 28), an = rd32(img + ed + 32), ao = rd32(img + ed + 36);
+    uint32_t idx = 0xffffffff;
+    if (name) { for (uint32_t i = 0; i < nn; i++) if (!strcmp((char *)img + rd32(img + an + 4 * i), name)) { idx = rd16(img + ao + 2 * i); break; } }
+    else if (ordinal >= obase && ordinal - obase < nf) idx = ordinal - obase;
+    if (idx == 0xffffffff) return 0;
+    uint32_t rva = rd32(img + af + 4 * idx);
+    if (rva >= ed && rva < ed + esz) {                     /* forwarder "DLL.Name" */
+        char fwd[128]; snprintf(fwd, sizeof fwd, "%s", (char *)img + rva);
+        char *dot = strchr(fwd, '.'); if (!dot) return 0; *dot = 0;
+        char dll[80]; snprintf(dll, sizeof dll, "%s.dll", fwd);
+        uint32_t h = pe2_load_library(dll);
+        return h ? pe2_get_proc(h, dot + 1, 0) : 0;
+    }
+    return base + rva;
+}
+
+uint32_t pe2_get_proc(uint32_t h, const char *name, uint32_t ordinal) {
+    if (mod_by_base(h)) return export_of(h, name, ordinal);
+    const char *dll = pe2_module_name(h);
+    return dll ? native_lookup(dll, name, ordinal) : 0;
+}
+
+static const pe2_modreg *find_reg(const char *name) {
+    for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name)) return r;
+    return 0;
+}
+
+static void tls_for_thread(uint8_t *teb);
+static uint32_t load_module(const char *name);
+
+uint32_t pe2_load_library(const char *name) {
+    char tmp[80]; snprintf(tmp, sizeof tmp, "%s", base_name(name));
+    if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
+    uint32_t h = pe2_module_by_name(tmp);
+    if (h) return h;
+    if (!find_reg(tmp)) return 0;
+    return load_module(tmp);
+}
+
+static char *read_file(const char *path, long *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(*n);
+    if (fread(b, 1, *n, f) != (size_t)*n) { fclose(f); free(b); return 0; }
+    fclose(f);
+    return b;
+}
+
+static uint32_t load_module(const char *name) {
+    pthread_mutex_lock(&g_ldr);
+    const pe2_modreg *r = find_reg(name);
+    if (!r) fatal("no rewritten module %s", name);
+    char path[1024]; snprintf(path, sizeof path, "%s/%s", g_gamedir_host, r->name);
+    long n; uint8_t *b = (uint8_t *)read_file(path, &n);
+    if (!b) fatal("cannot read %s", path);
+    uint32_t pe = rd32(b + 0x3c), opt = pe + 24;
+    uint16_t nsec = rd16(b + pe + 6), optsz = rd16(b + pe + 20), chars = rd16(b + pe + 22);
+    uint32_t hbase = rd32(b + opt + 28), size = (rd32(b + opt + 56) + 0xfff) & ~0xfffu, base = r->desc->base;
+    vm_address_t va = base;
+    pe2_claim(base, base + size);
+    if (vm_allocate(mach_task_self(), &va, size, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot map %s at its base", name);
+    uint8_t *img = P(base);
+    memcpy(img, b, rd32(b + opt + 60));
+    for (int i = 0; i < nsec; i++) {
+        const uint8_t *s = b + opt + optsz + 40 * i;
+        uint32_t sva = rd32(s + 12), rs = rd32(s + 16), rp = rd32(s + 20);
+        if (rs) memcpy(img + sva, b + rp, rs < (uint32_t)(n - rp) ? rs : (uint32_t)(n - rp));
+    }
+    free(b);
+    uint32_t delta = base - hbase;
+    if (delta) {                                            /* the rewriter rebased the code; rebase the data */
+        uint32_t rr = rd32(img + opt + 136), rs = rd32(img + opt + 140), o = rr;
+        while (o < rr + rs) {
+            uint32_t page = rd32(img + o), sz = rd32(img + o + 4);
+            if (sz < 8) break;
+            for (uint32_t k = 0; k < (sz - 8) / 2; k++) {
+                uint16_t e = rd16(img + o + 8 + 2 * k);
+                if (e >> 12 == 3) { uint32_t *p = (uint32_t *)(img + page + (e & 0xfff)); *p += delta; }
+            }
+            o += sz;
+        }
+        memcpy(img + opt + 28, &base, 4);
+    }
+    for (uint32_t i = 0; i < r->desc->count; i++) g_table[r->desc->map[i].orig] = (uint32_t)r->desc->map[i].neu;
+    module *m = &g_mods[g_nmods++];
+    snprintf(m->name, sizeof m->name, "%s", r->name);
+    m->base = base; m->size = size; m->entry_rva = rd32(img + opt + 16); m->is_dll = (chars & 0x2000) != 0;
+    pthread_mutex_unlock(&g_ldr);
+
+    /* imports */
+    uint32_t imp = rd32(img + opt + 104);
+    for (uint32_t d = imp; d && rd32(img + d + 12); d += 20) {
+        const char *dll = (char *)img + rd32(img + d + 12);
+        uint32_t oft = rd32(img + d), ft = rd32(img + d + 16);
+        uint32_t h = find_reg(dll) ? pe2_load_library(dll) : 0;
+        for (uint32_t k = 0;; k++) {
+            uint32_t e = rd32(img + (oft ? oft : ft) + 4 * k);
+            if (!e) break;
+            const char *fn = (e & 0x80000000u) ? 0 : (char *)img + e + 2;
+            uint32_t ord = e & 0xffff, addr = h ? export_of(h, fn, ord) : native_lookup(dll, fn, ord);
+            if (!addr) { char o[16]; snprintf(o, sizeof o, "#%u", ord); addr = missing_stub(dll, fn ? fn : o); }
+            memcpy(img + ft + 4 * k, &addr, 4);
+        }
+    }
+    /* static TLS */
+    uint32_t tlsd = rd32(img + opt + 96 + 8 * 9);
+    if (tlsd) {
+        m->has_tls = 1; m->tls_index = g_tls_count++;
+        m->tls_start = rd32(img + tlsd); m->tls_end = rd32(img + tlsd + 4); m->tls_zero = rd32(img + tlsd + 16);
+        uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
+        tls_for_thread(pe2_teb);
+    }
+    if (m->is_dll && m->entry_rva) {
+        uint32_t args[3] = {base, 1 /* DLL_PROCESS_ATTACH */, 0};
+        uint32_t ok = (uint32_t)pe2_callback(base + m->entry_rva, args, 3);
+        if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
+    }
+    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: loaded %s at %#x\n", m->name, base);
+    return base;
+}
+
+static void tls_for_thread(uint8_t *teb) {
+    uint32_t *arr = P(rd32(teb + TEB_TLSPTR));
+    for (uint32_t i = 0; i < g_nmods; i++) {
+        module *m = &g_mods[i];
+        if (!m->has_tls || arr[m->tls_index]) continue;
+        uint32_t tsz = m->tls_end - m->tls_start;
+        uint8_t *blk = lo_alloc(tsz + m->tls_zero, 1);
+        memcpy(blk, P(m->tls_start), tsz);
+        arr[m->tls_index] = A32(blk);
+    }
+}
+
+void pe2_thread_attach(int attach) {
+    tls_for_thread(pe2_teb);
+    for (uint32_t i = 0; i < g_nmods; i++)
+        if (g_mods[i].is_dll && g_mods[i].entry_rva) {
+            uint32_t args[3] = {g_mods[i].base, attach ? 2u : 3u, 0};
+            pe2_callback(g_mods[i].base + g_mods[i].entry_rva, args, 3);
+        }
+}
+
+/* ---------------- resources ---------------- */
+static uint32_t res_find(uint8_t *img, uint32_t root, uint32_t dir, uint32_t key) {
+    uint16_t nnamed = rd16(img + dir + 12), nid = rd16(img + dir + 14);
+    for (uint32_t i = 0; i < (uint32_t)nnamed + nid; i++) {
+        uint32_t ent = dir + 16 + 8 * i, nm = rd32(img + ent), off = rd32(img + ent + 4);
+        int match;
+        if (key == 0xffffffff) match = 1;                        /* first entry (language) */
+        else if (key >> 16) {                                    /* by name: key is a game pointer to ASCII */
+            if (!(nm & 0x80000000)) continue;
+            const uint16_t *s = (uint16_t *)(img + root + (nm & 0x7fffffff));
+            const char *k = P(key); uint16_t len = s[0]; match = strlen(k) == len;
+            for (uint16_t j = 0; match && j < len; j++) match = (s[1 + j] | 0x20) == (k[j] | 0x20);
+        } else match = !(nm & 0x80000000) && nm == key;
+        if (match) return off;
+    }
+    return 0;
+}
+uint32_t pe2_find_resource(uint32_t h, uint32_t name, uint32_t type, uint32_t *size) {
+    uint8_t *img = P(h);
+    if (!mod_by_base(h)) return 0;
+    uint32_t pe = rd32(img + 0x3c), root = rd32(img + pe + 24 + 96 + 8 * 2);
+    if (!root) return 0;
+    uint32_t o = res_find(img, root, root, type); if (!(o & 0x80000000)) return 0;
+    o = res_find(img, root, root + (o & 0x7fffffff), name); if (!(o & 0x80000000)) return 0;
+    o = res_find(img, root, root + (o & 0x7fffffff), 0xffffffff); if (!o || (o & 0x80000000)) return 0;
+    uint32_t data = root + o;
+    if (size) *size = rd32(img + data + 4);
+    return h + data;               /* HRSRC = address of the data entry {OffsetToData, Size, CodePage, 0} */
+}
+
+/* ---------------- threads, TEB, calls ---------------- */
+uint8_t *pe2_new_teb(uint32_t stack_size) {
+    stack_size = (stack_size < (1u << 20) ? (1u << 20) : stack_size + 0xfff) & ~0xfffu;
+    uint32_t stack = pages_alloc(stack_size), teb = pages_alloc(TEB_SIZE), tls = pages_alloc(0x1000);
+    if (!stack || !teb || !tls) fatal("%s", "out of low memory for a thread");
+    uint32_t *t = P(teb);
+    t[TEB_SEH / 4] = 0xffffffffu;
+    t[TEB_STACKTOP / 4] = stack + stack_size;
+    t[TEB_STACKLIM / 4] = stack;
+    t[TEB_SELF / 4] = teb;
+    t[TEB_PID / 4] = (uint32_t)getpid();
+    t[TEB_TID / 4] = (uint32_t)pthread_mach_thread_np(pthread_self());
+    t[TEB_TLSPTR / 4] = tls;
+    t[TEB_PEB / 4] = g_peb;
+    return P(teb);
+}
+
+uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
+    uint32_t neu = g_table[orig];
+    if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
+    volatile char here;
+    uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
+    if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
+    return pe2_call_game(neu, args, n, sp, (uint64_t)(uintptr_t)g_table, (uint64_t)(uintptr_t)pe2_teb);
+}
+
+static void crash(int sig, siginfo_t *si, void *uc_) {
+    _STRUCT_X86_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
+    fprintf(stderr, "pe2: signal %d rip=%#llx addr=%p r10=%#llx esp=%#llx ebp=%#llx eax=%#llx ecx=%#llx edx=%#llx\n",
+            sig, s->__rip, si->si_addr, s->__r10, s->__rsp, s->__rbp, s->__rax, s->__rcx, s->__rdx);
+    if (s->__rsp < 0x100000000ull) {
+        uint32_t *st = P(s->__rsp);
+        fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", st[0], st[1], st[2], st[3], st[4], st[5]);
+    }
+    _exit(72);
+}
+
+void pe2_init(int argc, char **argv) {
+    (void)argc;
+    unsigned long sz = 0;
+    g_nat = (const pe2_native *)getsectiondata(&_mh_execute_header, "__DATA", "pe2nat", &sz);
+    g_nnat = sz / sizeof(pe2_native);
+    if (g_nnat > 8192 || g_nnat * 32 > 0x80000) fatal("%s", "too many natives");
+    /* claim the low regions first: with a 4 KB page zero, the kernel is free to place other mappings below 4 GB */
+    lo_free(lo_alloc(16, 0));
+    pe2_claim(0x00010000, PE2_STUBS + PE2_STUBS_SZ);    /* module window + stubs */
+    vm_address_t a = PE2_STUBS;
+    if (vm_allocate(mach_task_self(), &a, PE2_STUBS_SZ, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("%s", "cannot map stubs");
+    g_table = mmap((void *)0x200000000ull, 1ull << 34, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (g_table == MAP_FAILED || (uintptr_t)g_table < 0x100000000ull) fatal("%s", "cannot map the translation table above 4 GB");
+    for (uint32_t i = 0; i < g_nnat; i++) { make_stub(native_stub(i), i, pe2_bridge); pe2_argbytes[i] = g_nat[i].argbytes; }
+    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
+    if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
+    g_peb = pages_alloc(0x1000);
+    pe2_teb = pe2_new_teb(8u << 20);
+    const char *root = getenv("PE2_ROOT");
+    char *exe_dir = strdup(argv[0]); char *sl = strrchr(exe_dir, '/');
+    if (sl) *sl = 0; else strcpy(exe_dir, ".");
+    char *abs_root = realpath(root ? root : exe_dir, 0);      /* absolute: the game changes the cwd */
+    if (!abs_root) fatal("cannot resolve root %s", root ? root : exe_dir);
+    pe2_root = abs_root;
+    char *gd = malloc(1024); snprintf(gd, 1024, "%s/BF2", pe2_root); g_gamedir_host = gd;
+    struct sigaction sa = {0};
+    sa.sa_sigaction = crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    stack_t ss = {.ss_sp = malloc(1 << 16), .ss_size = 1 << 16}; sigaltstack(&ss, 0);
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGFPE, &sa, 0);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+uint32_t pe2_exe_base;
+void pe2_run(const char *exe) {
+    const pe2_modreg *r = find_reg(exe);
+    if (!r) fatal("no rewritten module %s", exe);
+    pe2_exe_base = r->desc->base;                   /* GetModuleHandle(NULL) is used while DLLs initialize */
+    uint32_t base = load_module(exe);
+    module *m = mod_by_base(base);
+    pe2_call_game(g_table[base + m->entry_rva], 0, 0, rd32(pe2_teb + TEB_STACKTOP) - 64,
+                  (uint64_t)(uintptr_t)g_table, (uint64_t)(uintptr_t)pe2_teb);
+}

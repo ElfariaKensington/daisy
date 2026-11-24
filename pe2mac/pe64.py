@@ -119,7 +119,7 @@ def build(path, pfx, out, base=None, nogs=False):
             flags += [f'-Wl,-segaddr,{seg},{base+va:#x}', f'-Wl,-segprot,{seg},{prot},{prot}']
         f.write('.section __DATA,__const\n.p2align 3\n.globl _%s_mod\n_%s_mod:\n.quad %#x, %#x, %#x, %#x\n' % (pfx, pfx, base, p.size, p.entry, base + slot))
         f.write('.asciz "%s"\n' % os.path.basename(path).lower())
-    open(out + '.flags', 'w').write('\n'.join(flags))
+    open(out + '.flags', 'w').write('\n'.join(flags) + '\n')
     print(f'{os.path.basename(path)}: base {base:#x}, {len(p.functions())} functions, {nrel} relocations, {0 if nogs else len(good)} gs sites rewritten, {len(bad)} refused')
 
 # Detection only. A protected program is reported and refused; nothing here removes or works around protection.

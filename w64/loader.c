@@ -26,18 +26,21 @@ void w64_thread_attach(void) {
     *(uint64_t *)(t + 0x40) = getpid(); *(uint64_t *)(t + 0x48) = tid;
     void **arr = calloc(64, 8); *(void ***)(t + 0x58) = arr;
     for (uint32_t i = 0; i < g_tls_count; i++) { arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len); }
-    pthread_setspecific(g_key, t);
+    pthread_setspecific(g_key, t); w64_seh_thread();
 }
 void w64_init(void) {
     if (pthread_key_create(&g_key, 0)) abort();
-    w64_thread_attach();
+    w64_thread_attach(); w64_seh_init();
     /* the thunks read gs:[key*8]: prove that is where this macOS keeps the slot before any Windows code runs */
     uint64_t v; __asm__("movq %%gs:(%1), %0" : "=r"(v) : "r"((uint64_t)g_key * 8));
     if (v != (uint64_t)w64_teb()) { fprintf(stderr, "w64: thread slot is not at gs:[key*8]\n"); abort(); }
 }
 static void *find_native(const char *dll, const char *fn) {
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
-    for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, dll) && !strcmp(r[i].name, fn)) return r[i].fn;
+    /* the api-ms-* names and ntdll are doors to the same functions */
+    int crt = !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll");
+    const char *want = crt ? "msvcrt.dll" : !strncasecmp(dll, "api-ms-win-", 11) || !strcasecmp(dll, "ntdll.dll") || !strcasecmp(dll, "kernelbase.dll") ? "KERNEL32.dll" : dll;
+    for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
     return 0;
 }
 void *w64_export(const w64_mod *m, const char *name) {
@@ -98,3 +101,6 @@ void *w64_proc(void *h, const char *fn) {
     for (int i = 0; i < g_nmods; i++) if ((void *)g_mods[i]->base == h) return w64_export(g_mods[i], fn);
     return find_native(h, fn);
 }
+const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a - g_mods[i]->base < g_mods[i]->size) return g_mods[i]; return 0; }
+int w64_argc; char **w64_argv; const w64_mod *w64_main;
+int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }

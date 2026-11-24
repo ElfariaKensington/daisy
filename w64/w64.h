@@ -8,6 +8,9 @@ typedef struct { const char *dll, *name; void *fn; } w64_native;
 #define W64(dll, nm, ret, ...) static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \
     __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)w_##dll##_##nm}; \
     static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)
+#define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)};
+#define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
+void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m, int argc, char **argv);
 /* a C function whose Windows name is the same as the macOS one */
 void  w64_init(void);                       /* once, main thread */
 void  w64_thread_attach(void);              /* each thread, before it runs Windows code */

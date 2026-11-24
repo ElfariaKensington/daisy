@@ -1,0 +1,10 @@
+local n = 0; local function ok(w, c) n = n + (c and 0 or 1); print((c and "ok   " or "FAIL ") .. w) end
+ok("closures and integers", (function() local s = 0; for i = 1, 100000 do s = s + i end; return s end)() == 5000050000)
+ok("error() is caught by pcall (longjmp)", not pcall(function() error("x") end))
+ok("nested pcall keeps the message", select(2, pcall(function() local _, e = pcall(error, "in"); error(e .. "/out", 0) end)) == "in/out")
+ok("coroutines", (function() local c = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i) end end); return c() + c() + c() end)() == 6)
+ok("string.format", string.format("%5.2f|%d|%x|%s|%-4s|", 3.14159, -7, 255, "hi", "ab") == " 3.14|-7|ff|hi|ab  |")
+ok("math", math.abs(math.sin(1) ^ 2 + math.cos(1) ^ 2 - 1) < 1e-12 and math.floor(-2.5) == -3)
+ok("table.sort 20000", (function() math.randomseed(1); local t = {}; for i = 1, 20000 do t[i] = math.random(1 << 30) end; table.sort(t); for i = 2, #t do if t[i] < t[i - 1] then return false end end; return true end)())
+local f = assert(io.open("lua_t.txt", "w")); f:write("line1\n", 42, "\n"); f:close(); f = io.open("lua_t.txt"); local a, b = f:read("l", "n"); f:close()
+ok("files", a == "line1" and b == 42); ok("os.date", os.date("!%Y-%m-%d", 86400) == "1970-01-02"); print(n .. " failed")

@@ -80,3 +80,17 @@ New work:
 3. The next game (the user to confirm which). Census first, no building.
 4. Pro apps: first ones with no licence service; then COM, OLE, GDI text, printing, .NET.
 5. Browsers last: run-time rewriter, sandbox and multi-process.
+
+## 6. Outside work worth using (researched 2026-11-24; licences read from the repos or GitHub's licence field)
+| Project | Licence | Use for DAISY |
+|---|---|---|
+| adrbn/bo2-mac | GPL-3.0 | Closest match: Black Ops II 32-bit -> arm64 Mac, user's own Steam copy, no Wine, D3D11 on Metal. Read its findings; copying code makes DAISY GPL |
+| 3Shain/dxmt | LGPL-2.1+ (older code MIT) | D3D11/10 on Metal; src/airconv turns DXBC (and DXIL) into Metal code and writes metallibs. README says it runs under Wine; `dxmt_native` option is marked deprecated. Intel Mac support not confirmed |
+| HLSLcc (inside bo2-mac) | check | DXBC -> Metal source; bo2-mac had to fix constant packing in 31 of 2,664 shaders |
+| KhronosGroup/SPIRV-Cross | Apache-2.0 | Shader route via SPIR-V |
+| FAudio | custom, check | XAudio2 |
+| lifting-bits/remill | Apache-2.0 | Lifter to LLVM: route to the arm64 back end |
+| evmar/theseus | Apache-2.0 | Static win32 translator with native APIs, 32-bit |
+| Wine | LGPL-2.1 | Reference for gs: handling on macOS (MR 6866: swap GSBASE through private _thread_set_tsd_base) |
+| Elevator, arXiv 2605.08419 | paper | Whole-program static x86-64 -> arm64, no heuristics |
+Copy-protection lesson: bo2-mac needs already-decrypted executables and ships no way to remove SteamStub.

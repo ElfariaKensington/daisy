@@ -19,7 +19,6 @@ extern char pe2_bridge[], pe2_missing[];
 extern const pe2_modreg pe2_modules[];          /* from the generated build file, NULL-terminated */
 
 __thread uint8_t *pe2_teb;
-static uint32_t *g_table;
 static const pe2_native *g_nat; static uint32_t g_nnat;
 uint32_t pe2_argbytes[8192];
 static uint32_t g_peb;
@@ -72,23 +71,24 @@ void pe2_missing_c(uint32_t idx) {
     _exit(71);
 }
 
-static uint32_t make_stub(uint32_t at, uint32_t idx, void *target) {
-    uint8_t *s = P(at);
-    s[0] = 0x41; s[1] = 0xba; memcpy(s + 2, &idx, 4);                  /* mov r10d, idx */
-    s[6] = 0x49; s[7] = 0xbb; uint64_t t = (uint64_t)(uintptr_t)target; memcpy(s + 8, &t, 8);   /* movabs r11 */
-    s[16] = 0x41; s[17] = 0xff; s[18] = 0xe3;                           /* jmp r11 */
-    g_table[at] = at;
-    return at;
+/* import stubs are part of the binary (glue.s), 16 bytes each, below 4 GB like all host code */
+extern uint8_t pe2_native_tab[], pe2_missing_tab[];
+static uint32_t native_stub(uint32_t i) { if (i >= 16384) fatal("%s", "too many native functions"); return A32(pe2_native_tab + 16 * i); }
+/* the rewritten code for an original entry address (module entry points and exports only) */
+static uint32_t code_at(uint32_t orig) {
+    for (const pe2_modreg *r = pe2_modules; r->name; r++) {
+        if (orig - r->desc->base >= r->size) continue;
+        uint32_t lo = 0, hi = r->desc->count; const pe2_entry *t = r->desc->map;
+        while (lo < hi) { uint32_t k = (lo + hi) / 2; if (t[k].orig == orig) return (uint32_t)t[k].neu; if (t[k].orig < orig) lo = k + 1; else hi = k; }
+    }
+    return 0;
 }
-static uint32_t native_stub(uint32_t i) { return PE2_STUBS + 32 * i; }
+static uint64_t g_text_lo, g_text_hi;
 static uint32_t missing_stub(const char *dll, const char *name) {
     uint32_t i = g_nmissing++;
     if (i >= 4096) fatal("%s", "too many unresolved imports");
     snprintf(g_missing[i], 96, "%s!%s", dll, name);
-    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_WRITE);
-    uint32_t s = make_stub(PE2_STUBS + 0x80000 + 32 * i, i, pe2_missing);
-    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
-    return s;
+    return A32(pe2_missing_tab + 16 * i);
 }
 
 static int native_dll_known(const char *dll) {
@@ -146,7 +146,8 @@ static uint32_t export_of(uint32_t base, const char *name, uint32_t ordinal) {
         uint32_t h = pe2_load_library(dll);
         return h ? pe2_get_proc(h, dot + 1, 0) : 0;
     }
-    return base + rva;
+    uint32_t c = code_at(base + rva);                      /* a function: its rewritten code; data stays where it is */
+    return c ? c : base + rva;
 }
 
 uint32_t pe2_get_proc(uint32_t h, const char *name, uint32_t ordinal) {
@@ -235,7 +236,7 @@ static uint32_t load_module(const char *name) {
         }
         memcpy(img + opt + 28, &base, 4);
     }
-    for (uint32_t i = 0; i < r->desc->count; i++) g_table[r->desc->map[i].orig] = (uint32_t)r->desc->map[i].neu;
+    for (uint64_t i = 0; i < r->desc->nfix; i++) { uint32_t v = (uint32_t)r->desc->fix[i].neu; memcpy(P(r->desc->fix[i].orig), &v, 4); }
     module *m = &g_mods[g_nmods++];
     snprintf(m->name, sizeof m->name, "%s", r->name);
     m->base = base; m->size = size; m->entry_rva = rd32(img + opt + 16); m->is_dll = (chars & 0x2000) != 0;
@@ -360,25 +361,16 @@ uint8_t *pe2_new_teb(uint32_t stack_size) {
 }
 
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
-    uint32_t neu = g_table[orig];
+    uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig);
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
     if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
-    return pe2_call_game(neu, args, n, sp, (uint64_t)(uintptr_t)g_table, (uint64_t)(uintptr_t)pe2_teb);
+    return pe2_call_game(neu, args, n, sp, 0, (uint64_t)(uintptr_t)pe2_teb);
 }
 
-static uint64_t g_text_lo, g_text_hi;
 static void crash(int sig, siginfo_t *si, void *uc_) {
     _STRUCT_X86_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
-    /* An indirect jump whose target is already rewritten code (a return address the program fetched and jumped to:
-       `pop ecx ... jmp ecx`) looks up 0 in the table and lands at 0. It is a valid target: map it to itself and resume
-       there. The call (if any) has already pushed its return address. */
-    if (sig == SIGSEGV && s->__rip == 0 && s->__r10 >= g_text_lo && s->__r10 < g_text_hi) {
-        g_table[(uint32_t)s->__r10] = (uint32_t)s->__r10;
-        s->__rip = s->__r10;
-        return;
-    }
     fprintf(stderr, "pe2: signal %d rip=%#llx addr=%p r10=%#llx esp=%#llx ebp=%#llx eax=%#llx ecx=%#llx edx=%#llx\n",
             sig, s->__rip, si->si_addr, s->__r10, s->__rsp, s->__rbp, s->__rax, s->__rcx, s->__rdx);
     if (s->__rsp < 0x100000000ull) {
@@ -414,10 +406,7 @@ void pe2_init(int argc, char **argv) {
         pe2_claim(r->desc->base, r->desc->base + sz);
         if (vm_allocate(mach_task_self(), &va, sz, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot reserve the range of %s", r->name);
     }
-    g_table = mmap((void *)0x200000000ull, 1ull << 34, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (g_table == MAP_FAILED || (uintptr_t)g_table < 0x100000000ull) fatal("%s", "cannot map the address map above 4 GB");
-    for (uint32_t i = 0; i < g_nnat; i++) { make_stub(native_stub(i), i, pe2_bridge); pe2_argbytes[i] = g_nat[i].argbytes; }
-    mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
+    for (uint32_t i = 0; i < g_nnat; i++) { pe2_argbytes[i] = g_nat[i].argbytes; }
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
     { unsigned long tsz = 0; uint8_t *t = getsectiondata(&_mh_execute_header, "__TEXT", "__text", &tsz); g_text_lo = (uint64_t)(uintptr_t)t; g_text_hi = g_text_lo + tsz; }
     g_peb = pages_alloc(0x1000);
@@ -453,6 +442,6 @@ void pe2_run(const char *exe) {
     pe2_exe_base = r->desc->base;                   /* GetModuleHandle(NULL) is used while DLLs initialize */
     uint32_t base = load_module(exe);
     module *m = mod_by_base(base);
-    pe2_call_game(g_table[base + m->entry_rva], 0, 0, rd32(pe2_teb + TEB_STACKTOP) - 64,
-                  (uint64_t)(uintptr_t)g_table, (uint64_t)(uintptr_t)pe2_teb);
+    pe2_call_game(code_at(base + m->entry_rva), 0, 0, rd32(pe2_teb + TEB_STACKTOP) - 64,
+                  0, (uint64_t)(uintptr_t)pe2_teb);
 }

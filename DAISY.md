@@ -131,5 +131,6 @@ only Apple's own libraries linked. Control: the build before this audit fails it
   (DAISY_BUILDER). BF2 run to the level briefing: 750 shaders from the library, 0 missing, 0 recipes; control without the
   library reports missing shaders. Levels and states not visited may still lack a shader: they are reported, not converted.
 - Removed: 64-bit code stubs written at run time (now part of the binary).
-- OPEN, 32-bit only: an address map used by indirect calls (old address -> new address), and small import jump stubs written
-  at load. 64-bit programs have neither: their code pointers are direct.
+- 32-bit address map and load-written import stubs: REMOVED. Every code pointer (immediates, vtables, switch tables) is
+  rewritten to the address of the new code: 123,971 in BF2.exe alone. Indirect calls are direct jumps. BF2 to the spawn
+  screen, 150 s, no crash, 0 missing shaders. Export and entry lookups happen only while binding imports at load.

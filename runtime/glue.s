@@ -1,4 +1,4 @@
-# Native <-> rewritten-code glue. Rewritten code: r14 = address map, r15 = TEB, r10/r11 scratch, 32-bit stack
+# Native <-> rewritten-code glue. Rewritten code: r15 = TEB, r10/r11 scratch, 32-bit stack
 # below 4 GB. r13 holds the native stack pointer while game code runs.
 .intel_syntax noprefix
 .text
@@ -16,7 +16,6 @@ _pe2_call_game:
     push r15
     sub rsp, 8
     mov r13, rsp
-    mov r14, r8
     mov r15, r9
     mov r12, rdi
     mov rsp, rcx
@@ -113,3 +112,19 @@ _pe2_missing:
     mov edi, r10d
     call _pe2_missing_c
     ud2
+
+.macro stubs name, count, target
+.globl \name
+.p2align 4
+\name:
+.set idx, 0
+.rept \count
+    .byte 0x41, 0xba
+    .long idx
+    jmp \target
+    .p2align 4
+    .set idx, idx+1
+.endr
+.endm
+stubs _pe2_native_tab, 16384, _pe2_bridge
+stubs _pe2_missing_tab, 4096, _pe2_missing

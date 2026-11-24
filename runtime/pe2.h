@@ -14,7 +14,7 @@
 #define A32(p) ((uint32_t)(uintptr_t)(p))
 
 typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
-typedef struct { uint32_t base, count; const pe2_entry *map; } pe2_moddesc;      /* emitted by the rewriter */
+typedef struct { uint32_t base, count; const pe2_entry *map, *fix; uint64_t nfix; } pe2_moddesc;      /* emitted by the rewriter */
 typedef struct { const char *name; const pe2_moddesc *desc; uint32_t size; } pe2_modreg;   /* emitted by the build */
 
 typedef uint64_t (*pe2_fn)(uint32_t *a);

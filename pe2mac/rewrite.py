@@ -7,10 +7,8 @@ re-emitted as 64-bit code that keeps the original 32-bit register semantics:
     address-size prefix, so effective addresses wrap at 32 bits exactly as on the original CPU. x87 and SSE run natively.
   * The stack keeps 4-byte slots: push/pop/call/ret/leave/pushfd/popfd/pushad/popad are expanded into lea esp + mov.
   * Registers r8-r15 do not exist in 32-bit code, so they are free for the rewrite:
-      r10d = original target of an indirect branch (kept for crash reports)
       r9   = new target of an indirect call
       r11  = scratch
-      r14  = address map base: new_address = dword [r14 + original_address*4]
       r15  = this thread's TEB (fs:[x] becomes [r15d + x])
     r14/r15 are callee-saved in the System V ABI, so native code called from the game preserves them.
   * Every indirect call/jump looks its target up in the address map, so code pointers held in data (vtables,
@@ -300,6 +298,8 @@ class Rewriter:
         if op.type == X.X86_OP_REG:
             return REG(op.reg)
         if op.type == X.X86_OP_IMM:
+            if self.code_imm is not None and op.imm & 0xffffffff == self.code_imm:
+                return 'r11d'
             return f'{op.imm & 0xffffffff:#x}' if op.size == 4 else f'{op.imm:#x}'
         return self.mem(op)
 
@@ -325,10 +325,10 @@ class Rewriter:
         if m == 'call':
             if ops[0].type == X.X86_OP_IMM:
                 return push_ret + [f'jmp {self.L(ops[0].imm - self.pe.base)}']
-            # target in r9: r11 is needed to build the return address (r10 keeps the original target for crashes)
-            return [f'mov r10d, {self.operand(ops[0])}', 'mov r9d, dword ptr [r14 + r10*4]'] + push_ret + ['jmp r9']
+            # every code pointer the program can hold already is the address of rewritten code; r11 builds the return address
+            return [f'mov r9d, {self.operand(ops[0])}'] + push_ret + ['jmp r9']
         if m == 'jmp':
-            return [f'mov r10d, {self.operand(ops[0])}', 'mov r11d, dword ptr [r14 + r10*4]', 'jmp r11']
+            return [f'mov r11d, {self.operand(ops[0])}', 'jmp r11']
         if m == 'ret':
             n = ops[0].imm if ops else 0
             return ['mov r11d, dword ptr [esp]', f'lea esp, [esp + {4 + n}]', 'jmp r11']
@@ -368,7 +368,13 @@ class Rewriter:
             text = ', '.join(self.operand(o) for o in ops)
             pre = 'lock ' if insn.prefix[0] == 0xf0 else ''
             return [f'{pre}{m} {text}']
-        return [fix_sse_size(m, f'{m} {insn.op_str}'.rstrip())]
+        text = insn.op_str
+        if self.code_imm is not None:
+            h = f'{self.code_imm:#x}'
+            if not text.endswith(', ' + h):
+                raise ValueError('code address in an unexpected operand')
+            text = text[:-len(h)] + 'r11d'
+        return [fix_sse_size(m, f'{m} {text}'.rstrip())]
 
     def emit(self, out):
         pe = self.pe
@@ -379,8 +385,16 @@ class Rewriter:
             insn = self.insns[rva]
             nxt = rva + insn.size
             w(f'{self.L(rva)}:  # {insn.mnemonic} {insn.op_str}\n')
+            # an immediate that is a code address (push offset func) becomes the address of the rewritten code
+            self.code_imm = None
+            if insn.imm_offset and rva + insn.imm_offset in pe.relocs:
+                v = pe.u32(rva + insn.imm_offset)
+                if v - pe.base in self.entries and v - pe.base in self.insns:
+                    self.code_imm = v
             try:
                 lines = self.emit_insn(rva, insn, nxt)
+                if self.code_imm is not None:
+                    lines = [f'lea r11d, [rip + {self.L(self.code_imm - pe.base)}]'] + lines
             except ValueError as e:
                 self.problems[f'emit:{e}'].append(rva)
                 lines = ['ud2']
@@ -400,9 +414,16 @@ class Rewriter:
                 w(f'    .long {rva + pe.base:#x}, 0\n    .quad {self.L(rva)}\n')
         n = sum(1 for r in self.entries if r in self.insns)
         w(f'.globl _{self.prefix}_entrycount\n_{self.prefix}_entrycount:\n    .long {n}\n')
-        # module descriptor the loader reads: load base, entry count, entry map
+        # code pointers in data (vtables, callback and switch tables): where they are, and the code they now point to
+        w(f'.p2align 3\n_{self.prefix}_fixups:\n'); nf = 0
+        for r in sorted(pe.relocs):
+            v = pe.u32(r)
+            if v is not None and v - pe.base in self.entries and v - pe.base in self.insns:
+                w(f'    .long {r + pe.base:#x}, 0\n    .quad {self.L(v - pe.base)}\n'); nf += 1
+        self.stats['fixups'] = nf
+        # module descriptor the loader reads: load base, entry points (for exports), code pointers in data
         w(f'.p2align 3\n.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .long {pe.base:#x}, {n}\n'
-          f'    .quad _{self.prefix}_entrymap\n')
+          f'    .quad _{self.prefix}_entrymap\n    .quad _{self.prefix}_fixups\n    .quad {nf}\n')
 
 
 def main():

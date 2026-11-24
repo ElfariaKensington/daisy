@@ -1,0 +1,6 @@
+/* test driver inside the program: posts real NSEvents through the app's own queue (W64_TEST_EVENTS) */
+#import <Cocoa/Cocoa.h>
+__attribute__((constructor)) static void f(void) { if (!getenv("W64_TEST_EVENTS")) return; dispatch_after(dispatch_time(0, 2500000000ll), dispatch_get_global_queue(0, 0), ^{ NSWindow *w = [NSApp.windows firstObject]; NSInteger n = w.windowNumber; double H = w.contentView.bounds.size.height;
+    void (^post)(NSEvent *) = ^(NSEvent *e) { [NSApp postEvent:e atStart:NO]; usleep(150000); };
+    post([NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:n context:nil characters:@"w" charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:13]); post([NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:n context:nil characters:@"w" charactersIgnoringModifiers:@"w" isARepeat:NO keyCode:13]);
+    post([NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(200, H - 150) modifierFlags:0 timestamp:0 windowNumber:n context:nil eventNumber:0 clickCount:1 pressure:1]); post([NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(200, H - 150) modifierFlags:0 timestamp:0 windowNumber:n context:nil eventNumber:0 clickCount:1 pressure:0]); }); }

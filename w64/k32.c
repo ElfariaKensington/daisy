@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -21,19 +22,16 @@ void *w64_module(const char *), *w64_proc(void *, const char *);
 static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 /* handles: 0x100+fd = file; pointers below are objects */
 typedef struct { int kind; pthread_t t; int done; uint32_t code; pthread_mutex_t m; pthread_cond_t c; void *f, *arg; int fd; uint64_t size; } obj;
-static void *trun(void *p) { obj *o = p; w64_thread_attach(); uint32_t r = ((WINAPI64 uint32_t (*)(void *))o->f)(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); return 0; }
+void w64_wake(void);
+static void *trun(void *p) { obj *o = p; w64_thread_attach(); uint32_t r = ((WINAPI64 uint32_t (*)(void *))o->f)(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
 uint64_t w64_thread(void *f, void *arg, uint32_t *id, uint64_t stk) {
     obj *o = calloc(1, sizeof *o); o->kind = 1; o->f = f; o->arg = arg; pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, stk < (1 << 20) ? 1 << 20 : (stk + 0xffff) & ~0xffffull); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&o->t, &a, trun, o)) { free(o); return 0; }
     uint64_t t; pthread_threadid_np(o->t, &t); if (id) *id = (uint32_t)t; return (uint64_t)o; }
 K(CreateThread, uint64_t, void *sa, uint64_t stk, void *f, void *arg, uint32_t fl, uint32_t *id) { return w64_thread(f, arg, id, stk); }
-K(WaitForSingleObject, uint32_t, obj *o, uint32_t ms) {
-    if (!o || o->kind != 1) { fprintf(stderr, "w64: wait on an unknown handle\n"); return 0xffffffff; }
-    uint32_t r = 0; pthread_mutex_lock(&o->m);
-    if (ms == 0xffffffff) while (!o->done) pthread_cond_wait(&o->c, &o->m);
-    else { struct timespec ts = {ms / 1000, ms % 1000 * 1000000}; while (!o->done) if (pthread_cond_timedwait_relative_np(&o->c, &o->m, &ts)) { r = 258; break; } }
-    pthread_mutex_unlock(&o->m); return r; }
+uint32_t w64_wait1(void *, uint32_t); void w64_wake(void);
+K(WaitForSingleObject, uint32_t, void *o, uint32_t ms) { return w64_wait1(o, ms); }
 K(CloseHandle, int, uint64_t h) { if (h >= 0x100 && h < 0x10000) return !close((int)h - 0x100); return 1; }
 /* condition variables live in the program's 8-byte slot as a pointer */
 static pthread_cond_t *cvp(void **v) { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; if (!__atomic_load_n(v, __ATOMIC_ACQUIRE)) { pthread_mutex_lock(&m); if (!*v) { pthread_cond_t *c = malloc(sizeof *c); pthread_cond_init(c, 0); __atomic_store_n(v, c, __ATOMIC_RELEASE); } pthread_mutex_unlock(&m); } return *v; }
@@ -155,3 +153,44 @@ K(MapViewOfFile, void *, mapobj *o, uint32_t acc, uint32_t hi, uint32_t lo, uint
 K(MapViewOfFileEx, void *, mapobj *o, uint32_t acc, uint32_t hi, uint32_t lo, uint64_t n, void *at) { return mview(o, acc, (uint64_t)hi << 32 | lo, n); }
 K(UnmapViewOfFile, int, void *p) { int ok = 0; pthread_mutex_lock(&g_mvm); for (int i = 0; i < 1024; i++) if (g_mv[i].p == p) { munmap(p, g_mv[i].n); g_mv[i].p = 0; ok = 1; break; } pthread_mutex_unlock(&g_mvm); return ok; }
 K(FlushViewOfFile, int, void *p, uint64_t n) { return !msync(p, n, MS_SYNC); }
+/* events, semaphores, mutexes and waiting on any mix of them: one lock, one condition */
+typedef struct { int kind, manual, sig, max; pthread_t owner; int depth; } sobj; static pthread_mutex_t g_sm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sc = PTHREAD_COND_INITIALIZER;
+#define EV 10
+static uint64_t mkev(int man, int init) { sobj *o = calloc(1, sizeof *o); o->kind = EV; o->manual = man; o->sig = init; err(0); return (uint64_t)o; }
+static int known(void *h) { uint64_t v = (uint64_t)h; return v > 0x10000 && v != ~0ull; }
+static int tryw(void *h) { sobj *s = h; if (s->kind == 1) return ((obj *)h)->done; if (s->kind == EV) { if (!s->sig) return 0; if (!s->manual) s->sig = 0; return 1; } if (s->kind == EV + 1) { if (!s->sig) return 0; s->sig--; return 1; } if (s->kind == EV + 2) { if (s->depth && !pthread_equal(s->owner, pthread_self())) return 0; s->owner = pthread_self(); s->depth++; return 1; } return 0; }
+static int peekw(void *h) { sobj *s = h; if (s->kind == 1) return ((obj *)h)->done; if (s->kind == EV + 2) return !s->depth || pthread_equal(s->owner, pthread_self()); return s->sig > 0; }
+static uint32_t waitn(uint32_t n, void **h, int all, uint32_t ms) {
+    for (uint32_t i = 0; i < n; i++) if (!known(h[i])) { err(6); return ~0u; }
+    uint64_t end = ms == ~0u ? ~0ull : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull; pthread_mutex_lock(&g_sm);
+    for (;;) { if (all) { uint32_t i = 0; while (i < n && peekw(h[i])) i++; if (i == n) { for (i = 0; i < n; i++) tryw(h[i]); pthread_mutex_unlock(&g_sm); return 0; } } else for (uint32_t i = 0; i < n; i++) if (tryw(h[i])) { pthread_mutex_unlock(&g_sm); return i; }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (now >= end) { pthread_mutex_unlock(&g_sm); return 258; } uint64_t d = end - now; if (d > 100000000) d = 100000000; struct timespec ts = {0, (long)d}; pthread_cond_timedwait_relative_np(&g_sc, &g_sm, &ts); } }
+void w64_wake(void) { pthread_mutex_lock(&g_sm); pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); }
+uint32_t w64_wait1(void *h, uint32_t ms) { return waitn(1, &h, 0, ms); }
+K(WaitForMultipleObjects, uint32_t, uint32_t n, void **h, int all, uint32_t ms) { return waitn(n, h, all, ms); }
+K(WaitForSingleObjectEx, uint32_t, void *h, uint32_t ms, int al) { return waitn(1, &h, 0, ms); }
+K(CreateEventA, uint64_t, void *s, int m, int i, const void *n) { return mkev(m, i); }
+K(CreateEventW, uint64_t, void *s, int m, int i, const void *n) { return mkev(m, i); }
+K(SetEvent, int, sobj *o) { pthread_mutex_lock(&g_sm); o->sig = 1; pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); return 1; }
+K(ResetEvent, int, sobj *o) { pthread_mutex_lock(&g_sm); o->sig = 0; pthread_mutex_unlock(&g_sm); return 1; }
+static uint64_t mksem(int i, int m) { sobj *o = calloc(1, sizeof *o); o->kind = EV + 1; o->sig = i; o->max = m; err(0); return (uint64_t)o; }
+K(CreateSemaphoreA, uint64_t, void *s, int i, int m, const void *n) { return mksem(i, m); }
+K(CreateSemaphoreW, uint64_t, void *s, int i, int m, const void *n) { return mksem(i, m); }
+K(ReleaseSemaphore, int, sobj *o, int n, int32_t *p) { pthread_mutex_lock(&g_sm); int ok = o->sig + n <= o->max; if (p) *p = o->sig; if (ok) { o->sig += n; pthread_cond_broadcast(&g_sc); } pthread_mutex_unlock(&g_sm); if (!ok) err(298); return ok; }
+static uint64_t mkmtx(int own) { sobj *o = calloc(1, sizeof *o); o->kind = EV + 2; if (own) { o->owner = pthread_self(); o->depth = 1; } err(0); return (uint64_t)o; }
+K(CreateMutexA, uint64_t, void *s, int own, const void *n) { return mkmtx(own); }
+K(CreateMutexW, uint64_t, void *s, int own, const void *n) { return mkmtx(own); }
+K(ReleaseMutex, int, sobj *o) { pthread_mutex_lock(&g_sm); int ok = o->depth && pthread_equal(o->owner, pthread_self()); if (ok && !--o->depth) pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); if (!ok) err(288); return ok; }
+K(InitializeCriticalSectionEx, int, pthread_mutex_t **c, uint32_t n, uint32_t f) { return w_KERNEL32_InitializeCriticalSectionAndSpinCount(c, n); }
+K(TryEnterCriticalSection, int, pthread_mutex_t **c) { return !pthread_mutex_trylock(*c); }
+/* slim locks: the program's 8 bytes hold a pointer, made on first use */
+static pthread_rwlock_t *srw(void **v) { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; if (!__atomic_load_n(v, __ATOMIC_ACQUIRE)) { pthread_mutex_lock(&m); if (!*v) { pthread_rwlock_t *r = malloc(sizeof *r); pthread_rwlock_init(r, 0); __atomic_store_n(v, r, __ATOMIC_RELEASE); } pthread_mutex_unlock(&m); } return *v; }
+K(InitializeSRWLock, void, void **v) { *v = 0; }
+K(AcquireSRWLockExclusive, void, void **v) { pthread_rwlock_wrlock(srw(v)); }
+K(ReleaseSRWLockExclusive, void, void **v) { pthread_rwlock_unlock(srw(v)); }
+K(AcquireSRWLockShared, void, void **v) { pthread_rwlock_rdlock(srw(v)); }
+K(ReleaseSRWLockShared, void, void **v) { pthread_rwlock_unlock(srw(v)); }
+K(SwitchToThread, int, void) { sched_yield(); return 1; }
+K(SetThreadPriority, int, void *t, int p) { return 1; }
+K(GetCurrentThread, void *, void) { return (void *)-2; }
+K(GetModuleHandleExW, int, uint32_t f, const void *n, void **o) { const w64_mod *w64_mod_at(uint64_t); const w64_mod *m = f & 4 ? w64_mod_at((uint64_t)n) : w64_main; *o = m ? (void *)m->base : 0; return m != 0; }

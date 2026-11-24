@@ -1,0 +1,13 @@
+#!/bin/bash
+cd "$(dirname "$0")/../.."; B=build/win; rm -rf $B; mkdir -p $B; PY=".venv/bin/python -I"; W=/opt/homebrew/opt/llvm/bin; D=~/Work/pe2mac-data
+for d in "d3d11:D3D11CreateDeviceAndSwapChain" "msvcrt:printf fflush __acrt_iob_func memset abs" "kernel32:CreateEventA CreateSemaphoreA CreateMutexA CreateThread WaitForSingleObject WaitForMultipleObjects SetEvent ReleaseMutex ReleaseSemaphore GetTickCount" "user32:RegisterClassExA CreateWindowExA SetWindowLongPtrA GetWindowLongPtrA GetClientRect RegisterRawInputDevices GetRawInputData PeekMessageA TranslateMessage DispatchMessageA DefWindowProcA PostQuitMessage DestroyWindow"; do n=${d%%:*}; { echo "LIBRARY $n.dll"; echo EXPORTS; for f in ${d#*:}; do echo $f; done; } > $B/$n.def; $W/llvm-lib /machine:x64 /def:$B/$n.def /out:$B/$n.lib >/dev/null; done
+$W/clang -target x86_64-w64-mingw32 -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -D__USE_MINGW_ANSI_STDIO=0 -D__MSVCRT__ -isystem $D/z64/mingw64/include -w -c tests/d3d11/win.c -o $B/win.obj || exit 1
+printf '.globl __main\n__main: ret\n' > $B/m.s; $W/clang -target x86_64-w64-mingw32 -c $B/m.s -o $B/m.obj; lld-link /subsystem:console /nodefaultlib /entry:main /out:$B/win.exe $B/win.obj $B/m.obj $B/*.lib 2>&1 | head; [ -f $B/win.exe ] || exit 1
+$PY pe2mac/pe64.py build $B/win.exe wint $B/wint || exit 1; sed -i '' "s|$B/||" $B/wint.s
+R=pe2mac-run/win; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/wint.s $B/*.bin $B/wint.flags daisy-host:$R/; rsync -a w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c tests/d3d11/post.m daisy-host:$R/
+ssh daisy-host bash -s <<'X'
+cd pe2mac-run/win; sed -i '' 's|../../w64/w64.h|w64/w64.h|' exe_main.c; printf '#include "w64/w64.h"\nextern const w64_mod wint_mod;\nconst w64_mod *const app_mods[] = {&wint_mod, 0};\n' > m.c
+clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -o win exe_main.c m.c post.m w64/*.c w64/*.s w64/*.m wint.s $(cat wint.flags) 2>&1 | head
+mkdir -p T.app/Contents/MacOS; cp win T.app/Contents/MacOS/win; printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>win</string><key>CFBundleIdentifier</key><string>daisy.wintest</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>' > T.app/Contents/Info.plist; codesign -s - -f T.app 2>/dev/null
+rm -f o.txt; open -n -W --stdout $PWD/o.txt --stderr $PWD/o.txt --env W64_TEST_EVENTS=1 --env W64_SHOT=$PWD/shot.raw T.app & p=$!; sleep 22; kill $p 2>/dev/null; pkill -x win; grep -vE '^nv' o.txt; [ -f shot.raw ] && xxd -l 4 shot.raw
+X

@@ -6,7 +6,7 @@ lld-link /dll /nodefaultlib /entry:DllMain /include:_tls_used /export:gs_regs /o
 Z=~/Work/pe2mac-data/z64/mingw64/bin/zlib1.dll
 $PY pe2mac/pe64.py inspect $Z $B/probe.dll || exit 1
 mk() { $PY pe2mac/pe64.py build $Z zlib1 $B/zlib1$1 --base 0x200000000 $2 && $PY pe2mac/pe64.py build $B/probe.dll probe $B/probe$1 --base 0x210000000 $2 &&
-  clang -target x86_64-apple-macos13 -O1 -g -Wno-unused -o $B/t$1 tests/w64/test.c w64/*.c $B/zlib1$1.s $B/probe$1.s -lz -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind $(cat $B/zlib1$1.flags $B/probe$1.flags); }
+  clang -target x86_64-apple-macos13 -O1 -g -Wno-unused -o $B/t$1 tests/w64/test.c w64/*.c w64/*.s $B/zlib1$1.s $B/probe$1.s -lz -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind $(cat $B/zlib1$1.flags $B/probe$1.flags); }
 mk "" || exit 1; mk _nogs --no-gs || exit 1
 ssh daisy-host 'mkdir -p pe2mac-run/w64'; rsync -a $B/t $B/t_nogs daisy-host:pe2mac-run/w64/ || exit 1
 echo "== real"; ssh daisy-host 'cd pe2mac-run/w64; W64_MISSING=1 ./t 2>&1 | grep -v "w64: missing"; echo "rc ${pipestatus[1]}"'

@@ -140,5 +140,13 @@ only Apple's own libraries linked. Control: the build before this audit fails it
 - w64/d3d11.m: our own D3D11 calls on Metal, method tables generated from the public headers (gen_vtbl.py).
 - tests/d3d11/run.sh: a 64-bit Windows D3D11 program, pixels and words read back and compared. Shaders only from the library.
 - Not done: geometry, hull, domain shaders; deferred contexts; predication; UAVs in pixel shaders; append/consume counters;
-  typed-image atomics; dual-source blend outputs; swap chain (needs the 64-bit window code); speed (state is rebound every draw).
+  typed-image atomics; dual-source blend outputs; speed (state is rebound every draw).
 - Shaders of a real game are collected by a learn run (W64_LEARN_DIR) as the game creates them; nothing in its archives is opened.
+
+## 11. 64-bit test totals on the test Mac (2026-11-24, after the last change)
+zlib/base 11, exceptions 15, lua.exe 9, zstd.exe same bytes (1 and 4 threads run), D3D11 28, window/input/threads/swap chain 20; 0 failed.
+Shader decode 14/14. tools/pure.sh ok on all five binaries; control: a missing file fails (it used to pass: fixed).
+Window test notes: events are real NSEvents posted inside the app, not a physical mouse. Activation is announced on first show
+even when macOS gives no focus. GTA V itself: not tested, the exe is not here yet.
+Before GTA V can start: whatever its exe needs (inspect), its Steam/launcher checks answered by the real services or it is
+refused, XAudio2/WASAPI sound, the missing D3D11 parts above, many more kernel32/user32/ws2_32 functions.

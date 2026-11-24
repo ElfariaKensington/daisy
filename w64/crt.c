@@ -176,3 +176,58 @@ C(strpbrk, char *, const char *a, const char *b) { return strpbrk(a, b); }
 C(strspn, uint64_t, const char *a, const char *b) { return strspn(a, b); }
 C(strcspn, uint64_t, const char *a, const char *b) { return strcspn(a, b); }
 C(_beginthreadex, uint64_t, void *sa, uint32_t stk, WINAPI64 uint32_t (*f)(void *), void *arg, uint32_t fl, uint32_t *id) { uint64_t w64_thread(void *, void *, uint32_t *, uint64_t); return w64_thread((void *)f, arg, id, stk); }
+/* second group: what Microsoft's shader compiler and typical MSVC programs add */
+#include <xlocale.h>
+#include <wchar.h>
+C(sprintf_s, int, char *o, uint64_t n, const char *s, ...) { mva a; __builtin_ms_va_start(a, s); int r = vfmt(o, n, s, a); __builtin_ms_va_end(a); return (uint64_t)r < n ? r : -1; }
+C(vsprintf_s, int, char *o, uint64_t n, const char *s, mva a) { int r = vfmt(o, n, s, a); return (uint64_t)r < n ? r : -1; }
+C(_vsnprintf, int, char *o, uint64_t n, const char *s, mva a) { char *t; mva b; __builtin_ms_va_copy(b, a); int r = vfmt(0, 0, s, b); t = malloc(r + 1); vfmt(t, r + 1, s, a); if (o) memcpy(o, t, (uint64_t)r + 1 <= n ? (uint64_t)r + 1 : n); free(t); return (uint64_t)r <= n ? r : -1; }
+static int vwfmt(uint16_t *o, uint64_t n, const uint16_t *f, mva a) { char nf[1024], out[4096]; int i = 0; for (; f[i] && i < 1000; i++) nf[i] = (char)f[i]; nf[i] = 0;
+    /* in a wide format %s is wide */ char g[1100]; int k = 0; for (i = 0; nf[i]; i++) { if (nf[i] == 's' && i && nf[i - 1] == '%') g[k++] = 'l'; g[k++] = nf[i]; } g[k] = 0;
+    int r = vfmt(out, 4096, g, a); for (i = 0; i <= r && (uint64_t)i < n; i++) o[i] = (uint8_t)out[i]; if (n) o[(uint64_t)r < n ? (uint64_t)r : n - 1] = 0; return (uint64_t)r < n ? r : -1; }
+C(swprintf_s, int, uint16_t *o, uint64_t n, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
+C(_vsnwprintf, int, uint16_t *o, uint64_t n, const uint16_t *f, mva a) { return vwfmt(o, n, f, a); }
+C(_snwprintf_s, int, uint16_t *o, uint64_t n, uint64_t c, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
+C(sscanf, int, const char *s, const char *f, ...) { mva a; __builtin_ms_va_start(a, f); void *p[10]; for (int i = 0; i < 10; i++) p[i] = __builtin_va_arg(a, void *); __builtin_ms_va_end(a);
+    char g[256]; int k = 0; for (int i = 0; f[i] && k < 254; i++) { if (f[i] == 'l' && f[i + 1] != 'f' && f[i + 1] != 'l' && f[i + 1] != 'g' && i && f[i - 1] == '%') continue; g[k++] = f[i]; } g[k] = 0;
+    return sscanf(s, g, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]); }
+C(strcat_s, int, char *d, uint64_t n, const char *s) { if (strlen(d) + strlen(s) >= n) { *d = 0; return 34; } strcat(d, s); return 0; }
+C(strncpy_s, int, char *d, uint64_t n, const char *s, uint64_t c) { uint64_t l = strnlen(s, c == ~0ull ? n - 1 : c); if (l >= n) { *d = 0; return 34; } memcpy(d, s, l); d[l] = 0; return 0; }
+C(memcpy_s, int, void *d, uint64_t n, const void *s, uint64_t c) { if (c > n) return 34; memcpy(d, s, c); return 0; }
+C(strnlen, uint64_t, const char *s, uint64_t n) { return strnlen(s, n); }
+C(strtoul, uint32_t, const char *s, char **e, int b) { return (uint32_t)strtoul(s, e, b); }
+C(strtol, int32_t, const char *s, char **e, int b) { return (int32_t)strtol(s, e, b); }
+C(_strtoui64, uint64_t, const char *s, char **e, int b) { return strtoull(s, e, b); }
+C(strtod, double, const char *s, char **e) { return strtod(s, e); }
+C(_strnicmp, int, const char *a, const char *b, uint64_t n) { return strncasecmp(a, b, n); }
+C(_memicmp, int, const uint8_t *a, const uint8_t *b, uint64_t n) { for (; n; n--, a++, b++) if (tolower(*a) != tolower(*b)) return tolower(*a) - tolower(*b); return 0; }
+C(_mbscmp, int, const char *a, const char *b) { return strcmp(a, b); }
+C(_mbstrlen, uint64_t, const char *s) { return strlen(s); }
+C(bsearch, void *, const void *k, const void *b, uint64_t n, uint64_t w, WINAPI64 int (*f)(const void *, const void *)) { uint64_t lo = 0, hi = n; while (lo < hi) { uint64_t m = (lo + hi) / 2; const char *p = (const char *)b + m * w; int c = f(k, p); if (!c) return (void *)p; if (c < 0) hi = m; else lo = m + 1; } return 0; }
+C(wcschr, const uint16_t *, const uint16_t *s, uint16_t c) { for (;; s++) { if (*s == c) return s; if (!*s) return 0; } }
+C(wcsrchr, const uint16_t *, const uint16_t *s, uint16_t c) { const uint16_t *r = 0; for (;; s++) { if (*s == c) r = s; if (!*s) return r; } }
+C(wcscpy_s, int, uint16_t *d, uint64_t n, const uint16_t *s) { uint64_t i = 0; for (; i < n; i++) if (!(d[i] = s[i])) return 0; if (n) *d = 0; return 34; }
+C(wcscat_s, int, uint16_t *d, uint64_t n, const uint16_t *s) { uint64_t k = 0; while (k < n && d[k]) k++; for (; k < n; k++) if (!(d[k] = *s++)) return 0; if (n) *d = 0; return 34; }
+C(wcsncpy_s, int, uint16_t *d, uint64_t n, const uint16_t *s, uint64_t c) { uint64_t i = 0; for (; i < n && i < c && s[i]; i++) d[i] = s[i]; if (i >= n) { *d = 0; return 34; } d[i] = 0; return 0; }
+C(_wcsicmp, int, const uint16_t *a, const uint16_t *b) { for (;; a++, b++) { int x = *a < 128 ? tolower(*a) : *a, y = *b < 128 ? tolower(*b) : *b; if (x != y) return x - y; if (!x) return 0; } }
+C(_wcsnicmp, int, const uint16_t *a, const uint16_t *b, uint64_t n) { for (; n; n--, a++, b++) { int x = *a < 128 ? tolower(*a) : *a, y = *b < 128 ? tolower(*b) : *b; if (x != y) return x - y; if (!x) return 0; } return 0; }
+C(_wcsdup, uint16_t *, const uint16_t *s) { uint64_t n = 0; while (s[n]) n++; uint16_t *o = malloc(n * 2 + 2); memcpy(o, s, n * 2 + 2); return o; }
+C(towlower, uint16_t, uint16_t c) { return c < 128 ? tolower(c) : c; }
+C(iswdigit, int, uint16_t c) { return c >= '0' && c <= '9'; }
+C(_finite, int, double x) { return isfinite(x); }
+C(_isnan, int, double x) { return isnan(x); }
+C(_fpclass, int, double x) { int s = signbit(x) != 0; switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return s ? 4 : 0x200; case FP_ZERO: return s ? 0x20 : 0x40; case FP_SUBNORMAL: return s ? 0x10 : 0x80; default: return s ? 8 : 0x100; } }
+C(_clearfp, uint32_t, void) { uint32_t m; __asm__("stmxcsr %0" : "=m"(m)); uint32_t o = m & 63; m &= ~63u; __asm__("ldmxcsr %0" : : "m"(m)); return (o & 1 ? 0x10 : 0) | (o & 4 ? 8 : 0) | (o & 8 ? 4 : 0) | (o & 16 ? 2 : 0) | (o & 32 ? 1 : 0); }
+/* masks only: every float exception is masked on macOS and stays so; rounding is refused loudly */
+C(_controlfp, uint32_t, uint32_t v, uint32_t m) { if ((m & 0x300) && (v & 0x300)) { fprintf(stderr, "w64: _controlfp rounding mode not handled\n"); abort(); } return 0x9001f; }
+C(modf, double, double x, double *i) { return modf(x, i); }
+S1(cosh, double, double) S1(sinh, double, double) S1(tanh, double, double) S1(floorf, float, float) S1(ceilf, float, float)
+C(powf, float, float a, float b) { return powf(a, b); }
+C(_onexit, void *, WINAPI64 int (*f)(void)) { if (g_nax < 64) g_ax[g_nax++] = (void *)f; return (void *)f; }
+C(__dllonexit, void *, void *f, void *a, void *b) { if (g_nax < 64) g_ax[g_nax++] = f; return f; }
+C(_purecall, int, void) { fprintf(stderr, "w64: pure virtual call\n"); abort(); }
+static WINAPI64 void *op_new(uint64_t n) { void *p = malloc(n ? n : 1); if (!p) abort(); return p; }
+static WINAPI64 void op_del(void *p) { free(p); }
+static WINAPI64 void ti_dtor(void *p) {}
+#define CXX(id, nm, f) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_cxx_##id = {"msvcrt.dll", nm, (void *)f};
+CXX(1, "??2@YAPEAX_K@Z", op_new) CXX(2, "??_U@YAPEAX_K@Z", op_new) CXX(3, "??3@YAXPEAX@Z", op_del) CXX(4, "??_V@YAXPEAX@Z", op_del) CXX(5, "??1type_info@@UEAA@XZ", ti_dtor)

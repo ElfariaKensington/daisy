@@ -71,6 +71,7 @@ int w64_load(const w64_mod *m) {
         for (; *t; t++, iat++, n++) {
             char ord[16]; const char *fn = ord; if (*t >> 63) snprintf(ord, 16, "#%d", (int)(*t & 0xffff)); else fn = AT(m, (uint32_t)*t + 2, char);
             void *f = from ? w64_export(from, fn) : find_native(dll, fn);
+            for (int i = 0; !f && !from && i < g_nmods; i++) if (!strncasecmp(g_mods[i]->name, "vcruntime", 9)) f = w64_export(g_mods[i], fn);
             if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
             *iat = (uint64_t)f;
         }

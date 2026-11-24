@@ -4,6 +4,16 @@ Goal: a Mac app. The user points it at a Windows program they legally own; DAISY
 native .app on their own machine. Nothing of the program is ever redistributed.
 Out of scope: kernel anti-cheat, defeating copy protection or licence checks, guaranteed online play.
 
+RULE (the user, 2026-11-24): DAISY REWRITES programs for macOS. No translation layer: no Wine, DXVK, DXMT, D3DMetal, MoltenVK,
+Rosetta, emulator or JIT in a built app, and no shader conversion while the game runs. Everything is rewritten once, on the
+user's Mac, at build time:
+- CPU code: a native Mach-O in the .app.
+- Shaders: read from the user's game files at build time, rewritten to Metal, shipped as one compiled metallib. A shader
+  missing from the library is a build defect to report, never something to convert during play.
+- System and graphics calls: linked to our own native Mac code (Cocoa, Metal, Core Audio).
+Outside projects in section 6 are reading material only. d3dcompiler_47.dll is a test tool that makes sample shaders; it
+never ships.
+
 Status words: PROVEN (ran) / OPEN (known gap) / TODO (not started).
 "Auto" = the code handles it for a new program unchanged. "By hand" = a person did it for BF2.
 
@@ -50,7 +60,7 @@ JOIN GAME click on the briefing page not proven with synthetic clicks; list text
 | Module list typed by hand | tools/daisy.sh | Closure + scan for DLL names + learn from a trace run |
 | Installer unpacking | isx_stream.py | Ask for an installed folder first; add installer readers later |
 | clang, lld, python, capstone | build.py, rewrite.py | Ship an assembler + linker in the app, or emit Mach-O directly |
-| Metal compiler (Xcode only) | build_shaderlib.py | On user Macs: newLibraryWithSource + MTLBinaryArchive cached on disk |
+| Metal compiler (Xcode only) | build_shaderlib.py | OPEN: needs a build-time compiler on user Macs, finished before first launch |
 | Intel only | rewrite.py | arm64 back end; Apple Silicon is most Macs |
 | Data beside the app | mkapp.sh | Container folder per program |
 
@@ -70,7 +80,7 @@ New work:
 3. Win64 calls: clang ms_abi covers the boundary.
 4. Thread block is gs:, which macOS uses itself, and r8-r15 are no longer free. Those accesses must be rewritten.
 5. C++/SEH exceptions unwound from .pdata instead of the fs: chain.
-6. D3D11 + DXGI on Metal, shader models 4-5 (DXBC), compute. Largest new piece; D3D12/DXIL comes after.
+6. Our own native graphics code on Metal for the D3D11 + DXGI calls; shader models 4-5 rewritten to Metal at build time; compute. Largest new piece; D3D12/DXIL comes after.
 7. XAudio2/WASAPI, XInput, raw input, Media Foundation.
 8. Programs that make code at run time need a run-time rewriter (required for browsers: V8).
 
@@ -85,7 +95,7 @@ New work:
 | Project | Licence | Use for DAISY |
 |---|---|---|
 | adrbn/bo2-mac | GPL-3.0 | Closest match: Black Ops II 32-bit -> arm64 Mac, user's own Steam copy, no Wine, D3D11 on Metal. Read its findings; copying code makes DAISY GPL |
-| 3Shain/dxmt | LGPL-2.1+ (older code MIT) | D3D11/10 on Metal; src/airconv turns DXBC (and DXIL) into Metal code and writes metallibs. README says it runs under Wine; `dxmt_native` option is marked deprecated. Intel Mac support not confirmed |
+| 3Shain/dxmt (translation layer: NOT used) | LGPL-2.1+ (older code MIT) | D3D11/10 on Metal; src/airconv turns DXBC (and DXIL) into Metal code and writes metallibs. README says it runs under Wine; `dxmt_native` option is marked deprecated. Intel Mac support not confirmed |
 | HLSLcc (inside bo2-mac) | check | DXBC -> Metal source; bo2-mac had to fix constant packing in 31 of 2,664 shaders |
 | KhronosGroup/SPIRV-Cross | Apache-2.0 | Shader route via SPIR-V |
 | FAudio | custom, check | XAudio2 |
@@ -106,3 +116,11 @@ compress/uncompress 36/36 against macOS zlib; control (gs rewrite off) crashes.
   thread start; delay-load; forwarded exports; DLL thread-attach calls; D3D11; x64 EXE start-up.
 - gs: sites are found by decoding; data mixed into code could hide one. Cross-check with a byte scan before a big program.
 - The linker needs -no_compact_unwind with far segments.
+
+## 8. 64-bit, second step (2026-11-24) PROVEN on the test Mac
+- Exceptions 15/15 through Microsoft's vcruntime140.dll (SEH, C++, faults), uncaught throw reported. tests/w64/run2.sh
+- Whole programs: zstd.exe (1 and 4 threads, output decoded by macOS's side to identical bytes), lua.exe 9/9.
+- d3dcompiler_47.dll (9,962 functions) runs: 13 of 14 sample shaders compiled; ps_flow was refused for a mistake in our
+  sample source (its switch falls through), not a DAISY fault. Bad-source control fires. tests/d3d11/compile.sh
+- Data tables inside code sections are handled: gs forms count only in listed functions or as the exact encoding.
+Left from BF2: fixed-function shaders are still generated at run time (breaks the RULE above).

@@ -45,24 +45,47 @@ class PE64:
         r, n = s.dirs[3]
         return sorted({struct.unpack_from('<II', s.img, r + 12*i) for i in range(n // 12)} - {(0, 0)})
     def gs_sites(s):
-        """Every gs: instruction, found by decoding each function in .pdata plus leaf code between functions."""
+        """Every gs: instruction. Listed functions (.pdata) are decoded and any form must be handled. Between them lie leaf
+        functions but also data tables, so there only the exact encoding of mov reg, gs:[thread-block offset] counts."""
         md = Cs(CS_ARCH_X86, CS_MODE_64); md.detail = True; md.skipdata = True
-        good, bad = {}, {}
-        fs = s.functions()
-        for nm, va, vs, rs, rp, ch in s.secs:
+        good, bad = {}, {}; fs = s.functions(); infn = bytearray(len(s.img))
+        for a, e in fs:
+            infn[a:e] = b'\1' * (e - a)
+            if b'\x65' not in s.img[a:e]: continue
+            for i in md.disasm(bytes(s.img[a:e]), a):
+                if i.id == 0: continue
+                o = i.operands; m = [x for x in o if x.type == X86_OP_MEM and x.mem.segment == X86_REG_GS]
+                if not m: continue
+                if i.mnemonic in ('mov', 'movabs') and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size in (4, 8) and \
+                   m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and i.size >= 8:
+                    good[i.address] = (i.size, i.reg_name(o[0].reg), o[0].size, m[0].mem.disp)
+                else: bad[i.address] = f'{i.mnemonic} {i.op_str}'
+            # jump tables inside a function decode as nonsense: keep a refusal only when the function's own branches reach it
+            here = [x for x in bad if a <= x < e]
+            if here:
+                seen, work = set(), [a]
+                while work:
+                    pc = work.pop()
+                    while a <= pc < e and pc not in seen:
+                        ins = next(md.disasm(bytes(s.img[pc:pc+15]), pc, 1), None)
+                        if ins is None or ins.id == 0: break
+                        seen.add(pc); mn = ins.mnemonic
+                        if mn[0] == 'j' and ins.op_str.startswith('0x'): work.append(int(ins.op_str, 16))
+                        if mn in ('jmp', 'ret', 'int3', 'ud2'): break
+                        pc += ins.size
+                for x in here:
+                    if x not in seen: del bad[x]; s.tables = getattr(s, 'tables', 0) + 1
+        for _, va, vs, rs, rp, ch in s.secs:
             if not ch & 0x20000000: continue
-            cuts = sorted({va, va + vs} | {x for f in fs for x in f if va <= x <= va + vs})
-            for a, e in zip(cuts, cuts[1:]):
-                if b'\x65' not in s.img[a:e]: continue
-                for i in md.disasm(bytes(s.img[a:e]), a):
-                    if i.id == 0: continue
-                    m = [o for o in i.operands if o.type == X86_OP_MEM and o.mem.segment == X86_REG_GS]
-                    if not m: continue
-                    o = i.operands
-                    if i.mnemonic in ('mov', 'movabs') and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size in (4, 8) and \
-                       m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and i.size >= 5:
-                        good[i.address] = (i.size, i.reg_name(o[0].reg), o[0].size, m[0].mem.disp)
-                    else: bad[i.address] = f'{i.mnemonic} {i.op_str}'
+            t = bytes(s.img[va:va+vs]); k = -1
+            while (k := t.find(b'\x65', k + 1)) >= 0:
+                q = t[k+1:k+9]; rex = q[0] if len(q) == 8 and 0x40 <= q[0] < 0x50 else 0; q = q[1:] if rex else q[:7]
+                if len(q) < 7 or q[0] != 0x8b or q[1] & 0xc7 != 4 or q[2] != 0x25: continue
+                disp = struct.unpack('<I', q[3:7])[0]
+                if disp > 0x1800 or disp & 3 or va + k in good: continue
+                r = (q[1] >> 3) | ((rex & 4) << 1); w = 8 if rex & 8 else 4
+                if infn[va+k]: bad[va+k] = 'hidden from the decoder'
+                else: good[va+k] = (9 if rex else 8, (R64 if w == 8 else R32)[r], w, disp)
         return good, bad
 
 R64 = ['rax','rcx','rdx','rbx','rsp','rbp','rsi','rdi'] + ['r%d' % i for i in range(8, 16)]

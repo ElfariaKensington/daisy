@@ -63,7 +63,12 @@ char *ff_vs_msl(const ff_key *k, const vlink *pslink) {
     sbf(&b, "    o.col1 = %s;\n", k->attr_specular >= 0 ? "in.specular" : "float4(0.0)");
     for (int i = 0; i < 8; i++) {
         if (k->attr_tex[i] >= 0) {
-            sbf(&b, "    { float4 t = float4(in.t%d.xyz, 1.0); if (%d < 2) t.zw = float2(1.0, 0.0);\n", i, k->texdim[i]);
+            /* D3D9 pads texture coordinates before the texture matrix: 1D (u,1,0,0), 2D (u,v,1,0) - so a 2D
+               transform translates through its third row (_31,_32) - 3D (u,v,w,1) */
+            int dim = k->texdim[i];
+            const char *pad = dim <= 1 ? "float4(in.t%d.x, 1.0, 0.0, 0.0)" : dim == 2 ? "float4(in.t%d.xy, 1.0, 0.0)" : dim == 3 ? "float4(in.t%d.xyz, 1.0)" : "in.t%d";
+            char padx[64]; snprintf(padx, sizeof padx, pad, i);
+            sbf(&b, "    { float4 t = %s;\n", padx);
             sbf(&b, "      o.tex%d = (drv.misc.w >> %d) & 1 ? float4(dot(C[16+4*%d], t), dot(C[17+4*%d], t), dot(C[18+4*%d], t), dot(C[19+4*%d], t)) : in.t%d; }\n", i, i, i, i, i, i, i);
         } else sbf(&b, "    o.tex%d = float4(0.0, 0.0, 0.0, 1.0);\n", i);
     }

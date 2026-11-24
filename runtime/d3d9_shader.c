@@ -557,15 +557,15 @@ static void declare_temps(gen *g) {
 int attr_slot_for(int usage, int index) {
     switch (usage) {
     case 0: case 9: return index == 0 ? 0 : index == 1 ? 18 : -1;      /* POSITION / POSITIONT */
-    case 1: return index == 0 ? 1 : -1;                                 /* BLENDWEIGHT */
-    case 2: return index == 0 ? 2 : -1;                                 /* BLENDINDICES */
+    case 1: return index == 0 ? 1 : index == 1 ? 26 : -1;               /* BLENDWEIGHT */
+    case 2: return index == 0 ? 2 : index == 1 ? 27 : -1;               /* BLENDINDICES */
     case 3: return index == 0 ? 3 : index == 1 ? 19 : -1;               /* NORMAL */
     case 4: return index == 0 ? 4 : -1;                                 /* PSIZE */
-    case 10: return index == 0 ? 5 : index == 1 ? 6 : -1;               /* COLOR */
+    case 10: return index == 0 ? 5 : index == 1 ? 6 : index == 2 ? 24 : index == 3 ? 25 : -1;   /* COLOR (vegetation uses COLOR2) */
     case 6: return index == 0 ? 7 : -1;                                 /* TANGENT */
     case 7: return index == 0 ? 8 : -1;                                 /* BINORMAL */
     case 11: return index == 0 ? 9 : -1;                                /* FOG */
-    case 5: return index < 8 ? 10 + index : index < 16 ? 20 + (index - 8) : -1;   /* TEXCOORD0-15 */
+    case 5: return index < 8 ? 10 + index : index < 12 ? 20 + (index - 8) : -1;   /* TEXCOORD0-11 */
     case 8: return index == 0 ? 28 : -1;                                /* TESSFACTOR */
     case 12: return index == 0 ? 29 : -1;                               /* DEPTH */
     default: return -1;

@@ -164,6 +164,8 @@ void d3d_harvest_shader(res *sh) {
     snprintf(k.fname, sizeof k.fname, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
     char path[1024]; snprintf(path, sizeof path, "%s/%s.metal", hd, k.fname);
     if (access(path, F_OK) == 0) return;
+    /* the bytecode too, so the library can be regenerated offline when the translator changes (tools/shtool) */
+    { char bp[1024]; snprintf(bp, sizeof bp, "%s/%s.dxbc", hd, k.fname); FILE *bf = fopen(bp, "wb"); if (bf) { fwrite(sh->code, 4, sh->ncode, bf); fclose(bf); } }
     char err[256] = ""; char *src = shader_to_msl(sh->code, sh->ncode, &k, 0, err, sizeof err);
     if (err[0]) fprintf(stderr, "d3d: harvest %s: %s\n", k.fname, err);
     if (src) { FILE *f = fopen(path, "w"); if (f) { fputs(src, f); fclose(f); } free(src); }
@@ -495,6 +497,8 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             id<MTLTexture> tx;
             if (t && tk == kind) tx = t->fi->depth ? t->tex : t->view;
             else tx = (k.pk.depth_mask >> i & 1) ? g_dummy[1] : g_dummy[kind];
+            if (!(t && tk == kind) && drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)
+                fprintf(stderr, "texmiss: ps %u(%d.%d) s%d wants kind %d, bound %s kind %d fmt %#x\n", ps ? ps->sh_id : 0, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, i, kind, t ? "tex" : "nothing", tk, t ? t->fmt : 0);
             [e setFragmentTexture:tx atIndex:i];
             if (k.pk.depth_mask >> i & 1) [e setFragmentSamplerState:g_cmp_sampler atIndex:i];
             else [e setFragmentSamplerState:sampler(d, s->samp[i], t ? t->levels : 1) atIndex:i];
@@ -524,16 +528,27 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             }
         }
         d->draws++;
-        if (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) {
+        /* PE2_SKIP_TEX=WxH: drop draws whose texture 0 has that size (diagnostic: which draws make an artifact) */
+        if (getenv("PE2_SKIP_TEX") && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_SKIP_TEX"))) return D3D_OK; }
+        /* PE2_DRAWLOG_TEX=WxH: log the first 3 draws whose texture 0 has that size, whatever the frame */
+        static int texlog_left = 3; int texlog = 0;
+        if (getenv("PE2_DRAWLOG_TEX") && texlog_left > 0 && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_DRAWLOG_TEX"))) { texlog = 1; texlog_left--; } }
+        if (texlog || (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)) {
             fprintf(stderr, "draw %llu: vs %u ps %u(%d.%d) prim %u n %u idx %d up %d | rt0 %ux%u fmt %#x ds %s | blend %u %u/%u zen %u zw %u zf %u cull %u at %u/%u fog %u | vp %u,%u %ux%u | tex",
                     d->draws, k.vs, k.ps, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, prim, count, indexed, up_vb != 0,
                     d->rt[0]->w, d->rt[0]->h, d->rt[0]->fmt, dsr ? "yes" : "no", rs[27], rs[19], rs[20], rs[7], rs[14], rs[23], rs[22], rs[15], rs[24], rs[28],
                     vx, vy, vw, vh);
             for (int i = 0; i < 8; i++) { res *t = R(s->tex[i]); if (t) fprintf(stderr, " %d:%ux%u/%#x%s", i, t->w, t->h, t->fmt, t->fi->depth ? "D" : ""); }
+            if (texlog) { res *t = R(s->tex[0]); fprintf(stderr, " | levels %u pool %u usage %#x dirty %u", t->levels, t->pool, t->usage, t->gpu_dirty);
+                for (uint32_t l = 0; l < t->levels && l < 12; l++) { uint8_t *sh = t->shadow[l]; uint32_t nz = 0, n = sh ? t->pitch[l] * 4 : 0; for (uint32_t q = 0; q < n; q++) nz += sh[q] != 0; fprintf(stderr, " L%u:%s%u", l, sh ? "" : "none/", nz); } }
             if (!ps) fprintf(stderr, " | ff c0 %u/%u/%u a0 %u", s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4]);
             fprintf(stderr, " | %s", d->rt[0] == d->bb ? "BB" : "offscreen");
+            if (vs) fprintf(stderr, " | vsname vs_%016llx", fnv64(vs->code, 4 * vs->ncode));
+            if (ps) fprintf(stderr, " psname ps_%016llx", fnv64(ps->code, 4 * ps->ncode));
             fprintf(stderr, " | sc %u [%d,%d,%d,%d] cwm %#x srgb %u", rs[174], s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3], rs[168], rs[194]);
             fprintf(stderr, " | c4 %.3g %.3g %.3g %.3g", s->vsf[4][0], s->vsf[4][1], s->vsf[4][2], s->vsf[4][3]);
+            for (int ci = 5; ci <= 10; ci++) fprintf(stderr, " c%d %.3g %.3g %.3g %.3g", ci, s->vsf[ci][0], s->vsf[ci][1], s->vsf[ci][2], s->vsf[ci][3]);
+            { res *vb0 = R(s->stream[0]); if (vb0 && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
             /* first vertex of stream 0 as floats, and the declaration */
             res *vb = R(s->stream[0]);
             if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }

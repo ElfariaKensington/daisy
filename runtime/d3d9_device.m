@@ -637,6 +637,8 @@ COM(IDirect3DDevice9, SetRenderTarget, 3) {
     if (!s && a[1] == 0) return D3DERR_INVALIDCALL;
     if (d->rt[a[1]] != s) { enc_end(d); d->rt[a[1]] = s; }
     if (a[1] == 0) set_default_viewport(d);
+    { extern uint64_t pe2_frame_no(void); static long dl = -2; if (dl == -2) dl = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+      if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "setrt: %u -> %s %ux%u\n", a[1], s ? (s == d->bb ? "BB" : "offscreen") : "none", s ? s->w : 0, s ? s->h : 0); }
     return D3D_OK;
 }
 COM(IDirect3DDevice9, GetRenderTarget, 3) { DEV; res *s = a[1] < 4 ? d->rt[a[1]] : 0; if (!s) return 0x8876086Cu; s->ref++; *(uint32_t *)P(a[2]) = s->obj; return 0; }
@@ -678,6 +680,8 @@ COM(IDirect3DDevice9, Clear, 7) {
     if (flags & 2) d->clear_z = f_of(a[5]);
     if (flags & 4) d->clear_stencil = a[6];
     if (a[1]) { static int w; if (!w++) fprintf(stderr, "d3d: Clear with %u rects treated as a full clear\n", a[1]); }
+    { extern uint64_t pe2_frame_no(void); static long dl = -2; if (dl == -2) dl = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+      if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "clear: flags %u color %08x rt %s %ux%u\n", a[3], c, d->rt[0] == d->bb ? "BB" : "offscreen", d->rt[0]->w, d->rt[0]->h); }
     begin_pass(d);
     return D3D_OK; }
 }
@@ -775,15 +779,10 @@ COM(IDirect3DDevice9, CreateStateBlock, 3) {
     sb_apply(d, b, 1);
     *(uint32_t *)P(a[2]) = r->obj; return 0;
 }
-COM(IDirect3DDevice9, BeginStateBlock, 1) { DEV; sblock *b = calloc(1, sizeof *b); b->s = d->s; d->rec = b; return 0; }
-COM(IDirect3DDevice9, EndStateBlock, 2) {
-    DEV;
-    if (!d->rec) {      /* not recording: hand back an empty block rather than fail the caller's effect setup */
-        static int w; if (!w++) fprintf(stderr, "d3d: EndStateBlock without BeginStateBlock (returning an empty block)\n");
-        d->rec = calloc(1, sizeof(sblock)); d->rec->s = d->s;
-    }
-    res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; *(uint32_t *)P(a[1]) = r->obj; return 0;
-}
+/* As in D3D9: a BeginStateBlock while already recording is refused and the outer recording continues (replacing
+   it lost the outer block, so its End restored nothing and an effect pass's COLORWRITEENABLE 0 stuck) */
+COM(IDirect3DDevice9, BeginStateBlock, 1) { DEV; if (d->rec) return D3DERR_INVALIDCALL; sblock *b = calloc(1, sizeof *b); b->s = d->s; d->rec = b; return 0; }
+COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; *(uint32_t *)P(a[1]) = r->obj; return 0; }
 COM(D3DStateBlock, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DStateBlock, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DStateBlock, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }

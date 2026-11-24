@@ -56,7 +56,10 @@ uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
         while (e && *e && nf < 16) { const char *c = strchr(e, ','); size_t n = c ? (size_t)(c - e) : strlen(e); snprintf(filt[nf++], 48, "%.*s", (int)n, e); e = c ? c + 1 : 0; }
     }
     if (!g_tracenat) return g_nat[idx].fn(args);
-    int hit = 0; for (int i = 0; i < nf && !hit; i++) hit = strstr(g_nat[idx].name, filt[i]) != 0;
+    /* PE2_TRACE_FRAMES=from,to: trace only while the client is between those frames ("*" = every native) */
+    static long tf0 = -2, tf1; if (tf0 == -2) { const char *e = getenv("PE2_TRACE_FRAMES"); tf0 = -1; if (e) sscanf(e, "%ld,%ld", &tf0, &tf1); }
+    if (tf0 >= 0) { extern uint64_t pe2_frame_no(void) __attribute__((weak)); long f = pe2_frame_no ? (long)pe2_frame_no() : 0; if (f < tf0 || f > tf1) return g_nat[idx].fn(args); }
+    int hit = 0; for (int i = 0; i < nf && !hit; i++) hit = filt[i][0] == '*' || strstr(g_nat[idx].name, filt[i]) != 0;
     if (!hit) return g_nat[idx].fn(args);
     uint64_t r = g_nat[idx].fn(args);
     fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);

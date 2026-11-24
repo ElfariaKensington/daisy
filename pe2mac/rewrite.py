@@ -160,6 +160,7 @@ class Rewriter:
         self.entries = set()       # rvas that get a translation-table entry
         self.problems = defaultdict(list)
         self.drop_why = {}
+        self.pending_calls = set()
 
     # ---------- discovery ----------
     def decode_from(self, start, speculative=False):
@@ -203,9 +204,14 @@ class Rewriter:
                 if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
                     if op.type == X.X86_OP_IMM:
-                        work.append(op.imm - pe.base)
                         if m == 'call':
                             self.entries.add(op.imm - pe.base)
+                        if m == 'call' and speculative:
+                            # a candidate is judged on its own body: callees are checked as their own candidates, so
+                            # one callee running into data after a no-return call cannot reject a real function
+                            self.pending_calls.add(op.imm - pe.base)
+                        else:
+                            work.append(op.imm - pe.base)
                 if m in ('ret', 'jmp', 'int3', 'hlt', 'ud2') or m in UNSUPPORTED:
                     break
                 rva += insn.size
@@ -226,22 +232,40 @@ class Rewriter:
         # relocation targets inside executable sections: vtables, callbacks, switch tables, push offset func
         reloc_sites = pe.relocs
         cands = sorted({pe.u32(r) - pe.base for r in reloc_sites if pe.u32(r) is not None})
-        kept = dropped = 0
+        kept = 0
+        # A candidate's acceptance can depend on what is already decoded (its path merges into known code instead of
+        # running on into data), so passes repeat until nothing new is accepted.
+        pending = [c for c in cands if pe.is_exec(c) and c not in reloc_sites]
+        for _pass in range(4):
+            dropped_now, progress = [], False
+            self.drop_why = {}
+            for c in pending:
+                if c in self.insns:
+                    self.entries.add(c)
+                    continue
+                self.why = ''
+                new = self.decode_from(c, speculative=True)
+                if new is None:
+                    dropped_now.append(c)
+                    self.drop_why[self.why] = self.drop_why.get(self.why, 0) + 1
+                    continue
+                self.commit(new)
+                self.entries.add(c)
+                kept += 1; progress = True
+            while self.pending_calls:                 # callees of accepted candidates
+                todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+                for c in todo:
+                    # a direct call from accepted code is real code: decode it the trusted way
+                    self.commit(self.decode_from(c)); self.entries.add(c); progress = True
+            pending = dropped_now
+            if not progress:
+                break
+        dropped = len(pending)
+        # any address a relocation points at that ended up decoded (switch-table targets, callbacks found late)
+        # must be reachable through the translation table
         for c in cands:
-            if not pe.is_exec(c) or c in reloc_sites:
-                continue
             if c in self.insns:
                 self.entries.add(c)
-                continue
-            self.why = ''
-            new = self.decode_from(c, speculative=True)
-            if new is None:
-                dropped += 1
-                self.drop_why[self.why] = self.drop_why.get(self.why, 0) + 1
-                continue
-            self.commit(new)
-            self.entries.add(c)
-            kept += 1
         self.stats = dict(instructions=len(self.insns), entries=len(self.entries), reloc_starts_kept=kept,
                           reloc_starts_dropped=dropped)
 

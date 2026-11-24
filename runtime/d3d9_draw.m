@@ -407,12 +407,16 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         if (!p) return D3D_OK;
         id<MTLRenderCommandEncoder> e = d->enc;
         [e setRenderPipelineState:p];
-        [e setDepthStencilState:dsstate(d, dsr != 0, dsr && dsr->fi->stencil)];
+        static int nodepth = -1; if (nodepth < 0) nodepth = getenv("PE2_NODEPTH") != 0;
+        [e setDepthStencilState:dsstate(d, dsr != 0 && !nodepth, dsr && dsr->fi->stencil && !nodepth)];
         [e setStencilReferenceValue:rs[57] & 0xff];
         float bc[4]; argb(rs[193], bc); [e setBlendColorRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]];
         [e setFrontFacingWinding:MTLWindingClockwise];
         [e setCullMode:rs[22] == 2 ? MTLCullModeFront : rs[22] == 3 ? MTLCullModeBack : MTLCullModeNone];
         [e setTriangleFillMode:rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+        /* D3DRS_CLIPPING off: D3D9 hardware still rasterizes geometry whose depth leaves [0,1]; Metal would clip it */
+        [e setDepthClipMode:rs[136] ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+        if (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) fprintf(stderr, "clip: rs136 %u\n", rs[136]);
         float bias = f_of(rs[195]), slope = f_of(rs[175]);
         [e setDepthBias:bias * (dsr && dsr->fi->mtl == MTLPixelFormatDepth16Unorm ? 65535.0f : 16777215.0f) slopeScale:slope clamp:0];
         uint32_t rtw = d->rt[0]->w, rth = d->rt[0]->h;
@@ -527,7 +531,14 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
                     vx, vy, vw, vh);
             for (int i = 0; i < 8; i++) { res *t = R(s->tex[i]); if (t) fprintf(stderr, " %d:%ux%u/%#x%s", i, t->w, t->h, t->fmt, t->fi->depth ? "D" : ""); }
             if (!ps) fprintf(stderr, " | ff c0 %u/%u/%u a0 %u", s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4]);
-            fprintf(stderr, " | vsc0 %.3g %.3g %.3g %.3g\n", s->vsf[0][0], s->vsf[0][1], s->vsf[0][2], s->vsf[0][3]);
+            fprintf(stderr, " | %s", d->rt[0] == d->bb ? "BB" : "offscreen");
+            fprintf(stderr, " | sc %u [%d,%d,%d,%d] cwm %#x srgb %u", rs[174], s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3], rs[168], rs[194]);
+            fprintf(stderr, " | c4 %.3g %.3g %.3g %.3g", s->vsf[4][0], s->vsf[4][1], s->vsf[4][2], s->vsf[4][3]);
+            /* first vertex of stream 0 as floats, and the declaration */
+            res *vb = R(s->stream[0]);
+            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
+            for (int x = 0; x < nel; x++) fprintf(stderr, " [s%u o%u t%u u%u.%u]", el[x].stream, el[x].offset, el[x].type, el[x].usage, el[x].index);
+            fprintf(stderr, "\n");
         }
         MTLPrimitiveType mp = mprim(prim);
         if (prim == 6) {

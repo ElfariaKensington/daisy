@@ -132,6 +132,7 @@ static void wsa_err(void) {
     }
     set_last_error(e);
 }
+static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n);
 /* Windows sockaddr starts with u16 family; BSD has u8 len, u8 family */
 static socklen_t sa_in(uint32_t p, uint32_t len, struct sockaddr_storage *o) {
     memset(o, 0, sizeof *o); if (!p) return 0;
@@ -170,8 +171,27 @@ BOTH(6, getsockname, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; if 
 BOTH(16, recv, 4, { ssize_t r = recv(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(19, send, 4, { ssize_t r = send(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(17, recvfrom, 6, { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(a[0], P(a[1]), a[2], a[3], (struct sockaddr *)&s, &l);
-    if (r < 0) { if (getenv("PE2_TRACE_SOCK") && errno != EAGAIN) { static int n; if (n++ < 20) fprintf(stderr, "sock: recvfrom fd %u len %u flags %#x errno %d\n", a[0], a[2], a[3], errno); } wsa_err(); return 0xffffffff; } sa_out(&s, l, a[4], a[5]); return r; })
-BOTH(20, sendto, 6, { struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+    if (r >= 0) dump_pkt("recv", a[0], P(a[1]), (int)r);
+    if (r < 0) {
+        if (getenv("PE2_TRACE_SOCK")) {
+            int pend = 0, e = errno; ioctl(a[0], FIONREAD, &pend); errno = e;
+            struct sockaddr_in me; socklen_t ml = sizeof me; getsockname(a[0], (struct sockaddr *)&me, &ml);
+            static uint32_t seen[64]; static int ns; int known = 0;
+            for (int i = 0; i < ns; i++) if (seen[i] == (a[0] << 16 | ntohs(me.sin_port))) known = 1;
+            if (!known && ns < 64) { seen[ns++] = a[0] << 16 | ntohs(me.sin_port); fprintf(stderr, "sock: reading fd %u port %u tid %u\n", a[0], ntohs(me.sin_port), *teb32(TEB_TID)); }
+            static int n; if ((pend || e != EAGAIN) && n++ < 40) fprintf(stderr, "sock: recvfrom fd %u port %u errno %d pending %d tid %u buf %#x len %u\n", a[0], ntohs(me.sin_port), e, pend, *teb32(TEB_TID), a[1], a[2]);
+        }
+        wsa_err(); return 0xffffffff;
+    } sa_out(&s, l, a[4], a[5]); return r; })
+static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n) {
+    if (!getenv("PE2_TRACE_SOCK") || n <= 0) return;
+    static int cnt; if (cnt++ > 60) return;
+    char hex[200], asc[70]; int k = n < 64 ? n : 64, o = 0;
+    for (int i = 0; i < k && o < 190; i++) o += snprintf(hex + o, sizeof hex - o, "%02x", b[i]);
+    for (int i = 0; i < k; i++) asc[i] = b[i] >= 32 && b[i] < 127 ? b[i] : '.'; asc[k] = 0;
+    fprintf(stderr, "sock: %s fd %u %d bytes %s |%s|\n", what, fd, n, hex, asc);
+}
+BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
 BOTH(21, setsockopt, 5, {
     int lvl = a[1], opt = a[2];
@@ -285,3 +305,14 @@ NATIVE(dbghelp, MiniDumpWriteDump, 7) { return 0; }
 NATIVE(psapi, GetModuleInformation, 4) { memset(P(a[2]), 0, a[3]); return 0; }
 NATIVE(psapi, GetProcessMemoryInfo, 3) { memset(P(a[1]), 0, a[2]); return 1; }
 NATIVE(psapi, EnumProcessModules, 4) { *(uint32_t *)P(a[3]) = 0; return 1; }
+/* PERFORMANCE_INFORMATION (14 dwords, counts in pages): reported like a 2 GB machine with 1.5 GB free, the shape
+   a 2005 game expects; real numbers would overflow its 32-bit arithmetic. */
+NATIVE(psapi, GetPerformanceInfo, 2) {
+    uint32_t *p = P(a[0]); if (a[1] < 56) return 0;
+    memset(p, 0, 56); p[0] = 56;
+    p[1] = 0x40000; p[2] = 0xC0000; p[3] = 0x50000; p[4] = 0x80000; p[5] = 0x60000; p[6] = 0x10000;
+    p[7] = 0x8000; p[8] = 0x4000; p[9] = 0x4000; p[10] = 4096; p[11] = 8000; p[12] = 60; p[13] = 600;
+    return 1;
+}
+NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[1] : 0x400000); if (!n) n = "BF2.exe"; snprintf(P(a[2]), a[3], "%s", n); return strlen(P(a[2])); }
+NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "C:\\BF2\\BF2.exe"); return strlen(P(a[2])); }

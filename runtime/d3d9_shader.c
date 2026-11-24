@@ -415,7 +415,7 @@ static void emit_insn(gen *g, int k, int depth) {
     case 88: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); src(g, c, sizeof c, &S[2]); snprintf(e, sizeof e, "select(%s, %s, %s >= 0.0)", c, b, a); store(g, in, e); return;
     case 80:
         src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); src(g, c, sizeof c, &S[2]);
-        if (p->ps && p->major == 1 && p->minor < 4) snprintf(e, sizeof e, "select(%s, %s, float4((%s).w > 0.5))", c, b, a);
+        if (p->ps && p->major == 1 && p->minor < 4) snprintf(e, sizeof e, "select(%s, %s, bool4((%s).w > 0.5))", c, b, a);
         else snprintf(e, sizeof e, "select(%s, %s, %s > 0.5)", c, b, a);
         store(g, in, e); return;
     case 90: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); srcx(g, c, sizeof c, &S[2]); snprintf(e, sizeof e, "float4(dot((%s).xy, (%s).xy) + %s)", a, b, c); store(g, in, e); return;
@@ -554,6 +554,23 @@ static void declare_temps(gen *g) {
 }
 
 /* ---------- vertex shader ---------- */
+int attr_slot_for(int usage, int index) {
+    switch (usage) {
+    case 0: case 9: return index == 0 ? 0 : index == 1 ? 18 : -1;      /* POSITION / POSITIONT */
+    case 1: return index == 0 ? 1 : -1;                                 /* BLENDWEIGHT */
+    case 2: return index == 0 ? 2 : -1;                                 /* BLENDINDICES */
+    case 3: return index == 0 ? 3 : index == 1 ? 19 : -1;               /* NORMAL */
+    case 4: return index == 0 ? 4 : -1;                                 /* PSIZE */
+    case 10: return index == 0 ? 5 : index == 1 ? 6 : -1;               /* COLOR */
+    case 6: return index == 0 ? 7 : -1;                                 /* TANGENT */
+    case 7: return index == 0 ? 8 : -1;                                 /* BINORMAL */
+    case 11: return index == 0 ? 9 : -1;                                /* FOG */
+    case 5: return index < 8 ? 10 + index : index < 16 ? 20 + (index - 8) : -1;   /* TEXCOORD0-15 */
+    case 8: return index == 0 ? 28 : -1;                                /* TESSFACTOR */
+    case 12: return index == 0 ? 29 : -1;                               /* DEPTH */
+    default: return -1;
+    }
+}
 static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     sb b = {0}; gen g = {p, &b, key, 0, ""};
     sbf(&b, "%s", PRELUDE);
@@ -561,6 +578,15 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     /* the varying struct carries everything the vs writes and everything the paired ps reads */
     vout all[48]; int nall = 0;
     for (int i = 0; i < nout; i++) all[nall++] = outs[i];
+    /* shader model 1/2: always carry the full standard set (oT0-7, oD0-1; unwritten ones are 0) so the vertex shader
+       links with any pixel shader and compiles exactly once */
+    if (p->major < 3) {
+        for (int i = 0; i < 10; i++) {
+            int u = i < 8 ? 5 : 10, x = i < 8 ? i : i - 8, found = 0;
+            for (int j = 0; j < nall; j++) if (all[j].usage == u && all[j].index == x) found = 1;
+            if (!found) { all[nall].usage = u; all[nall].index = x; snprintf(all[nall].reg, 16, i < 8 ? "oT%d" : "oD%d", x); nall++; }
+        }
+    }
     for (int i = 0; pslink && i < pslink->n; i++) {
         int found = 0; for (int j = 0; j < nall; j++) if (all[j].usage == pslink->usage[i] && all[j].index == pslink->index[i]) found = 1;
         if (!found && nall < 48) { all[nall].usage = pslink->usage[i]; all[nall].index = pslink->index[i]; all[nall].reg[0] = 0; nall++; }
@@ -571,22 +597,23 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     if (key->points) sbf(&b, "    float psize [[point_size]];\n");
     sbf(&b, "};\n");
     int nattr = 0;
-    for (int i = 0; i < 16; i++) if (p->vin[i].used && key->attr_slot[i] >= 0) nattr++;
+    /* inputs sit at fixed slots by usage (attr_slot_for): the vertex descriptor adapts each layout to them, and
+       inputs a layout lacks read the constant (0,0,0,1) buffer, so one compiled shader serves every layout */
+    for (int i = 0; i < 16; i++) if (p->vin[i].used && attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) nattr++;
     if (nattr) {
         sbf(&b, "struct VSIn {\n");
-        for (int i = 0; i < 16; i++) if (p->vin[i].used && key->attr_slot[i] >= 0) {
-            const char *ty = key->attr_int[i] == 1 ? "uint4" : key->attr_int[i] == 2 ? "int4" : "float4";
-            sbf(&b, "    %s v%d [[attribute(%d)]];\n", ty, i, key->attr_slot[i]);
-        }
+        for (int i = 0; i < 16; i++) if (p->vin[i].used && attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0)
+            sbf(&b, "    float4 v%d [[attribute(%d)]];\n", i, attr_slot_for(p->vin[i].usage, p->vin[i].index));
         sbf(&b, "};\n");
     }
-    sbf(&b, "vertex V2F vs_main(%sconstant float4 *C [[buffer(0)]], constant int4 *I [[buffer(1)]], constant uint *B [[buffer(2)]], constant Drv &drv [[buffer(3)]]", nattr ? "VSIn in [[stage_in]], " : "");
+    sbf(&b, "vertex V2F %s(%sconstant float4 *C [[buffer(0)]], constant int4 *I [[buffer(1)]], constant uint *B [[buffer(2)]], constant Drv &drv [[buffer(3)]]",
+        key->fname[0] ? key->fname : "vs_main", nattr ? "VSIn in [[stage_in]], " : "");
     for (int s = 0; s < 4; s++) if (p->samp_used >> s & 1) sbf(&b, ", texture2d<float> s%d [[texture(%d)]], sampler ss%d [[sampler(%d)]]", s, s, s, s);
     sbf(&b, ") {\n    V2F out;\n");
     declare_temps(&g);
     for (int i = 0; i < 16; i++) {
         if (!p->vin[i].used) continue;
-        if (key->attr_slot[i] >= 0) sbf(&b, "    float4 v%d = float4(in.v%d);\n", i, i);
+        if (attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) sbf(&b, "    float4 v%d = in.v%d;\n", i, i);
         else sbf(&b, "    float4 v%d = float4(0.0, 0.0, 0.0, 1.0);\n", i);
     }
     if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->vout[i].used) sbf(&b, "    float4 o%d = 0.0;\n", i); }
@@ -631,11 +658,13 @@ static char *gen_ps(prog *p, const shader_key *key) {
         sbf(&b, "    float fog [[user(fog)]];\n");
     }
     sbf(&b, "};\nstruct PSOut {\n");
-    int ncol = key->num_rt ? key->num_rt : 1;
+    int ncol = 1;                     /* the outputs the shader writes, not the bound targets: one function per shader */
+    for (int i = 1; i < 4; i++) if (p->colors_written >> i & 1) ncol = i + 1;
     for (int i = 0; i < ncol; i++) sbf(&b, "    float4 c%d [[color(%d)]];\n", i, i);
     if (p->writes_depth) sbf(&b, "    float depth [[depth(any)]];\n");
     sbf(&b, "};\n");
-    sbf(&b, "fragment PSOut ps_main(PSIn in [[stage_in]], constant float4 *C [[buffer(0)]], constant int4 *I [[buffer(1)]], constant uint *B [[buffer(2)]], constant Drv &drv [[buffer(3)]], bool vFaceB [[front_facing]]");
+    sbf(&b, "fragment PSOut %s(PSIn in [[stage_in]], constant float4 *C [[buffer(0)]], constant int4 *I [[buffer(1)]], constant uint *B [[buffer(2)]], constant Drv &drv [[buffer(3)]], bool vFaceB [[front_facing]]",
+        key->fname[0] ? key->fname : "ps_main");
     for (int s = 0; s < 16; s++) if (p->samp_used >> s & 1) {
         int ty = p->samp_type[s] ? p->samp_type[s] : key->samp_kind[s] ? key->samp_kind[s] : 2;
         if ((key->depth_mask >> s & 1) && ty == 2) sbf(&b, ", depth2d<float> s%d [[texture(%d)]], sampler ss%d [[sampler(%d)]]", s, s, s, s);

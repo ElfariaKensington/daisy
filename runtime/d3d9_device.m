@@ -811,6 +811,7 @@ static uint32_t create_shader(device *d, int kind, uint32_t code, uint32_t pp) {
     res *r = res_new(kind); r->code = malloc(4 * n); memcpy(r->code, t, 4 * n); r->ncode = n; r->sh_id = ++d->next_id;
     char err[256];
     if (shader_info(r->code, n, &r->info, err, sizeof err)) fprintf(stderr, "d3d: shader parse: %s\n", err);
+    extern void d3d_harvest_shader(res *sh); d3d_harvest_shader(r);
     TR("d3d: Create%sShader %d.%d id %u (%u tokens)\n", kind == K_VS ? "Vertex" : "Pixel", r->info.major, r->info.minor, r->sh_id, n);
     *(uint32_t *)P(pp) = r->obj; return 0;
 }

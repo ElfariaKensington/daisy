@@ -138,6 +138,10 @@ static socklen_t sa_in(uint32_t p, uint32_t len, struct sockaddr_storage *o) {
     if (len > sizeof *o) len = sizeof *o;
     memcpy(o, P(p), len); uint16_t fam; memcpy(&fam, P(p), 2);
     ((struct sockaddr *)o)->sa_family = fam; ((struct sockaddr *)o)->sa_len = len;
+    if (getenv("PE2_TRACE_SOCK") && fam == AF_INET) {
+        struct sockaddr_in *si = (struct sockaddr_in *)o;
+        fprintf(stderr, "sock: addr %s:%u\n", inet_ntoa(si->sin_addr), ntohs(si->sin_port));
+    }
     return len;
 }
 static void sa_out(struct sockaddr_storage *s, socklen_t n, uint32_t p, uint32_t plen) {
@@ -165,7 +169,8 @@ BOTH(5, getpeername, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; if 
 BOTH(6, getsockname, 3, { struct sockaddr_storage s; socklen_t l = sizeof s; if (getsockname(a[0], (struct sockaddr *)&s, &l)) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[1], a[2]); return 0; })
 BOTH(16, recv, 4, { ssize_t r = recv(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(19, send, 4, { ssize_t r = send(a[0], P(a[1]), a[2], a[3]); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
-BOTH(17, recvfrom, 6, { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(a[0], P(a[1]), a[2], a[3], (struct sockaddr *)&s, &l); if (r < 0) { wsa_err(); return 0xffffffff; } sa_out(&s, l, a[4], a[5]); return r; })
+BOTH(17, recvfrom, 6, { struct sockaddr_storage s; socklen_t l = sizeof s; ssize_t r = recvfrom(a[0], P(a[1]), a[2], a[3], (struct sockaddr *)&s, &l);
+    if (r < 0) { if (getenv("PE2_TRACE_SOCK") && errno != EAGAIN) { static int n; if (n++ < 20) fprintf(stderr, "sock: recvfrom fd %u len %u flags %#x errno %d\n", a[0], a[2], a[3], errno); } wsa_err(); return 0xffffffff; } sa_out(&s, l, a[4], a[5]); return r; })
 BOTH(20, sendto, 6, { struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
 BOTH(21, setsockopt, 5, {
@@ -203,21 +208,43 @@ BOTH(14, ntohl, 1, { return ntohl(a[0]); })
 BOTH(9, htons, 1, { return htons((uint16_t)a[0]); })
 BOTH(15, ntohs, 1, { return ntohs((uint16_t)a[0]); })
 BOTH2(11, 10, inet_addr, 1, { struct in_addr x; return inet_aton(P(a[0]), &x) ? x.s_addr : 0xffffffff; })
+static void local_name(char *o, size_t cap);
 static __thread char *t_ntoa;
 BOTH2(12, 11, inet_ntoa, 1, { if (!t_ntoa) t_ntoa = lo_alloc(32, 1); struct in_addr x = {a[0]}; strcpy(t_ntoa, inet_ntoa(x)); return A32(t_ntoa); })
-BOTH(57, gethostname, 2, { char h[256]; gethostname(h, sizeof h); char *d = strchr(h, '.'); if (d) *d = 0; snprintf(P(a[0]), a[1], "%s", h); return 0; })
+BOTH(57, gethostname, 2, { char h[256]; local_name(h, sizeof h); snprintf(P(a[0]), a[1], "%s", h); return 0; })
 static __thread uint32_t *t_hostent;
+#include <ifaddrs.h>
+#include <net/if.h>
+/* the name gethostname reports, and whether `name` means this machine (Windows always resolves its own name) */
+static void local_name(char *o, size_t cap) { char h[256]; gethostname(h, sizeof h); char *d = strchr(h, '.'); if (d) *d = 0; snprintf(o, cap, "%s", h); }
+static int is_local(const char *name) { char me[256]; local_name(me, sizeof me); return !strcasecmp(name, me) || !strcasecmp(name, "localhost"); }
+static int local_addrs(uint32_t *out, int cap) {
+    struct ifaddrs *ifs, *i; int n = 0;
+    if (getifaddrs(&ifs)) return 0;
+    for (i = ifs; i && n < cap; i = i->ifa_next)       /* real interfaces first, loopback last */
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK))
+            out[n++] = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
+    freeifaddrs(ifs);
+    if (n < cap) out[n++] = htonl(INADDR_LOOPBACK);
+    return n;
+}
 static uint64_t hostent_for(const char *name, uint32_t addr) {
     struct addrinfo hint = {0}, *res = 0; hint.ai_family = AF_INET;
     char tmp[64];
     if (!name) { struct in_addr x = {addr}; snprintf(tmp, sizeof tmp, "%s", inet_ntoa(x)); name = tmp; }
-    if (getaddrinfo(name, 0, &hint, &res) || !res) { set_last_error(11001); return 0; }
+    uint32_t found[8]; int nf = 0;
+    if (is_local(name)) nf = local_addrs(found, 8);
+    else if (!getaddrinfo(name, 0, &hint, &res) && res) {
+        for (struct addrinfo *r = res; r && nf < 8; r = r->ai_next) found[nf++] = ((struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(res);
+    }
+    if (getenv("PE2_TRACE_SOCK")) fprintf(stderr, "sock: resolve %s -> %d address(es)\n", name, nf);
+    if (!nf) { set_last_error(11001); return 0; }
     if (!t_hostent) t_hostent = lo_alloc(512, 1);
     uint32_t *h = t_hostent; memset(h, 0, 512);
     char *nm = (char *)(h + 40); snprintf(nm, 128, "%s", name);
     uint32_t *list = h + 8, *addrs = h + 24; int n = 0;
-    for (struct addrinfo *r = res; r && n < 8; r = r->ai_next) { addrs[n] = ((struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr; list[n] = A32(&addrs[n]); n++; }
-    freeaddrinfo(res);
+    for (; n < nf; n++) { addrs[n] = found[n]; list[n] = A32(&addrs[n]); }
     h[0] = A32(nm); h[1] = A32(h + 6); h[2] = 2 | (4 << 16); h[3] = A32(list);
     return A32(h);
 }

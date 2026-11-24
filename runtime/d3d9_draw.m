@@ -3,6 +3,7 @@
 #include "d3d9_priv.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 /* layout must match `struct Drv` in the generated MSL (d3d9_shader.c / d3d9_ff.c) */
 typedef struct { float pixofs[4], fogcolor[4], fogparams[4], alphatest[4], clip[6][4]; uint32_t misc[4]; float lodbias[4][4]; float bumpmat[16][4]; float ffmisc[4]; } drv_t;
@@ -107,32 +108,100 @@ static MTLBlendOperation bop(uint32_t o) {
     switch (o) { case 2: return MTLBlendOperationSubtract; case 3: return MTLBlendOperationReverseSubtract; case 4: return MTLBlendOperationMin; case 5: return MTLBlendOperationMax; default: return MTLBlendOperationAdd; }
 }
 
+/* Every game shader is one Metal function named after its bytecode (vs_/ps_<fnv64>), plus a suffix for the rare
+   draw-state variants (ps1.x texture kinds, shadow compare, points, a ps3 reading what a vs3 does not write).
+   The app ships them precompiled in Resources/shaders.metallib; anything missing is generated here, logged, and its
+   source saved to PE2_HARVEST_DIR so the next library build includes it. */
+static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
+static id<MTLLibrary> g_aot; static int g_aot_tried;
+static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
+    if (!g_aot_tried) {
+        g_aot_tried = 1;
+        NSString *p = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
+        NSError *e = nil;
+        if (p) g_aot = [d->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
+        fprintf(stderr, "d3d: precompiled shader library %s (%lu functions)\n", g_aot ? "loaded" : "not found", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
+    }
+    shader_key k = *k0;
+    vlink link = {0};
+    uint32_t variant = 0;
+    if (sh->info.ps) {
+        /* only what changes the generated code counts, normalized so the common case (2D, not projected, no
+           shadow compare) is variant 0: the name the creation-time harvest precompiles */
+        uint8_t kinds[16] = {0};
+        for (int i = 0; i < 16; i++) if ((sh->info.samp_used >> i & 1) && !sh->info.samp_type[i] && (k.samp_kind[i] == 3 || k.samp_kind[i] == 4)) kinds[i] = k.samp_kind[i];
+        uint16_t dm = k.depth_mask & sh->info.samp_used, pm = sh->info.major < 2 ? k.proj_mask & sh->info.samp_used : 0;
+        k.depth_mask = dm; k.proj_mask = pm; for (int i = 0; i < 16; i++) k.samp_kind[i] = kinds[i] ? kinds[i] : 2;
+        int any = dm || pm; for (int i = 0; i < 16; i++) any |= kinds[i];
+        if (any) variant = (uint32_t)fnv64(kinds, 16) ^ dm * 40503u ^ pm * 2654435761u;
+    } else {
+        if (k.points) variant ^= 0x9e3779b9u;
+        if (sh->info.major >= 3 && ps_for_link) { link = ps_for_link->info.link; variant ^= (uint32_t)fnv64(&link, sizeof link); }
+    }
+    char name[48];
+    snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
+    if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
+    NSString *ns = [NSString stringWithUTF8String:name];
+    if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
+    snprintf(k.fname, sizeof k.fname, "%s", name);
+    char err[256] = "";
+    char *src = shader_to_msl(sh->code, sh->ncode, &k, link.n ? &link : 0, err, sizeof err);
+    if (err[0]) fprintf(stderr, "d3d: %s: %s\n", name, err);
+    static int misses; if (misses++ < 20 || getenv("PE2_TRACE_D3D")) fprintf(stderr, "d3d: %s not precompiled, generating it\n", name);
+    const char *hd = getenv("PE2_HARVEST_DIR");
+    if (hd && src) { char path[1024]; snprintf(path, sizeof path, "%s/%s.metal", hd, name); FILE *f = fopen(path, "w"); if (f) { fputs(src, f); fclose(f); } }
+    id<MTLLibrary> lib = src ? library(d, src) : nil;
+    free(src);
+    return lib ? [lib newFunctionWithName:ns] : nil;
+}
+
+/* Creation-time harvest (PE2_HARVEST_DIR): write every shader's default-variant source as the game creates it,
+   so the library build covers shaders a test run never draws. */
+void d3d_harvest_shader(res *sh) {
+    const char *hd = getenv("PE2_HARVEST_DIR"); if (!hd) return;
+    shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
+    for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
+    snprintf(k.fname, sizeof k.fname, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
+    char path[1024]; snprintf(path, sizeof path, "%s/%s.metal", hd, k.fname);
+    if (access(path, F_OK) == 0) return;
+    char err[256] = ""; char *src = shader_to_msl(sh->code, sh->ncode, &k, 0, err, sizeof err);
+    if (err[0]) fprintf(stderr, "d3d: harvest %s: %s\n", k.fname, err);
+    if (src) { FILE *f = fopen(path, "w"); if (f) { fputs(src, f); fclose(f); } free(src); }
+}
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
     NSData *key = [NSData dataWithBytes:k length:sizeof *k];
     id<MTLRenderPipelineState> p = d->pipes[key];
     if (p) return (id)p == (id)[NSNull null] ? nil : p;
-    char err[256] = "";
-    vlink link = {0};
-    if (ps) link = ps->info.link;
-    char *vsrc = vs ? shader_to_msl(vs->code, vs->ncode, &k->vk, &link, err, sizeof err) : ff_vs_msl(&k->ff, ps ? &link : 0);
-    if (err[0]) fprintf(stderr, "d3d: vs %u: %s\n", vs ? vs->sh_id : 0, err);
-    err[0] = 0;
-    char *psrc = ps ? shader_to_msl(ps->code, ps->ncode, &k->pk, 0, err, sizeof err) : ff_ps_msl(&k->ff);
-    if (err[0]) fprintf(stderr, "d3d: ps %u: %s\n", ps ? ps->sh_id : 0, err);
-    if (getenv("PE2_DUMP_MSL") && (vs ? vs->sh_id : 0) == (uint32_t)atoi(getenv("PE2_DUMP_MSL"))) fprintf(stderr, "==== VS %u\n%s\n==== PS %u\n%s\n", vs ? vs->sh_id : 0, vsrc, ps ? ps->sh_id : 0, psrc);
-    id<MTLLibrary> vl = vsrc ? library(d, vsrc) : nil, pl = psrc ? library(d, psrc) : nil;
-    free(vsrc); free(psrc);
-    if (!vl || !pl) { d->pipes[key] = [NSNull null]; return nil; }
+    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
+    if (!vs || !ps) {                                   /* fixed function: generated per state, compiled at runtime */
+        vlink link = {0}; if (ps) link = ps->info.link;
+        char *vsrc = vs ? 0 : ff_vs_msl(&k->ff, ps ? &link : 0), *psrc = ps ? 0 : ff_ps_msl(&k->ff);
+        id<MTLLibrary> vl = vsrc ? library(d, vsrc) : nil, pl = psrc ? library(d, psrc) : nil;
+        free(vsrc); free(psrc);
+        if (!vs) vf = vl ? [vl newFunctionWithName:@"vs_main"] : nil;
+        if (!ps) pf = pl ? [pl newFunctionWithName:@"ps_main"] : nil;
+    }
+    if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    id<MTLFunction> vf = [vl newFunctionWithName:@"vs_main"], pf = [pl newFunctionWithName:@"ps_main"];
     pd.vertexFunction = vf; pd.fragmentFunction = pf; [vf release]; [pf release];
+    /* elements go to the fixed slots the shaders read (attr_slot_for); inputs the layout lacks read (0,0,0,1) */
     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    uint32_t used_streams = 0;
+    uint32_t used_streams = 0, slots = 0;
     for (int i = 0; i < nel; i++) {
-        uint8_t isint; vd.attributes[i].format = vfmt(el[i].type, &isint);
-        vd.attributes[i].offset = el[i].offset; vd.attributes[i].bufferIndex = 16 + el[i].stream;
+        int sl = attr_slot_for(el[i].usage, el[i].index);
+        if (sl < 0 || (slots >> sl & 1)) continue;
+        slots |= 1u << sl;
+        uint8_t isint; vd.attributes[sl].format = vfmt(el[i].type, &isint);
+        vd.attributes[sl].offset = el[i].offset; vd.attributes[sl].bufferIndex = 16 + el[i].stream;
         used_streams |= 1u << el[i].stream;
     }
+    uint32_t want = 0;
+    if (vs) { for (int v = 0; v < 16; v++) if (vs->info.vin_used[v]) { int sl = attr_slot_for(vs->info.vin_usage[v], vs->info.vin_index[v]); if (sl >= 0) want |= 1u << sl; } }
+    else { want = 1; for (int i = 0; i < 8; i++) if (k->ff.attr_tex[i] >= 0) want |= 1u << (10 + i); if (k->ff.attr_diffuse >= 0) want |= 1u << 5; if (k->ff.attr_specular >= 0) want |= 1u << 6; }
+    for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(slots >> sl & 1)) {
+        vd.attributes[sl].format = MTLVertexFormatFloat4; vd.attributes[sl].offset = 0; vd.attributes[sl].bufferIndex = ATTR_DEFAULT_BUFFER;
+    }
+    vd.layouts[ATTR_DEFAULT_BUFFER].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[ATTR_DEFAULT_BUFFER].stepRate = 0; vd.layouts[ATTR_DEFAULT_BUFFER].stride = 16;
     for (int s = 0; s < 16; s++) if (used_streams >> s & 1) {
         uint32_t st = k->strides[s];
         if (!st) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[16 + s].stepRate = 0; vd.layouts[16 + s].stride = 16; }
@@ -286,12 +355,6 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     memset(k.vk.attr_slot, -1, sizeof k.vk.attr_slot);
     int points = prim == 1;
     k.vk.points = k.pk.points = points;
-    if (vs) {
-        for (int v = 0; v < 16; v++) if (vs->info.vin_used[v])
-            for (int e = 0; e < nel; e++) if (el[e].usage == vs->info.vin_usage[v] && el[e].index == vs->info.vin_index[v]) {
-                k.vk.attr_slot[v] = e; uint8_t isint; vfmt(el[e].type, &isint); k.vk.attr_int[v] = isint; break;
-            }
-    }
     int nrt = 0; for (int i = 0; i < 4; i++) if (d->rt[i]) { k.rtfmt[i] = (uint32_t)d->rt[i]->parent->tex.pixelFormat; nrt = i + 1; }
     k.vk.num_rt = k.pk.num_rt = nrt;
     res *dsr = d->ds && d->ds->w >= d->rt[0]->w && d->ds->h >= d->rt[0]->h ? d->ds : 0;
@@ -323,12 +386,12 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         ff_key *f = &k.ff;
         f->attr_pos = 0; f->attr_diffuse = f->attr_specular = f->attr_normal = -1; memset(f->attr_tex, -1, 8);
         for (int e = 0; e < nel; e++) {
-            if (el[e].usage == 9 && el[e].index == 0) { f->attr_pos = e; f->fvf_pos = 1; }
-            else if (el[e].usage == 0 && el[e].index == 0) f->attr_pos = e;
-            else if (el[e].usage == 10 && el[e].index == 0) f->attr_diffuse = e;
-            else if (el[e].usage == 10 && el[e].index == 1) f->attr_specular = e;
-            else if (el[e].usage == 3) f->attr_normal = e;
-            else if (el[e].usage == 5 && el[e].index < 8) { f->attr_tex[el[e].index] = e; f->texdim[el[e].index] = el[e].type + 1; }
+            /* fixed-function inputs use the same fixed slots as shaders (attr_slot_for) */
+            if (el[e].usage == 9 && el[e].index == 0) f->fvf_pos = 1;
+            else if (el[e].usage == 10 && el[e].index == 0) f->attr_diffuse = 5;
+            else if (el[e].usage == 10 && el[e].index == 1) f->attr_specular = 6;
+            else if (el[e].usage == 3 && el[e].index == 0) f->attr_normal = 3;
+            else if (el[e].usage == 5 && el[e].index < 8) { f->attr_tex[el[e].index] = 10 + el[e].index; f->texdim[el[e].index] = el[e].type + 1; }
         }
         f->lighting = s->rs[137] && f->attr_normal >= 0;
         f->points = points; f->num_rt = nrt;
@@ -437,6 +500,8 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             [e setVertexTexture:t && t->kind == K_TEX ? t->view : g_dummy[2] atIndex:i];
             [e setVertexSamplerState:sampler(d, s->samp[16 + i], t ? t->levels : 1) atIndex:i];
         }
+        static const float def_attr[4] = {0, 0, 0, 1};      /* D3D reads (0,0,0,1) for inputs a layout lacks */
+        [e setVertexBytes:def_attr length:16 atIndex:ATTR_DEFAULT_BUFFER];
         /* vertex streams */
         uint32_t nv = vcount(prim, count);
         if (up_vb) {

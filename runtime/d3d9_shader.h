@@ -8,9 +8,14 @@ typedef struct {
     uint8_t samp_kind[16];   /* bound texture kind for ps1.x samplers: 2 = 2D, 3 = cube, 4 = volume */
     uint16_t depth_mask;     /* samplers bound to depth textures (shadow compare) */
     uint16_t proj_mask;      /* ps1.x: D3DTTFF_PROJECTED per stage */
-    uint8_t num_rt;          /* color attachments */
+    uint8_t num_rt;          /* fixed-function only; shader outputs follow the shader's own oC# writes */
     uint8_t points;          /* drawing a point list */
+    char fname[32];          /* entry point (default vs_main / ps_main); the precompiled library uses vs_<hash> */
 } shader_key;
+/* Fixed Metal vertex attribute slot for a declaration usage/index, so a vertex shader compiles once for every
+   vertex layout: the vertex descriptor adapts the layout to the shader, not the other way round. -1 = no slot. */
+int attr_slot_for(int usage, int index);
+#define ATTR_DEFAULT_BUFFER 30   /* constant (0,0,0,1) source for inputs a layout does not provide */
 typedef struct { int n; uint8_t usage[32], index[32]; } vlink;
 typedef struct {
     int ps, major, minor;

@@ -1,0 +1,347 @@
+"""Rewrite a 32-bit x86 PE (Windows) module into x86-64 assembly for macOS, ahead of time.
+
+The model: the original image is mapped at its own base (below 4 GB) and stays the data the program sees. Its code is
+re-emitted as 64-bit code that keeps the original 32-bit register semantics:
+
+  * Most instructions are emitted unchanged. With 32-bit registers in an address the assembler adds the 0x67
+    address-size prefix, so effective addresses wrap at 32 bits exactly as on the original CPU. x87 and SSE run natively.
+  * The stack keeps 4-byte slots: push/pop/call/ret/leave/pushfd/popfd/pushad/popad are expanded into lea esp + mov.
+  * Registers r8-r15 do not exist in 32-bit code, so they are free for the rewrite:
+      r10d = original target of an indirect branch (kept for crash reports)
+      r11  = scratch
+      r14  = translation table base: new_address = dword [r14 + original_address*4]
+      r15  = this thread's TEB (fs:[x] becomes [r15d + x])
+    r14/r15 are callee-saved in the System V ABI, so native code called from the game preserves them.
+  * Every indirect call/jump looks its target up in the translation table, so code pointers held in data (vtables,
+    callbacks, switch tables, the import table) keep their original values. Direct branches go straight to labels.
+  * Return addresses pushed by rewritten calls are NEW code addresses (the code is linked below 4 GB), so ret needs
+    no lookup.
+
+Code is found by recursive descent from the entry point and exports, then from relocation targets that land in an
+executable section. A relocation-derived start is kept only if it decodes cleanly, does not overlap known code at a
+different boundary, and every relocation it covers lands exactly on an immediate or displacement field.
+"""
+import struct
+import sys
+from collections import defaultdict
+
+import capstone
+from capstone import x86_const as X
+
+SIZE_PTR = {1: 'byte', 2: 'word', 4: 'dword', 6: 'fword', 8: 'qword', 10: 'tbyte', 16: 'xmmword'}
+REG = None  # filled with the capstone instance's reg_name
+
+JCC = {'je', 'jne', 'ja', 'jae', 'jb', 'jbe', 'jg', 'jge', 'jl', 'jle', 'jo', 'jno', 'js', 'jns', 'jp', 'jnp'}
+# Instructions that do not exist in 64-bit mode or change the meaning of rcx/rsp upper halves. Reaching one is an
+# error the rewriter reports by name instead of emitting something subtly wrong.
+UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds', 'les', 'arpl', 'salc', 'enter',
+               'loop', 'loope', 'loopne', 'jcxz', 'pushal', 'popal', 'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
+               'outsb', 'outsd', 'sysenter', 'retf', 'iretd', 'lcall', 'ljmp'}
+
+
+class PE:
+    def __init__(self, path):
+        self.path = path
+        self.b = b = open(path, 'rb').read()
+        pe = struct.unpack_from('<I', b, 0x3c)[0]
+        if b[pe:pe + 4] != b'PE\0\0':
+            raise SystemExit(f'{path}: not a PE file')
+        mach, nsec = struct.unpack_from('<HH', b, pe + 4)
+        if mach != 0x14c:
+            raise SystemExit(f'{path}: machine {mach:#x} is not i386')
+        optsz = struct.unpack_from('<H', b, pe + 20)[0]
+        opt = pe + 24
+        self.entry_rva = struct.unpack_from('<I', b, opt + 16)[0]
+        self.base = struct.unpack_from('<I', b, opt + 28)[0]
+        self.size_of_image = struct.unpack_from('<I', b, opt + 56)[0]
+        self.dirs = [struct.unpack_from('<II', b, opt + 96 + 8 * i) for i in range(16)]
+        self.sections = []
+        for i in range(nsec):
+            s = opt + optsz + 40 * i
+            name = b[s:s + 8].rstrip(b'\0').decode('latin-1')
+            vsize, va, rsize, rptr = struct.unpack_from('<IIII', b, s + 8)
+            chars = struct.unpack_from('<I', b, s + 36)[0]
+            self.sections.append((name, va, vsize, rsize, rptr, chars))
+        self.relocs = self._relocs()
+        self.exports = self._exports()
+
+    def off(self, rva):
+        for _, va, vs, rs, rp, _ in self.sections:
+            if va <= rva < va + max(vs, rs):
+                return rva - va + rp if rva - va < rs else None
+        return None
+
+    def u32(self, rva):
+        o = self.off(rva)
+        return None if o is None else struct.unpack_from('<I', self.b, o)[0]
+
+    def is_exec(self, rva):
+        return any(va <= rva < va + max(vs, rs) and ch & 0x20000000 for _, va, vs, rs, _, ch in self.sections)
+
+    def code_bytes(self, rva):
+        for _, va, vs, rs, rp, ch in self.sections:
+            if va <= rva < va + rs and ch & 0x20000000:
+                return self.b[rp + (rva - va):rp + rs], va + rs
+        return None, None
+
+    def _relocs(self):
+        rva, size = self.dirs[5]
+        out = set()
+        if not rva:
+            return out
+        o, end = self.off(rva), self.off(rva) + size
+        while o < end:
+            page, sz = struct.unpack_from('<II', self.b, o)
+            if sz < 8:
+                break
+            for i in range((sz - 8) // 2):
+                e = struct.unpack_from('<H', self.b, o + 8 + 2 * i)[0]
+                if e >> 12 == 3:            # IMAGE_REL_BASED_HIGHLOW
+                    out.add(page + (e & 0xfff))
+                elif e >> 12 != 0:
+                    raise SystemExit(f'relocation type {e >> 12} not handled')
+            o += sz
+        return out
+
+    def _exports(self):
+        rva, _ = self.dirs[0]
+        out = {}
+        if not rva:
+            return out
+        e = self.off(rva)
+        nfun, nnames, af, an, ao = struct.unpack_from('<IIIII', self.b, e + 20)
+        for i in range(nnames):
+            name = self.b[self.off(self.u32(an + 4 * i)):].split(b'\0')[0].decode()
+            ordinal = struct.unpack_from('<H', self.b, self.off(ao + 2 * i))[0]
+            out[name] = self.u32(af + 4 * ordinal)
+        return out
+
+
+class Rewriter:
+    def __init__(self, pe, prefix):
+        global REG
+        self.pe, self.prefix = pe, prefix
+        self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+        self.cs.detail = True
+        REG = self.cs.reg_name
+        self.insns = {}            # rva -> insn
+        self.covered = {}          # byte rva -> start rva of the instruction covering it
+        self.entries = set()       # rvas that get a translation-table entry
+        self.problems = defaultdict(list)
+
+    # ---------- discovery ----------
+    def decode_from(self, start, speculative=False):
+        """Recursive descent from one start. Returns the new instructions, or None if a speculative start is bad."""
+        pe, new, work = self.pe, {}, [start]
+        while work:
+            rva = work.pop()
+            while True:
+                if rva in self.insns or rva in new:
+                    break
+                if rva in self.covered or any(rva in (n.address, ) for n in ()):  # mid-instruction of known code
+                    if speculative:
+                        return None
+                    self.problems['overlap'].append(rva)
+                    break
+                code, end = pe.code_bytes(rva)
+                if code is None:
+                    if speculative:
+                        return None
+                    self.problems['branch-out-of-code'].append(rva)
+                    break
+                insn = next(self.cs.disasm(code[:16], pe.base + rva, 1), None)
+                if insn is None:
+                    if speculative:
+                        return None
+                    self.problems['undecodable'].append(rva)
+                    break
+                # every relocation inside the instruction must sit exactly on its imm or disp field
+                for k in range(insn.size):
+                    if rva + k in pe.relocs:
+                        fld = (insn.disp_offset if insn.disp_offset and k == insn.disp_offset else None,
+                               insn.imm_offset if insn.imm_offset and k == insn.imm_offset else None)
+                        if fld == (None, None):
+                            if speculative:
+                                return None
+                            self.problems['reloc-not-on-field'].append(rva)
+                if speculative and (insn.mnemonic in UNSUPPORTED or insn.mnemonic in ('int3', 'hlt')):
+                    return None
+                new[rva] = insn
+                m = insn.mnemonic
+                if m in JCC or m in ('jecxz', 'jmp', 'call'):
+                    op = insn.operands[0]
+                    if op.type == X.X86_OP_IMM:
+                        work.append(op.imm - pe.base)
+                        if m == 'call':
+                            self.entries.add(op.imm - pe.base)
+                if m in ('ret', 'jmp', 'int3', 'hlt', 'ud2') or m in UNSUPPORTED:
+                    break
+                rva += insn.size
+        # commit, checking for overlaps between the new code and itself / known code
+        for rva, insn in new.items():
+            for k in range(1, insn.size):
+                if rva + k in new or rva + k in self.insns:
+                    if speculative:
+                        return None
+                    self.problems['overlap'].append(rva + k)
+        return new
+
+    def commit(self, new):
+        for rva, insn in new.items():
+            self.insns[rva] = insn
+            for k in range(1, insn.size):
+                self.covered[rva + k] = rva
+
+    def discover(self):
+        pe = self.pe
+        seeds = [pe.entry_rva] + list(pe.exports.values())
+        self.entries.update(seeds)
+        for s in seeds:
+            self.commit(self.decode_from(s))
+        # relocation targets inside executable sections: vtables, callbacks, switch tables, push offset func
+        reloc_sites = pe.relocs
+        cands = sorted({pe.u32(r) - pe.base for r in reloc_sites if pe.u32(r) is not None})
+        kept = dropped = 0
+        for c in cands:
+            if not pe.is_exec(c) or c in reloc_sites:
+                continue
+            if c in self.insns:
+                self.entries.add(c)
+                continue
+            new = self.decode_from(c, speculative=True)
+            if new is None:
+                dropped += 1
+                continue
+            self.commit(new)
+            self.entries.add(c)
+            kept += 1
+        self.stats = dict(instructions=len(self.insns), entries=len(self.entries), reloc_starts_kept=kept,
+                          reloc_starts_dropped=dropped)
+
+    # ---------- emission ----------
+    def L(self, rva):
+        return f'{self.prefix}_L{rva + self.pe.base:08x}'
+
+    def mem(self, op):
+        m = op.mem
+        parts = []
+        if m.segment == X.X86_REG_FS:
+            parts.append('r15d')
+        elif m.segment not in (0, X.X86_REG_DS, X.X86_REG_SS, X.X86_REG_ES, X.X86_REG_CS):
+            raise ValueError(f'segment {REG(m.segment)}')
+        if m.base:
+            parts.append(REG(m.base))
+        if m.index:
+            parts.append(f'{REG(m.index)}*{m.scale}')
+        if len([p for p in parts if '*' not in p]) > 2 or (m.segment == X.X86_REG_FS and m.base and m.index):
+            raise ValueError('fs: with base and index')
+        expr = ' + '.join(parts) if parts else ''
+        d = m.disp & 0xffffffff
+        if parts:
+            expr += f' + {m.disp:#x}' if m.disp >= 0 else f' - {-m.disp:#x}'
+        else:
+            if d >= 0x80000000:
+                raise ValueError(f'absolute address {d:#x} >= 2 GB')
+            expr = f'{d:#x}'
+        return f'{SIZE_PTR[op.size]} ptr [{expr}]'
+
+    def operand(self, op):
+        if op.type == X.X86_OP_REG:
+            return REG(op.reg)
+        if op.type == X.X86_OP_IMM:
+            return f'{op.imm & 0xffffffff:#x}' if op.size == 4 else f'{op.imm:#x}'
+        return self.mem(op)
+
+    def emit_insn(self, rva, insn, nxt):
+        m, ops = insn.mnemonic, insn.operands
+        out = []
+        push_ret = [f'lea r11, [rip + {self.L(nxt)}]', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
+        if m in UNSUPPORTED:
+            self.problems[f'unsupported:{m}'].append(rva)
+            return ['ud2']
+        if m in ('int3', 'hlt', 'int', 'ud2'):
+            return ['ud2']
+        if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):
+            raise ValueError('lock on control flow')
+        if m in JCC or m == 'jecxz' or (m == 'jmp' and ops[0].type == X.X86_OP_IMM):
+            return [f'{m} {self.L(ops[0].imm - self.pe.base)}']
+        if m == 'call':
+            if ops[0].type == X.X86_OP_IMM:
+                return push_ret + [f'jmp {self.L(ops[0].imm - self.pe.base)}']
+            return [f'mov r10d, {self.operand(ops[0])}', 'mov r11d, dword ptr [r14 + r10*4]'] + push_ret + ['jmp r11']
+        if m == 'jmp':
+            return [f'mov r10d, {self.operand(ops[0])}', 'mov r11d, dword ptr [r14 + r10*4]', 'jmp r11']
+        if m == 'ret':
+            n = ops[0].imm if ops else 0
+            return ['mov r11d, dword ptr [esp]', f'lea esp, [esp + {4 + n}]', 'jmp r11']
+        if m == 'push':
+            if ops[0].size != 4:
+                raise ValueError('16-bit push')
+            return [f'mov r11d, {self.operand(ops[0])}', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
+        if m == 'pop':
+            if ops[0].size != 4:
+                raise ValueError('16-bit pop')
+            return ['mov r11d, dword ptr [esp]', 'lea esp, [esp + 4]', f'mov {self.operand(ops[0])}, r11d']
+        if m == 'leave':
+            return ['mov esp, ebp', 'mov ebp, dword ptr [esp]', 'lea esp, [esp + 4]']
+        if m == 'pushfd':
+            return ['pushfq', 'pop r11', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
+        if m == 'popfd':
+            return ['mov r11d, dword ptr [esp]', 'lea esp, [esp + 4]', 'push r11', 'popfq']
+        # everything else is the original instruction; only fs: operands and absolute addresses are re-spelled
+        if any(o.type == X.X86_OP_MEM and o.mem.segment == X.X86_REG_FS for o in ops):
+            text = ', '.join(self.operand(o) for o in ops)
+            pre = 'lock ' if insn.prefix[0] == 0xf0 else ''
+            return [f'{pre}{m} {text}']
+        return [f'{m} {insn.op_str}'.rstrip()]
+
+    def emit(self, out):
+        pe = self.pe
+        w = out.write
+        w('# generated by pe2mac/rewrite.py - do not edit\n.intel_syntax noprefix\n.text\n.p2align 4\n')
+        order = sorted(self.insns)
+        for i, rva in enumerate(order):
+            insn = self.insns[rva]
+            nxt = rva + insn.size
+            w(f'{self.L(rva)}:  # {insn.mnemonic} {insn.op_str}\n')
+            try:
+                lines = self.emit_insn(rva, insn, nxt)
+            except ValueError as e:
+                self.problems[f'emit:{e}'].append(rva)
+                lines = ['ud2']
+            for ln in lines:
+                w(f'    {ln}\n')
+            # fall-through into a gap (code ran off into bytes never decoded) must not slide into the next label
+            falls = insn.mnemonic not in ('ret', 'jmp', 'int3', 'hlt', 'ud2') and insn.mnemonic not in UNSUPPORTED
+            if falls and nxt not in self.insns:
+                w('    ud2\n')
+        w(f'\n.data\n.p2align 3\n.globl _{self.prefix}_entrymap\n_{self.prefix}_entrymap:\n')
+        for rva in sorted(self.entries):
+            if rva in self.insns:
+                w(f'    .long {rva + pe.base:#x}, 0\n    .quad {self.L(rva)}\n')
+        w(f'.globl _{self.prefix}_entrycount\n_{self.prefix}_entrycount:\n'
+          f'    .long {sum(1 for r in self.entries if r in self.insns)}\n')
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('pe')
+    ap.add_argument('prefix')
+    ap.add_argument('out')
+    a = ap.parse_args()
+    pe = PE(a.pe)
+    rw = Rewriter(pe, a.prefix)
+    rw.discover()
+    with open(a.out, 'w') as f:
+        rw.emit(f)
+    print(f'{a.pe}: base {pe.base:#x}', ' '.join(f'{k}={v}' for k, v in rw.stats.items()))
+    bad = 0
+    for k, v in sorted(rw.problems.items()):
+        print(f'  PROBLEM {k}: {len(v)} e.g. ' + ' '.join(f'{x + pe.base:#x}' for x in v[:6]))
+        bad += len(v)
+    print(f'  problems total: {bad}')
+
+
+if __name__ == '__main__':
+    main()

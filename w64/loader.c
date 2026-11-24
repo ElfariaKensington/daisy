@@ -36,11 +36,14 @@ void w64_init(void) {
     if (v != (uint64_t)w64_teb()) { fprintf(stderr, "w64: thread slot is not at gs:[key*8]\n"); abort(); }
 }
 static void *find_native(const char *dll, const char *fn) {
+    if (!fn) return 0;
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
     /* the api-ms-* names and ntdll are doors to the same functions */
     int crt = !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll");
+    if (!strcasecmp(dll, "libgcc_s_seh-1.dll")) dll = "libgcc_s_seh_1.dll"; if (!strcasecmp(dll, "dxgi.dll") || 0) {}
     const char *want = crt ? "msvcrt.dll" : !strncasecmp(dll, "api-ms-win-", 11) || !strcasecmp(dll, "ntdll.dll") || !strcasecmp(dll, "kernelbase.dll") ? "KERNEL32.dll" : dll;
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
+    if (!strcasecmp(want, "ws2_32.dll")) return find_native("wsock32.dll", fn);
     return 0;
 }
 void *w64_export(const w64_mod *m, const char *name) {
@@ -99,3 +102,4 @@ const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a 
 int w64_argc; char **w64_argv; const w64_mod *w64_main;
 int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
 void *w64_proc_or_missing(const char *dll, const char *name) { void *f = find_native(dll, name); if (f) return f; char *w; asprintf(&w, "%s!%s", dll, name); return missing_stub(w); }
+void *w64_native_fn(const char *dll, const char *name) { return find_native(dll, name); }

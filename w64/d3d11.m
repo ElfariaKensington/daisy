@@ -29,12 +29,18 @@ static obj *g_device, *g_ctx; static NSMutableDictionary *g_pso; static id<MTLBu
 typedef struct { obj *sh, *cb[14], *srv[128], *samp[16]; uint32_t cbo[14]; } stage;
 static struct { stage s[3]; obj *vb[16], *il, *ib, *rtv[8], *dsv, *uav[8], *blend, *ds, *rs, *q; uint32_t vbs[16], vbo[16], ibf, ibo, topo, sref, nvp, nsc; float bf[4]; float vp[16][6]; int32_t sc[16][4]; uint32_t smask; } C = {.smask = ~0u};
 enum { VS, PS, CS };
+/* a method may be written under the interface itself or an older version of it (ID3D11Device1 -> ID3D11Device) */
+void *w64_native_fn(const char *dll, const char *name);
+static void *method(const char *iface, const char *m) {
+    char b[64]; snprintf(b, 64, "%s", iface);
+    for (;;) { char d[72]; snprintf(d, 72, "%s.dll", b); void *f = w64_native_fn(d, m); if (f) return f; size_t n = strlen(b); if (b[n - 1] < '1' || b[n - 1] > '9' || n < 6) break; if (b[n - 1] > '1') b[n - 1]--; else if (!strncmp(b + n - 2, "11", 2) && n < 7) break; else b[n - 1] = 0; }
+    char d[72]; snprintf(d, 72, "%s.dll", iface); return w64_proc_or_missing(d, m); }
 static obj *mk(int kind, const char *iface, const char *also) {
     obj *o = calloc(1, sizeof *o); o->ref = 1; o->kind = kind; o->iface = iface; o->also = also;
     static struct { const char *n; void **v; } cache[64]; int i = 0; for (; cache[i].n; i++) if (!strcmp(cache[i].n, iface)) { o->vt = cache[i].v; return o; }
     for (size_t k = 0; k < sizeof vt_all / sizeof *vt_all; k++) if (!strcmp(vt_all[k].iface, iface)) {
         int n = 0; while (vt_all[k].m[n]) n++; void **v = calloc(n, 8);
-        for (int j = 0; j < n; j++) { char d[64]; snprintf(d, 64, "%s.dll", iface); v[j] = w64_proc_or_missing(d, vt_all[k].m[j]); }
+        for (int j = 0; j < n; j++) { v[j] = method(iface, vt_all[k].m[j]); }
         cache[i].n = iface; cache[i].v = v; o->vt = v; return o; }
     fprintf(stderr, "d3d11: no method table for %s\n", iface); abort();
 }
@@ -308,11 +314,11 @@ static int init(void) {
     if (g_dev) return 1; g_dev = MTLCreateSystemDefaultDevice(); if (!g_dev) return 0; g_q = [g_dev newCommandQueue]; g_pso = [NSMutableDictionary new]; g_vis = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; const char *dir = getenv("W64_SHADERS"); NSString *base = dir ? [NSString stringWithUTF8String:dir] : [[NSBundle mainBundle] resourcePath]; NSError *e = nil;
     g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[base stringByAppendingPathComponent:@"shaders.metallib"]] error:&e]; NSData *j = [NSData dataWithContentsOfFile:[base stringByAppendingPathComponent:@"shaders.json"]]; if (j) g_bind = [[NSJSONSerialization JSONObjectWithData:j options:0 error:nil] retain];
     MTLSamplerDescriptor *s = [[MTLSamplerDescriptor new] autorelease]; s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear; s.mipFilter = MTLSamplerMipFilterLinear; g_defsamp = [g_dev newSamplerStateWithDescriptor:s];
-    fprintf(stderr, "d3d11: %s, %lu shaders\n", g_dev.name.UTF8String, g_lib ? (unsigned long)g_lib.functionNames.count : 0ul); g_device = mk(K_DEV, "ID3D11Device", 0); g_ctx = mk(K_CTX, "ID3D11DeviceContext", "ID3D11DeviceChild"); return 1; }
+    fprintf(stderr, "d3d11: %s, %lu shaders\n", g_dev.name.UTF8String, g_lib ? (unsigned long)g_lib.functionNames.count : 0ul); g_device = mk(K_DEV, "ID3D11Device1", "ID3D11Device"); g_ctx = mk(K_CTX, "ID3D11DeviceContext1", "ID3D11DeviceChild ID3D11DeviceContext"); return 1; }
 W64(d3d11, D3D11CreateDevice, uint32_t, void *ad, uint32_t ty, void *sw, uint32_t fl, const uint32_t *lv, uint32_t nl, uint32_t sdk, obj **dev, uint32_t *fl_out, obj **ctx) { @autoreleasepool { if (!init()) return 0x887a0004u; uint32_t L = 0xb000; if (lv && nl) { L = 0; for (uint32_t i = 0; i < nl && !L; i++) if (lv[i] <= 0xb000) L = lv[i]; if (!L) return E_INVALIDARG; } if (fl_out) *fl_out = L; if (dev) { *dev = g_device; c_addref(g_device); } if (ctx) { *ctx = g_ctx; c_addref(g_ctx); } return 0; } }
 UNK(IDXGIFactory1) UNK(IDXGIAdapter1) UNK(IDXGIOutput) UNK(IDXGISwapChain) UNK(IDXGIDevice1)
 static obj *g_fac, *g_ada, *g_outp;
-static obj *fac(void) { if (!g_fac) { init(); g_fac = mk(K_FACTORY, "IDXGIFactory1", "IDXGIObject IDXGIFactory"); g_ada = mk(K_ADAPTER, "IDXGIAdapter1", "IDXGIObject IDXGIAdapter"); g_outp = mk(K_ADAPTER, "IDXGIOutput", "IDXGIObject"); } c_addref(g_fac); return g_fac; }
+static obj *fac(void) { if (!g_fac) { init(); g_fac = mk(K_FACTORY, "IDXGIFactory2", "IDXGIObject IDXGIFactory IDXGIFactory1"); g_ada = mk(K_ADAPTER, "IDXGIAdapter1", "IDXGIObject IDXGIAdapter"); g_outp = mk(K_ADAPTER, "IDXGIOutput", "IDXGIObject"); } c_addref(g_fac); return g_fac; }
 W64(dxgi, CreateDXGIFactory, uint32_t, const void *iid, obj **o) { *o = fac(); return 0; }
 W64(dxgi, CreateDXGIFactory1, uint32_t, const void *iid, obj **o) { *o = fac(); return 0; }
 static WINAPI64 uint32_t f_enum(obj *t, uint32_t i, obj **o) { if (i) { *o = 0; return 0x887a0002u; } *o = g_ada; c_addref(g_ada); return 0; }
@@ -326,7 +332,7 @@ W64ADDR(IDXGIDevice1, GetAdapter, d_adapter) W64ADDR(IDXGIAdapter1, GetParent, d
 /* ---- swap chain: the back buffer is an ordinary texture, copied to the window's drawable by Present */
 NSView *w64_view(void *);
 static obj *mkswap(const uint32_t *d) { /* DXGI_SWAP_CHAIN_DESC: w h refresh(2) fmt order scaling samples qual usage bufs pad hwnd(8) windowed effect flags */
-    obj *s = mk(K_SWAP, "IDXGISwapChain", "IDXGIObject IDXGIDeviceSubObject"); memcpy(s->st, d, 72); void *h = *(void **)(d + 12); NSView *v = w64_view(h); if (!s->st[0]) s->st[0] = v.bounds.size.width; if (!s->st[1]) s->st[1] = v.bounds.size.height;
+    obj *s = mk(K_SWAP, "IDXGISwapChain1", "IDXGIObject IDXGIDeviceSubObject IDXGISwapChain"); memcpy(s->st, d, 72); void *h = *(void **)(d + 12); NSView *v = w64_view(h); if (!s->st[0]) s->st[0] = v.bounds.size.width; if (!s->st[1]) s->st[1] = v.bounds.size.height;
     s->layer = [CAMetalLayer layer]; s->layer.device = g_dev; s->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; s->layer.framebufferOnly = NO; s->layer.drawableSize = CGSizeMake(s->st[0], s->st[1]); s->layer.frame = v.bounds; s->layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable; v.layer = s->layer; [s->layer retain]; s->win = v.window;
     uint32_t f = s->st[4] == 28 || s->st[4] == 29 ? s->st[4] : s->st[4]; mktex(2, s->st[0], s->st[1], 1, 1, 1, f, 1, 0, 0x28, 0, 0, 0, &s->back); return s; }
 M(IDXGIFactory1, CreateSwapChain, uint32_t, obj *t, void *dev, const uint32_t *d, obj **o) { @autoreleasepool { init(); *o = mkswap(d); return 0; } }
@@ -337,9 +343,21 @@ M(IDXGISwapChain, ResizeBuffers, uint32_t, obj *s, uint32_t n, uint32_t w, uint3
 W64ADDR(IDXGISwapChain, ResizeTarget, c_zero) W64ADDR(IDXGISwapChain, SetFullscreenState, c_zero)
 M(IDXGISwapChain, GetFullscreenState, uint32_t, obj *s, int *f, obj **t) { if (f) *f = 0; if (t) *t = 0; return 0; }
 static id<MTLRenderPipelineState> g_blitp;
-M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { @autoreleasepool { end_enc(); if (fl & 1) return 0; s->layer.displaySyncEnabled = sync != 0; id<CAMetalDrawable> dr = [s->layer nextDrawable]; static uint64_t n; n++;
+M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { @autoreleasepool { end_enc(); if (fl & 1) return 0; s->layer.displaySyncEnabled = sync != 0; id<CAMetalDrawable> dr = [s->layer nextDrawable]; static uint64_t n, t0; n++; if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d11: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
     if (dr) { MTLPixelFormat p = s->back->tex.pixelFormat; id<MTLBlitCommandEncoder> e = [cb() blitCommandEncoder]; id<MTLTexture> src = s->back->tex; if (p != s->layer.pixelFormat) { s->layer.pixelFormat = p == MTLPixelFormatRGBA8Unorm || p == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatRGBA8Unorm : p; }
         if (dr.texture.pixelFormat == src.pixelFormat || dr.texture.pixelFormat == s->layer.pixelFormat) { if (dr.texture.pixelFormat == src.pixelFormat && dr.texture.width == src.width && dr.texture.height == src.height) [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; }
         [e endEncoding]; [cb() presentDrawable:dr]; }
-    const char *sd = getenv("W64_SHOT"); if (sd && n == 30) { id<MTLBuffer> b = [g_dev newBufferWithLength:s->st[0] * s->st[1] * 4 options:MTLResourceStorageModeShared]; id<MTLBlitCommandEncoder> e = [cb() blitCommandEncoder]; [e copyFromTexture:s->back->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(s->st[0], s->st[1], 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:s->st[0] * 4 destinationBytesPerImage:s->st[0] * s->st[1] * 4]; [e endEncoding]; flush(1); FILE *f = fopen(sd, "wb"); if (f) { fwrite(b.contents, 1, b.length, f); fclose(f); } }
+    const char *sd = getenv("W64_SHOT"); static uint64_t at; if (!at) at = getenv("W64_SHOT_AT") ? strtoull(getenv("W64_SHOT_AT"), 0, 0) : 30; if (sd && n % at == 0) { id<MTLBuffer> b = [g_dev newBufferWithLength:s->st[0] * s->st[1] * 4 options:MTLResourceStorageModeShared]; id<MTLBlitCommandEncoder> e = [cb() blitCommandEncoder]; [e copyFromTexture:s->back->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(s->st[0], s->st[1], 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:s->st[0] * 4 destinationBytesPerImage:s->st[0] * s->st[1] * 4]; [e endEncoding]; flush(1); FILE *f = fopen(sd, "wb"); if (f) { fwrite(b.contents, 1, b.length, f); fclose(f); } }
     flush(0); return 0; } }
+
+/* 11.1 and DXGI 1.2 */
+M(IDXGIFactory2, CreateSwapChainForHwnd, uint32_t, obj *t, void *dev, void *hwnd, const uint32_t *d, void *fs, void *out, obj **o) { @autoreleasepool { init(); uint32_t k[18] = {d[0], d[1], 0, 1, d[2], 0, 0, d[4] ? d[4] : 1, d[5], d[6], d[7]}; memcpy(k + 12, &hwnd, 8); k[14] = 1; k[15] = d[9]; k[16] = d[11]; *o = mkswap(k); return 0; } }
+M(IDXGIFactory2, IsWindowedStereoEnabled, int, obj *t) { return 0; }
+M(IDXGISwapChain1, GetDesc1, uint32_t, obj *s, uint32_t *d) { uint32_t v[12] = {s->st[0], s->st[1], s->st[4], 0, 1, 0, s->st[9], s->st[10], 0, s->st[15], 0, s->st[16]}; memcpy(d, v, 48); return 0; }
+M(IDXGISwapChain1, Present1, uint32_t, obj *s, uint32_t sync, uint32_t fl, void *p) { return w_IDXGISwapChain_Present(s, sync, fl); }
+M(IDXGISwapChain1, GetHwnd, uint32_t, obj *s, void **h) { memcpy(h, s->st + 12, 8); return 0; }
+W64ADDR(IDXGISwapChain1, SetRotation, c_zero) W64ADDR(IDXGIAdapter1, EnumOutputs_, c_zero)
+M(ID3D11DeviceContext1, DiscardView, void, obj *t, obj *v) {}
+M(ID3D11DeviceContext1, DiscardResource, void, obj *t, obj *v) {}
+M(ID3D11Device1, CreateBlendState1, uint32_t, obj *t, const uint32_t *d, obj **o) { uint32_t k[66] = {d[0], d[1]}; for (int i = 0; i < 8; i++) { const uint32_t *q = d + 2 + 10 * i; uint32_t v[8] = {q[0], q[2], q[3], q[4], q[5], q[6], q[7], q[9]}; memcpy(k + 2 + 8 * i, v, 32); } return mkstate(K_BLEND, "ID3D11BlendState", k, 264, o); }
+M(ID3D11Device1, CreateRasterizerState1, uint32_t, obj *t, const void *d, obj **o) { return mkstate(K_RS, "ID3D11RasterizerState", d, 40, o); }

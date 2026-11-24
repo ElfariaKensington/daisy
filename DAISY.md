@@ -150,3 +150,10 @@ Window test notes: events are real NSEvents posted inside the app, not a physica
 even when macOS gives no focus. GTA V itself: not tested, the exe is not here yet.
 Before GTA V can start: whatever its exe needs (inspect), its Steam/launcher checks answered by the real services or it is
 refused, XAudio2/WASAPI sound, the missing D3D11 parts above, many more kernel32/user32/ws2_32 functions.
+
+## 12. First real 64-bit game (2026-11-24): DevilutionX 1.5.5, Windows x86_64 build, on the test Mac
+Licence (Sustainable Use 1.0) read: personal use and modification allowed, a notice travels with the copy (MODIFIED-NOTICE.txt).
+Game data: the project's free shareware spawn.mpq. discord_game_sdk.dll is not rewritten: our stand-in answers "not running".
+`tools/daisy64.py <folder> <exe> <name>` inspects, rewrites and bundles; `tools/run64.sh` runs; a learn run collected its 12
+shaders, the next build had all of them. Result: menus, new hero, town, character sheet, save file, sound at 22050 Hz, 118-120 fps
+(display limit). Keyboard and clicks were posted inside the app. Not there: network, gamepads, clipboard, GDI drawing.

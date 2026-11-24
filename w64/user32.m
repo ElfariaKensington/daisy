@@ -38,6 +38,7 @@ static const uint16_t km[128][2] = {[0]={'A',0x1e},[1]={'S',0x1f},[2]={'D',0x20}
 static void rawpush(int kind, int dx, int dy, uint32_t btn, uint32_t wheel, uint32_t vk, uint32_t sc, int up) { if (!(g_raw & (kind ? 2 : 1))) return; uint32_t i = g_rawn++ % 256; g_rawq[i].kind = kind; g_rawq[i].dx = dx; g_rawq[i].dy = dy; g_rawq[i].btn = btn; g_rawq[i].wheel = wheel; g_rawq[i].vk = vk; g_rawq[i].scan = sc; g_rawq[i].up = up; post(g_focus, 0xff, 0, 0x1000 + i); }
 static void keyev(w64win *w, int code, int down, int rep) { uint32_t vk = km[code & 127][0], sc = km[code & 127][1]; if (!vk) return; uint32_t g = vk >= 0xa0 && vk <= 0xa1 ? 0x10 : vk >= 0xa2 && vk <= 0xa3 ? 0x11 : vk >= 0xa4 && vk <= 0xa5 ? 0x12 : vk; g_key[vk] = g_key[g] = down ? 0x80 : 0; int sys = g == 0x12 || (g_key[0x12] && g != 0x11); rawpush(1, 0, 0, 0, 0, g, sc, !down); post(w, (sys ? 0x104 : 0x100) + !down, g, 1 | (int64_t)(sc & 0xff) << 16 | (int64_t)(sc >> 8) << 24 | (rep ? 1ll << 30 : 0) | (down ? 0 : 3ll << 30)); }
 static void mouse(w64win *w, uint32_t m, int vk, int down, uint32_t rbtn, uint64_t extra) { if (vk) g_key[vk] = down ? 0x80 : 0; uint64_t k = (g_key[1] ? 1 : 0) | (g_key[2] ? 2 : 0) | (g_key[0x10] ? 4 : 0) | (g_key[0x11] ? 8 : 0) | (g_key[4] ? 16 : 0); post(w, m, k | extra, ((int64_t)(int)g_my & 0xffff) << 16 | ((int)g_mx & 0xffff)); if (rbtn) rawpush(0, 0, 0, rbtn, (uint32_t)(extra >> 16), 0, 0, 0); }
+static void poschanged(w64win *w) { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int32_t wp[10] = {0}; uint8_t b[40] = {0}; int32_t v[5] = {(int)c.origin.x, (int)([NSScreen mainScreen].frame.size.height - c.origin.y - c.size.height), (int)c.size.width, (int)c.size.height, 0}; memcpy(b + 16, v, 20); (void)wp; wsend(w, 0x47, 0, (int64_t)b); }
 static w64win *of(NSWindow *n) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->win == n) return g_w[i]; return 0; }
 static void pump(int wait) {
     if (!pthread_main_np()) { if (wait) usleep(1000); return; }
@@ -63,7 +64,7 @@ U(RegisterClassW, uint16_t, const uint64_t *c) { char b[64]; return reg(nrw((uin
 U(UnregisterClassA, int, void *a, void *b) { return 1; }
 U(UnregisterClassW, int, void *a, void *b) { return 1; }
 /* Windows activates a window when its program shows it; macOS may delay or refuse focus, and then no key event arrives */
-static void showwin(w64win *o) { [NSApp activateIgnoringOtherApps:YES]; [o->win makeKeyAndOrderFront:nil]; o->shown = 1; g_focus = o; if (!o->win.isKeyWindow) { post(o, 0x1c, 1, 0); post(o, 6, 1, 0); post(o, 7, 0, 0); } }
+static void showwin(w64win *o) { [NSApp activateIgnoringOtherApps:YES]; [o->win makeKeyAndOrderFront:nil]; o->shown = 1; g_focus = o; wsend(o, 0x18, 1, 0); poschanged(o); if (!o->win.isKeyWindow) { post(o, 0x1c, 1, 0); post(o, 6, 1, 0); post(o, 7, 0, 0); } }
 static w64win *mkwin(const char *cls, uint64_t atom, const char *title, uint32_t ex, uint32_t style, int x, int y, int w, int h, void *inst, void *param) {
     w64win *o = calloc(1, sizeof *o); for (int i = 0; i < g_ncls; i++) if (atom ? atom == 0xc000u + i : !strcasecmp(g_cls[i].n, cls)) o->proc = g_cls[i].p; if (!o->proc) { free(o); return 0; }
     @autoreleasepool { [NSApplication sharedApplication]; static int once; if (!once++) { [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp finishLaunching]; }
@@ -85,7 +86,7 @@ static void org(w64win *w, int *x, int *y) { NSRect c = [w->win contentRectForFr
 U(GetWindowRect, int, w64win *w, int32_t *r) { int x, y; org(w, &x, &y); NSSize s = w->win.contentView.bounds.size; r[0] = x; r[1] = y; r[2] = x + s.width; r[3] = y + s.height; return 1; }
 U(ClientToScreen, int, w64win *w, int32_t *p) { int x, y; org(w, &x, &y); p[0] += x; p[1] += y; return 1; }
 U(ScreenToClient, int, w64win *w, int32_t *p) { int x, y; org(w, &x, &y); p[0] -= x; p[1] -= y; return 1; }
-U(SetWindowPos, int, w64win *w, void *a, int x, int y, int cx, int cy, uint32_t f) { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; double H = [NSScreen mainScreen].frame.size.height; if (!(f & 1)) { c.origin.y += c.size.height - cy; c.size = NSMakeSize(cx, cy); } if (!(f & 2)) { c.origin.x = x; c.origin.y = H - y - c.size.height; } [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; if (f & 0x40) w_user32_ShowWindow(w, 5); return 1; }
+U(SetWindowPos, int, w64win *w, void *a, int x, int y, int cx, int cy, uint32_t f) { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; double H = [NSScreen mainScreen].frame.size.height; if (!(f & 1)) { c.origin.y += c.size.height - cy; c.size = NSMakeSize(cx, cy); } if (!(f & 2)) { c.origin.x = x; c.origin.y = H - y - c.size.height; } [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; if (f & 0x40) w_user32_ShowWindow(w, 5); poschanged(w); return 1; }
 U(MoveWindow, int, w64win *w, int x, int y, int cx, int cy, int r) { return w_user32_SetWindowPos(w, 0, x, y, cx, cy, 0); }
 U(AdjustWindowRect, int, int32_t *r, uint32_t s, int m) { return 1; }
 U(AdjustWindowRectEx, int, int32_t *r, uint32_t s, int m, uint32_t e) { return 1; }
@@ -137,7 +138,7 @@ U(ReleaseCapture, int, void) { return 1; }
 U(SetFocus, void *, w64win *w) { g_focus = w; return 0; }
 U(GetFocus, void *, void) { return g_focus; }
 U(GetActiveWindow, void *, void) { return g_focus; }
-U(GetForegroundWindow, void *, void) { return [NSApp isActive] ? g_focus : 0; }
+U(GetForegroundWindow, void *, void) { return g_focus; }
 U(SetForegroundWindow, int, void *w) { [NSApp activateIgnoringOtherApps:YES]; return 1; }
 U(GetDesktopWindow, void *, void) { return 0; }
 U(GetSystemMetrics, int, int i) { NSSize s = [NSScreen mainScreen].frame.size; return i == 0 || i == 78 ? s.width : i == 1 || i == 79 ? s.height : i == 80 ? 1 : i == 19 ? 1 : i == 43 ? 3 : 0; }
@@ -148,3 +149,75 @@ U(GetRawInputData, uint32_t, uint64_t h, uint32_t cmd, uint8_t *o, uint32_t *n, 
     if (k) { uint16_t v[4] = {g_rawq[i].scan & 0xff, (g_rawq[i].up ? 1 : 0) | (g_rawq[i].scan >> 8 ? 2 : 0), 0, g_rawq[i].vk}; memcpy(o + 24, v, 8); uint32_t m = g_rawq[i].up ? 0x101 : 0x100; memcpy(o + 32, &m, 4); } else { uint16_t f[2] = {g_rawq[i].btn, g_rawq[i].wheel}; memcpy(o + 28, f, 4); memcpy(o + 36, &g_rawq[i].dx, 4); memcpy(o + 40, &g_rawq[i].dy, 4); } return need; }
 W64(XINPUT1_3, XInputGetState, uint32_t, uint32_t i, void *s) { return 1167; }
 W64(XINPUT1_4, XInputGetState, uint32_t, uint32_t i, void *s) { return 1167; }
+/* ---- second group: displays, properties, cursors, clipboard, timers */
+#define CX1 ((int)[NSScreen mainScreen].frame.size.width)
+#define CY1 ((int)[NSScreen mainScreen].frame.size.height)
+U(EnumDisplayMonitors, int, void *dc, void *clip, WINAPI64 int (*f)(void *, void *, int32_t *, int64_t), int64_t l) { int32_t r[4] = {0, 0, CX1, CY1}; return f((void *)0x77, 0, r, l); }
+static void minfo(uint8_t *o, int wide) { int32_t r[4] = {0, 0, CX1, CY1}; memcpy(o + 4, r, 16); memcpy(o + 20, r, 16); uint32_t one = 1; memcpy(o + 36, &one, 4); uint32_t n; memcpy(&n, o, 4); if (wide && n >= 104) { const char *s = "\\\\.\\DISPLAY1"; uint16_t *d = (uint16_t *)(o + 40); while ((*d++ = *s++)) ; } else if (!wide && n >= 72) strcpy((char *)o + 40, "\\\\.\\DISPLAY1"); }
+U(GetMonitorInfoW, int, void *m, uint8_t *o) { minfo(o, 1); return 1; }
+U(GetMonitorInfoA, int, void *m, uint8_t *o) { minfo(o, 0); return 1; }
+U(MonitorFromWindow, void *, void *w, uint32_t f) { return (void *)0x77; }
+U(MonitorFromPoint, void *, uint64_t p, uint32_t f) { return (void *)0x77; }
+U(MonitorFromRect, void *, void *r, uint32_t f) { return (void *)0x77; }
+U(EnumDisplayDevicesW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { if (i) return 0; memset(o + 4, 0, 836); const char *s = "\\\\.\\DISPLAY1"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 4))[k] = s[k]; s = "Mac display"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 68))[k] = s[k]; uint32_t st = 5; memcpy(o + 324, &st, 4); return 1; }
+static int devmode(uint32_t i, uint8_t *o) { static const int m[][2] = {{0, 0}, {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}}; int w = CX1, h = CY1; if (i < 0xfffffffe && i) { if (i > 7) return 0; w = m[i][0]; h = m[i][1]; } memset(o, 0, 220); uint16_t z = 220; memcpy(o + 68, &z, 2); uint32_t fl = 0x5c0000; memcpy(o + 72, &fl, 4); uint32_t v[5] = {32, (uint32_t)w, (uint32_t)h, 0, 60}; memcpy(o + 168, v, 20); return 1; }
+U(EnumDisplaySettingsW, int, const void *d, uint32_t i, uint8_t *o) { return devmode(i, o); }
+U(EnumDisplaySettingsExW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { return devmode(i, o); }
+U(ChangeDisplaySettingsExW, int, const void *d, void *m, void *w, uint32_t f, void *l) { return 0; }
+U(GetDC, void *, void *w) { return (void *)2; }
+U(ReleaseDC, int, void *w, void *d) { return 1; }
+static struct { void *w; char n[48]; void *v; } g_prop[64];
+U(SetPropW, int, void *w, const uint16_t *n, void *v) { char b[48]; nrw(n, b, 48); int f = -1; for (int i = 0; i < 64; i++) { if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) { g_prop[i].v = v; return 1; } if (!g_prop[i].w && f < 0) f = i; } if (f < 0) return 0; g_prop[f].w = w; strcpy(g_prop[f].n, b); g_prop[f].v = v; return 1; }
+U(GetPropW, void *, void *w, const uint16_t *n) { char b[48]; nrw(n, b, 48); for (int i = 0; i < 64; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) return g_prop[i].v; return 0; }
+U(RemovePropW, void *, void *w, const uint16_t *n) { char b[48]; nrw(n, b, 48); for (int i = 0; i < 64; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) { g_prop[i].w = 0; return g_prop[i].v; } return 0; }
+U(CallWindowProcW, int64_t, wndproc p, w64win *w, uint32_t m, uint64_t a, int64_t b) { return p ? p(w, m, a, b) : 0; }
+U(GetClassInfoExW, int, void *i, void *n, void *o) { return 0; }
+U(MapVirtualKeyW, uint32_t, uint32_t c, uint32_t t) { for (int i = 0; i < 128; i++) { if (t == 0 && km[i][0] == c) return km[i][1] & 0xff; if ((t == 1 || t == 3) && (km[i][1] & 0xff) == c && !(km[i][1] >> 8)) return km[i][0]; } return t == 2 ? c : 0; }
+U(GetKeyboardLayout, void *, uint32_t t) { return (void *)0x4090409; }
+U(ToUnicode, int, uint32_t k, uint32_t s, void *st, uint16_t *o, int n, uint32_t f) { if (n < 1) return 0; if (k >= 'A' && k <= 'Z') o[0] = k + 32; else if (k >= '0' && k <= '9') o[0] = k; else { o[0] = 0; return 0; } return 1; }
+U(SystemParametersInfoW, int, uint32_t a, uint32_t b, void *p, uint32_t f) { return 0; }
+U(SystemParametersInfoA, int, uint32_t a, uint32_t b, void *p, uint32_t f) { return 0; }
+U(RegisterWindowMessageA, uint32_t, const char *n) { static uint32_t k = 0xc100; return k++; }
+U(RegisterDeviceNotificationW, void *, void *w, void *f, uint32_t n) { return (void *)1; }
+U(UnregisterDeviceNotification, int, void *h) { return 1; }
+U(GetWindowThreadProcessId, uint32_t, void *w, uint32_t *p) { if (p) *p = getpid(); return *(uint32_t *)(w64_teb() + 0x48); }
+U(AttachThreadInput, int, uint32_t a, uint32_t b, int c) { return 1; }
+U(SetActiveWindow, void *, void *w) { return 0; }
+U(GetMessageTime, int, void) { return (int)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); }
+U(GetMessageExtraInfo, int64_t, void) { return 0; }
+U(GetDoubleClickTime, uint32_t, void) { return 500; }
+U(GetClipboardSequenceNumber, uint32_t, void) { return (uint32_t)[NSPasteboard generalPasteboard].changeCount; }
+U(IsClipboardFormatAvailable, int, uint32_t f) { return 0; }
+U(OpenClipboard, int, void *w) { return 0; }
+U(SetTimer, uint64_t, void *w, uint64_t i, uint32_t ms, void *f) { return i ? i : 1; }
+U(KillTimer, int, void *w, uint64_t i) { return 1; }
+U(GetMenu, void *, void *w) { return 0; }
+U(GetClipCursor, int, int32_t *r) { r[0] = r[1] = 0; r[2] = CX1; r[3] = CY1; return 1; }
+U(PtInRect, int, const int32_t *r, uint64_t p) { int x = (int)p, y = (int)(p >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
+U(IntersectRect, int, int32_t *o, const int32_t *a, const int32_t *b) { o[0] = a[0] > b[0] ? a[0] : b[0]; o[1] = a[1] > b[1] ? a[1] : b[1]; o[2] = a[2] < b[2] ? a[2] : b[2]; o[3] = a[3] < b[3] ? a[3] : b[3]; return o[0] < o[2] && o[1] < o[3]; }
+U(InvalidateRect, int, void *w, void *r, int e) { return 1; }
+U(ValidateRect, int, void *w, void *r) { return 1; }
+U(GetUpdateRect, int, void *w, void *r, int e) { return 0; }
+U(FillRect, int, void *d, void *r, void *b) { return 1; }
+U(TrackMouseEvent, int, void *t) { return 1; }
+U(SetWindowsHookExW, void *, int i, void *f, void *m, uint32_t t) { return (void *)1; }
+U(UnhookWindowsHookEx, int, void *h) { return 1; }
+U(CallNextHookEx, int64_t, void *h, int c, uint64_t w, int64_t l) { return 0; }
+U(GetRawInputDeviceList, uint32_t, void *l, uint32_t *n, uint32_t s) { *n = 0; return 0; }
+U(GetWindowTextLengthW, int, w64win *w) { return (int)w->win.title.length; }
+U(GetWindowTextW, int, w64win *w, uint16_t *o, int n) { NSString *t = w->win.title; int k = (int)t.length; if (k > n - 1) k = n - 1; for (int i = 0; i < k; i++) o[i] = [t characterAtIndex:i]; if (n) o[k] = 0; return k; }
+U(CreateIconIndirect, void *, void *i) { return (void *)1; }
+U(CreateIconFromResource, void *, void *p, uint32_t n, int i, uint32_t v) { return (void *)1; }
+U(DestroyIcon, int, void *i) { return 1; }
+U(DestroyCursor, int, void *i) { return 1; }
+U(CopyImage, void *, void *h, uint32_t t, int x, int y, uint32_t f) { return (void *)1; }
+U(LoadImageW, void *, void *i, void *n, uint32_t t, int x, int y, uint32_t f) { return (void *)1; }
+U(SetLayeredWindowAttributes, int, w64win *w, uint32_t c, uint8_t a, uint32_t f) { if (f & 2) w->win.alphaValue = a / 255.0; return 1; }
+U(SetWindowRgn, int, void *w, void *r, int d) { return 1; }
+U(FlashWindowEx, int, void *i) { return 0; }
+U(MsgWaitForMultipleObjects, uint32_t, uint32_t n, void *h, int a, uint32_t ms, uint32_t m) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull; do { pump(1); if (g_qr != g_qw) return n; } while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < t); return 258; }
+U(PostThreadMessageW, int, uint32_t t, uint32_t m, uint64_t a, int64_t b) { post(0, m, a, b); return 1; }
+U(IsWindowUnicode, int, void *w) { return 1; }
+U(GetWindow, void *, void *w, uint32_t c) { return 0; }
+U(GetParent, void *, void *w) { return 0; }
+U(SetCursorA, int, void *c) { return 0; }

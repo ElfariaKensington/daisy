@@ -19,7 +19,8 @@
 #include <utime.h>
 typedef __builtin_ms_va_list mva;
 extern int w64_argc; extern char **w64_argv;
-static char *path(const char *p) { static __thread char b[4][1024]; static __thread int k; char *o = b[k++ & 3]; snprintf(o, 1024, "%s", p); for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; if (o[0] && o[1] == ':') memmove(o, o + 2, strlen(o + 2) + 1); return o; }
+int w64_hpath(const char *w, char *o, int n);
+static char *path(const char *p) { static __thread char b[4][1024]; static __thread int k; char *o = b[k++ & 3]; if (!w64_hpath(p, o, 1024)) o[0] = 0; return o; }
 /* printf with Windows rules: l is 32-bit, I64/ll/z/t/j/I are 64-bit, %s in a narrow format is narrow, %S/%ls is wide */
 static int vfmt(char *out, size_t cap, const char *f, mva ap) {
     size_t n = 0; char sp[64], tmp[512];
@@ -246,3 +247,70 @@ static WINAPI64 void ti_dtor(void *p) {}
 CXX(1, "??2@YAPEAX_K@Z", op_new) CXX(2, "??_U@YAPEAX_K@Z", op_new) CXX(3, "??3@YAXPEAX@Z", op_del) CXX(4, "??_V@YAXPEAX@Z", op_del) CXX(5, "??1type_info@@UEAA@XZ", ti_dtor)
 S1(abs, int, int) S1(exp2f, float, float) S1(log2f, float, float)
 S1(fabs, double, double) S1(fabsf, float, float)
+/* third group */
+int w64_wide(const uint16_t *, char *, int); const char *w64_cmdline(void);
+static char *wpath(const uint16_t *w) { char b[1024]; if (!w64_wide(w, b, 1024)) b[0] = 0; return path(b); }
+static char *nrw(const uint16_t *w) { static __thread char b[64]; int i = 0; for (; w[i] && i < 63; i++) b[i] = (char)w[i]; b[i] = 0; return b; }
+static char *g_acmd; __attribute__((constructor)) static void acmd(void) { g_acmd = "app.exe"; }
+W64ADDR(msvcrt, _acmdln, &g_acmd)
+static WINAPI64 void lci(void) {} static void *g_lci = (void *)lci; W64ADDR(msvcrt, __lconv_init, lci)
+C(_aligned_malloc, void *, uint64_t n, uint64_t a) { void *p = 0; return posix_memalign(&p, a < 8 ? 8 : a, n ? n : 1) ? 0 : p; }
+C(_aligned_free, void, void *p) { free(p); }
+C(_assert, void, const char *m, const char *f, uint32_t l) { fprintf(stderr, "w64: assert %s %s:%u\n", m, f, l); abort(); }
+C(_endthreadex, void, uint32_t c) { pthread_exit((void *)(uint64_t)c); }
+C(_snprintf, int, char *o, uint64_t n, const char *s, ...) { mva a; __builtin_ms_va_start(a, s); int r = vfmt(o, n, s, a); __builtin_ms_va_end(a); return (uint64_t)r <= n ? r : -1; }
+C(_strtoi64, int64_t, const char *s, char **e, int b) { return strtoll(s, e, b); }
+C(_telli64, int64_t, int d) { return lseek(d, 0, SEEK_CUR); }
+C(_wfopen, void *, const uint16_t *p, const uint16_t *m) { return Fo(fopen(wpath(p), nrw(m))); }
+C(_wopen, int, const uint16_t *p, int fl, int mode) { int o = fl & 3; if (fl & 8) o |= O_APPEND; if (fl & 0x100) o |= O_CREAT; if (fl & 0x200) o |= O_TRUNC; if (fl & 0x400) o |= O_EXCL; return open(wpath(p), o, 0644); }
+C(_wmkdir, int, const uint16_t *p) { return mkdir(wpath(p), 0755); }
+C(_wchdir, int, const uint16_t *p) { return chdir(wpath(p)); }
+C(_wchmod, int, const uint16_t *p, int m) { return 0; }
+C(_wstat64, int, const uint16_t *p, uint8_t *o) { struct stat s; if (stat(wpath(p), &s)) return -1; st(o, &s); return 0; }
+C(_wutime64, int, const uint16_t *p, const int64_t *t) { return 0; }
+C(_wgetcwd, uint16_t *, uint16_t *b, int n) { static const char d[] = "C:\\daisy"; if (!b) b = malloc(64); for (int i = 0; i < (int)sizeof d; i++) b[i] = d[i]; return b; }
+C(_wfullpath, uint16_t *, uint16_t *o, const uint16_t *p, uint64_t n) { uint64_t l = 0; while (p[l]) l++; if (!o) { n = l + 12; o = malloc(n * 2); } if (l + 12 > n) return 0; uint64_t k = 0; if (!(p[0] && p[1] == ':')) for (const char *q = "C:\\daisy\\"; *q; q++) o[k++] = *q; memcpy(o + k, p, l * 2 + 2); return o; }
+C(_wfindfirst64, int64_t, const uint16_t *p, void *o) { errno = ENOENT; return -1; }
+C(_wfindnext64, int, int64_t h, void *o) { return -1; }
+C(_findclose, int, int64_t h) { return 0; }
+C(frexp, double, double x, int *e) { return frexp(x, e); }
+C(ldexp, double, double x, int e) { return ldexp(x, e); }
+C(rand, int, void) { static __thread uint32_t s = 1; s = s * 214013 + 2531011; return s >> 16 & 0x7fff; }
+C(srand, void, uint32_t v) {}
+C(raise, int, int s) { fprintf(stderr, "w64: raise(%d)\n", s); abort(); }
+C(strncpy, char *, char *d, const char *s, uint64_t n) { return strncpy(d, s, n); }
+C(strcat, char *, char *d, const char *s) { return strcat(d, s); }
+C(strncat, char *, char *d, const char *s, uint64_t n) { return strncat(d, s, n); }
+C(strtok_s, char *, char *s, const char *d, char **c) { return strtok_r(s, d, c); }
+C(strxfrm, uint64_t, char *d, const char *s, uint64_t n) { return strxfrm(d, s, n); }
+C(towupper, uint16_t, uint16_t c) { return c < 128 ? toupper(c) : c; }
+C(wcscat, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while (*p) p++; while ((*p++ = *s++)) ; return d; }
+C(wcscpy, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while ((*p++ = *s++)) ; return d; }
+C(wcscmp, int, const uint16_t *a, const uint16_t *b) { for (;; a++, b++) { if (*a != *b) return *a < *b ? -1 : 1; if (!*a) return 0; } }
+C(wcscoll, int, const uint16_t *a, const uint16_t *b) { return w_msvcrt_wcscmp(a, b); }
+C(wcsstr, const uint16_t *, const uint16_t *a, const uint16_t *b) { for (; ; a++) { uint64_t i = 0; while (b[i] && a[i] == b[i]) i++; if (!b[i]) return a; if (!*a) return 0; } }
+C(wcsncpy, uint16_t *, uint16_t *d, const uint16_t *s, uint64_t n) { uint64_t i = 0; for (; i < n && s[i]; i++) d[i] = s[i]; for (; i < n; i++) d[i] = 0; return d; }
+C(wcsxfrm, uint64_t, uint16_t *d, const uint16_t *s, uint64_t n) { uint64_t l = 0; while (s[l]) l++; for (uint64_t i = 0; i <= l && i < n; i++) d[i] = s[i]; return l; }
+C(wcstombs, uint64_t, char *d, const uint16_t *s, uint64_t n) { uint64_t i = 0; for (; s[i]; i++) if (d) { if (i == n) return n; d[i] = s[i] < 256 ? (char)s[i] : '?'; } if (d && i < n) d[i] = 0; return i; }
+C(mbstowcs, uint64_t, uint16_t *d, const char *s, uint64_t n) { uint64_t i = 0; for (; s[i]; i++) if (d) { if (i == n) return n; d[i] = (uint8_t)s[i]; } if (d && i < n) d[i] = 0; return i; }
+C(getwc, uint16_t, void *f) { int c = fgetc(F(f)); return c < 0 ? 0xffff : c; }
+C(putwc, uint16_t, uint16_t c, void *f) { fputc(c, F(f)); return c; }
+C(ungetwc, uint16_t, uint16_t c, void *f) { ungetc(c, F(f)); return c; }
+C(_isctype, int, int c, int m) { return c < 0 || c > 127 ? 0 : (m & 1 && isupper(c)) || (m & 2 && islower(c)) || (m & 4 && isdigit(c)) || (m & 8 && isspace(c)) || (m & 0x10 && ispunct(c)) || (m & 0x20 && iscntrl(c)) || (m & 0x40 && c == ' ') || (m & 0x80 && isxdigit(c)); }
+static char *num(uint64_t v, int neg, char *o, int b) { char t[70]; int k = 0; do { t[k++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % b]; v /= b; } while (v); char *p = o; if (neg) *p++ = '-'; while (k) *p++ = t[--k]; *p = 0; return o; }
+C(_i64toa, char *, int64_t v, char *o, int b) { return num(b == 10 && v < 0 ? -(uint64_t)v : (uint64_t)v, b == 10 && v < 0, o, b); }
+C(_ui64toa, char *, uint64_t v, char *o, int b) { return num(v, 0, o, b); }
+C(_ltoa, char *, int32_t v, char *o, int b) { return num(b == 10 && v < 0 ? -(int64_t)v : (uint32_t)v, b == 10 && v < 0, o, b); }
+C(_itoa, char *, int32_t v, char *o, int b) { return num(b == 10 && v < 0 ? -(int64_t)v : (uint32_t)v, b == 10 && v < 0, o, b); }
+C(_ultoa, char *, uint32_t v, char *o, int b) { return num(v, 0, o, b); }
+C(_strrev, char *, char *s) { for (size_t i = 0, n = strlen(s); i < n / 2; i++) { char c = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = c; } return s; }
+C(_strupr, char *, char *s) { for (char *p = s; *p; p++) *p = toupper(*p); return s; }
+C(_strlwr, char *, char *s) { for (char *p = s; *p; p++) *p = tolower(*p); return s; }
+C(isprint, int, int c) { return isprint(c); }
+C(_getpid, int, void) { return getpid(); }
+C(_ftime64, void, uint8_t *o) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); memset(o, 0, 16); int64_t s = t.tv_sec; memcpy(o, &s, 8); uint16_t m = t.tv_nsec / 1000000; memcpy(o + 8, &m, 2); }
+S1(sinhf, float, float) S1(atanf, float, float) S1(acosf, float, float) S1(asinf, float, float) S1(log10f, float, float) S1(round, double, double) S1(trunc, double, double)
+C(fmodf, float, float a, float b) { return fmodf(a, b); }
+C(atan2f, float, float a, float b) { return atan2f(a, b); }
+/* per-thread storage of the mingw runtime: {size, align, key, initial value} */
+W64(libgcc_s_seh_1, __emutls_get_address, void *, uint64_t *c) { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; static pthread_key_t k; static int made; static uint64_t next; pthread_mutex_lock(&m); if (!made) { pthread_key_create(&k, 0); made = 1; } if (!c[2]) c[2] = ++next; pthread_mutex_unlock(&m); void **t = pthread_getspecific(k); if (!t) { t = calloc(256, 8); pthread_setspecific(k, t); } if (c[2] >= 256) abort(); if (!t[c[2]]) { t[c[2]] = calloc(1, c[0]); if (c[3]) memcpy(t[c[2]], (void *)c[3], c[0]); } return t[c[2]]; }

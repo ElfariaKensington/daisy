@@ -7,7 +7,7 @@ $PY pe2mac/pe64.py build $B/win.exe wint $B/wint || exit 1; sed -i '' "s|$B/||" 
 R=pe2mac-run/win; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/wint.s $B/*.bin $B/wint.flags daisy-host:$R/; rsync -a w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c tests/d3d11/post.m daisy-host:$R/
 ssh daisy-host bash -s <<'X'
 cd pe2mac-run/win; sed -i '' 's|../../w64/w64.h|w64/w64.h|' exe_main.c; printf '#include "w64/w64.h"\nextern const w64_mod wint_mod;\nconst w64_mod *const app_mods[] = {&wint_mod, 0};\n' > m.c
-clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -o win exe_main.c m.c post.m w64/*.c w64/*.s w64/*.m wint.s $(cat wint.flags) 2>&1 | head
+clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -o win exe_main.c m.c post.m w64/*.c w64/*.s w64/*.m wint.s $(cat wint.flags) 2>&1 | head
 mkdir -p T.app/Contents/MacOS; cp win T.app/Contents/MacOS/win; printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>win</string><key>CFBundleIdentifier</key><string>daisy.wintest</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>' > T.app/Contents/Info.plist; codesign -s - -f T.app 2>/dev/null
 rm -f o.txt; open -n -W --stdout $PWD/o.txt --stderr $PWD/o.txt --env W64_TEST_EVENTS=1 --env W64_SHOT=$PWD/shot.raw T.app & p=$!; sleep 22; kill $p 2>/dev/null; pkill -x win; grep -vE '^nv' o.txt; [ -f shot.raw ] && xxd -l 4 shot.raw
 X

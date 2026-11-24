@@ -368,7 +368,7 @@ class Gen:
                 sw = ''.join(C[k] for k in lo(e))
                 if svn(e) == 'SV_VERTEXID': args += ['uint vid [[vertex_id]]', 'uint bvx [[base_vertex]]']; pre.append(f'v[{e["reg"]}].{sw} = vid - bvx;')
                 elif svn(e) == 'SV_INSTANCEID': args += ['uint iid [[instance_id]]', 'uint bin [[base_instance]]']; pre.append(f'v[{e["reg"]}].{sw} = iid - bin;')
-                elif e['sv']: raise Bad('vertex input ' + e['name'])
+                elif e['sv'] and svn(e) != 'SV_POSITION': raise Bad('vertex input ' + e['name'])
                 else:
                     T = {1: 'uint', 2: 'int'}.get(e['type'], 'float'); sin.append(f'{T}4 a{e["reg"]} [[attribute({e["reg"]})]];'); pre.append(f'v[{e["reg"]}] = as_type<uint4>(in.a{e["reg"]});'); g.bind['attr'].append([e['name'], e['idx'], e['reg'], T])
         if kind == 'ps':

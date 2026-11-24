@@ -123,9 +123,9 @@ W64(advapi32, RegOpenKeyExW, int, void *k, const void *s, uint32_t o, uint32_t a
 W64(advapi32, RegCloseKey, int, void *k) { return 0; }
 K(GetFullPathNameA, uint32_t, const char *n, uint32_t c, char *b, char **fp) { char t[1024]; int k = snprintf(t, 1024, n[0] && n[1] == ':' ? "%s" : "C:\\daisy\\%s", n); for (char *q = t; *q; q++) if (*q == '/') *q = '\\'; if (!b || c <= (uint32_t)k) return k + 1; strcpy(b, t); if (fp) { char *r = strrchr(b, '\\'); *fp = r ? r + 1 : b; } return k; }
 K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; if (c < n) { err(122); return 0; } for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
-K(GetFileAttributesW, uint32_t, const uint16_t *n) { err(2); return 0xffffffff; }
 /* files: C:\daisy is the program's folder (W64_ROOT, default the current directory); handles are 0x100 + descriptor */
 static int hpath(const char *w, char *o, int n) { const char *r = getenv("W64_ROOT"); int k; if (!strncmp(w, "\\\\?\\", 4)) w += 4; if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) k = snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else k = snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); if (k < 0 || k >= n) { err(206); return 0; } for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; return 1; }
+int w64_hpath(const char *w, char *o, int n) { return hpath(w, o, n); }
 static int wide(const uint16_t *w, char *o, int n) { if (!w || !w_KERNEL32_WideCharToMultiByte(65001, 0, w, -1, (uint8_t *)o, n, 0, 0)) { err(206); return 0; } return 1; }
 static void herr(void) { err(errno == ENOENT ? 2 : errno == EACCES ? 5 : errno == EEXIST ? 80 : errno == ENOTDIR ? 3 : 31); }
 static uint64_t cfile(const char *w, uint32_t acc, uint32_t disp) {
@@ -194,3 +194,82 @@ K(SwitchToThread, int, void) { sched_yield(); return 1; }
 K(SetThreadPriority, int, void *t, int p) { return 1; }
 K(GetCurrentThread, void *, void) { return (void *)-2; }
 K(GetModuleHandleExW, int, uint32_t f, const void *n, void **o) { const w64_mod *w64_mod_at(uint64_t); const w64_mod *m = f & 4 ? w64_mod_at((uint64_t)n) : w64_main; *o = m ? (void *)m->base : 0; return m != 0; }
+
+/* ---- second group for whole games */
+int w64_wide(const uint16_t *w, char *o, int n) { return wide(w, o, n); }
+static uint32_t attrs(const char *p) { struct stat s; if (stat(p, &s)) { herr(); return ~0u; } return S_ISDIR(s.st_mode) ? 0x10 : 0x80; }
+K(GetFileAttributesW, uint32_t, const uint16_t *n) { char b[1024], p[1024]; return wide(n, b, 1024) && hpath(b, p, 1024) ? attrs(p) : ~0u; }
+K(GetFileAttributesA, uint32_t, const char *n) { char p[1024]; return hpath(n, p, 1024) ? attrs(p) : ~0u; }
+static uint64_t ft(time_t t) { return t * 10000000ull + 116444736000000000ull; }
+K(GetFileAttributesExW, int, const uint16_t *n, int l, uint8_t *o) { char b[1024], p[1024]; struct stat s; if (!wide(n, b, 1024) || !hpath(b, p, 1024)) return 0; if (stat(p, &s)) { herr(); return 0; } uint32_t a = S_ISDIR(s.st_mode) ? 0x10 : 0x80, hi = (uint32_t)(s.st_size >> 32), lo = (uint32_t)s.st_size; uint64_t t[3] = {ft(s.st_ctime), ft(s.st_atime), ft(s.st_mtime)}; memcpy(o, &a, 4); memcpy(o + 4, t, 24); memcpy(o + 28, &hi, 4); memcpy(o + 32, &lo, 4); return 1; }
+static int mkd(const char *p) { if (mkdir(p, 0755)) { if (errno == EEXIST) err(183); else herr(); return 0; } return 1; }
+K(CreateDirectoryA, int, const char *n, void *s) { char p[1024]; return hpath(n, p, 1024) && mkd(p); }
+K(CreateDirectoryW, int, const uint16_t *n, void *s) { char b[1024], p[1024]; return wide(n, b, 1024) && hpath(b, p, 1024) && mkd(p); }
+K(RemoveDirectoryA, int, const char *n) { char p[1024]; return hpath(n, p, 1024) && !rmdir(p); }
+K(RemoveDirectoryW, int, const uint16_t *n) { char b[1024], p[1024]; return wide(n, b, 1024) && hpath(b, p, 1024) && !rmdir(p); }
+K(DeleteFileA, int, const char *n) { char p[1024]; if (!hpath(n, p, 1024) || unlink(p)) { herr(); return 0; } return 1; }
+static int mv(const uint16_t *a, const uint16_t *b) { char x[1024], y[1024], p[1024], q[1024]; if (!wide(a, x, 1024) || !wide(b, y, 1024) || !hpath(x, p, 1024) || !hpath(y, q, 1024)) return 0; if (rename(p, q)) { herr(); return 0; } return 1; }
+K(MoveFileW, int, const uint16_t *a, const uint16_t *b) { return mv(a, b); }
+K(MoveFileExW, int, const uint16_t *a, const uint16_t *b, uint32_t f) { return mv(a, b); }
+#include <copyfile.h>
+K(CopyFileW, int, const uint16_t *a, const uint16_t *b, int f) { char x[1024], y[1024], p[1024], q[1024]; if (!wide(a, x, 1024) || !wide(b, y, 1024) || !hpath(x, p, 1024) || !hpath(y, q, 1024)) return 0; if ((f && access(q, F_OK) == 0) || copyfile(p, q, 0, COPYFILE_DATA)) { herr(); return 0; } return 1; }
+K(SetEndOfFile, int, uint64_t h) { off_t o = lseek(FD(h), 0, SEEK_CUR); return o >= 0 && !ftruncate(FD(h), o); }
+K(FlushFileBuffers, int, uint64_t h) { return 1; }
+K(GetStdHandle, uint64_t, uint32_t n) { return 0x100 + (n == 0xfffffff6u ? 0 : n == 0xfffffff5u ? 1 : 2); }
+static void putwide(const uint16_t *w, uint32_t n) { for (uint32_t i = 0; i < n; i++) fputc(w[i] < 128 ? w[i] : '?', stderr); }
+K(WriteConsoleW, int, void *h, const uint16_t *s, uint32_t n, uint32_t *g, void *r) { putwide(s, n); if (g) *g = n; return 1; }
+K(WriteConsoleA, int, void *h, const char *s, uint32_t n, uint32_t *g, void *r) { fwrite(s, 1, n, stderr); if (g) *g = n; return 1; }
+K(OutputDebugStringW, void, const uint16_t *s) { uint32_t n = 0; while (s[n]) n++; putwide(s, n); }
+K(AttachConsole, int, uint32_t p) { err(6); return 0; }
+/* find files in one folder with a * or ? pattern */
+#include <fnmatch.h>
+#include <dirent.h>
+typedef struct { int kind; DIR *d; char pat[256], dir[1024]; } fobj;
+static int fnext(fobj *f, uint8_t *o, int w) { struct dirent *e; while ((e = readdir(f->d))) { if (fnmatch(f->pat, e->d_name, FNM_CASEFOLD)) continue; char p[2048]; struct stat s; snprintf(p, 2048, "%s/%s", f->dir, e->d_name); if (stat(p, &s)) continue; memset(o, 0, w ? 592 : 320); uint32_t a = S_ISDIR(s.st_mode) ? 0x10 : 0x80, hi = (uint32_t)(s.st_size >> 32), lo = (uint32_t)s.st_size; uint64_t t[3] = {ft(s.st_ctime), ft(s.st_atime), ft(s.st_mtime)}; memcpy(o, &a, 4); memcpy(o + 4, t, 24); memcpy(o + 28, &hi, 4); memcpy(o + 32, &lo, 4); if (w) w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)e->d_name, -1, (uint16_t *)(o + 44), 260); else strncpy((char *)o + 44, e->d_name, 259); return 1; } err(18); return 0; }
+static uint64_t ffirst(const char *n, uint8_t *o, int w) { char p[1024]; if (!hpath(n, p, 1024)) return ~0ull; fobj *f = calloc(1, sizeof *f); char *s = strrchr(p, '/'); snprintf(f->pat, 256, "%s", s ? s + 1 : p); if (s) { *s = 0; snprintf(f->dir, 1024, "%s", p); } else strcpy(f->dir, "."); if (!strcmp(f->pat, "*.*")) strcpy(f->pat, "*"); f->d = opendir(f->dir); if (!f->d) { free(f); err(3); return ~0ull; } if (!fnext(f, o, w)) { closedir(f->d); free(f); err(2); return ~0ull; } return (uint64_t)f; }
+K(FindFirstFileA, uint64_t, const char *n, uint8_t *o) { return ffirst(n, o, 0); }
+K(FindFirstFileW, uint64_t, const uint16_t *n, uint8_t *o) { char b[1024]; return wide(n, b, 1024) ? ffirst(b, o, 1) : ~0ull; }
+K(FindNextFileA, int, fobj *f, uint8_t *o) { return fnext(f, o, 0); }
+K(FindNextFileW, int, fobj *f, uint8_t *o) { return fnext(f, o, 1); }
+K(FindClose, int, fobj *f) { closedir(f->d); free(f); return 1; }
+K(GetFullPathNameW, uint32_t, const uint16_t *n, uint32_t c, uint16_t *o, uint16_t **fp) { char b[1024], t[1100]; if (!wide(n, b, 1024)) return 0; int k = snprintf(t, 1100, b[0] && b[1] == ':' ? "%s" : b[0] == '\\' || b[0] == '/' ? "C:%s" : "C:\\daisy\\%s", b); for (char *q = t; *q; q++) if (*q == '/') *q = '\\'; if (!o || c <= (uint32_t)k) return k + 1; w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, c); if (fp) { uint16_t *r = o; for (uint16_t *q = o; *q; q++) if (*q == '\\') r = q + 1; *fp = r; } return k; }
+K(GetTempPathW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)"C:\\tmp\\", -1, o, n) - 1; }
+K(GetCurrentDirectoryW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)"C:\\daisy", -1, o, n) - 1; }
+extern int w64_argc; extern char **w64_argv; static uint16_t g_cmdw[4096]; static char g_cmda[4096];
+const char *w64_cmdline(void) { if (!g_cmda[0]) { int k = snprintf(g_cmda, 4096, "\"C:\\daisy\\%s\"", w64_main ? w64_main->name : "app.exe"); for (int i = 1; i < w64_argc && k < 4000; i++) k += snprintf(g_cmda + k, 4096 - k, strchr(w64_argv[i], ' ') ? " \"%s\"" : " %s", w64_argv[i]); for (int i = 0; i <= k; i++) g_cmdw[i] = (uint8_t)g_cmda[i]; } return g_cmda; }
+K(GetCommandLineA, const char *, void) { return w64_cmdline(); }
+K(GetCommandLineW, const uint16_t *, void) { w64_cmdline(); return g_cmdw; }
+K(GetStartupInfoA, void, uint8_t *o) { memset(o, 0, 104); o[0] = 104; }
+K(GetStartupInfoW, void, uint8_t *o) { memset(o, 0, 104); o[0] = 104; }
+K(GetNativeSystemInfo, void, uint32_t *s) { w_KERNEL32_GetSystemInfo(s); }
+K(ExitProcess, void, uint32_t c) { exit(c); }
+K(IsDebuggerPresent, int, void) { return 0; }
+K(SetErrorMode, uint32_t, uint32_t m) { return 0; }
+K(MulDiv, int, int a, int b, int c) { if (!c) return -1; int64_t p = (int64_t)a * b; return (int)((p + (p < 0 ? -1 : 1) * (c < 0 ? -c : c) / 2) / c); }
+K(LoadLibraryA, void *, const char *n) { void *h = w64_module(n); if (!h) err(126); return h; }
+K(SetThreadExecutionState, uint32_t, uint32_t f) { return 0x80000000u; }
+K(GetSystemPowerStatus, int, uint8_t *o) { memset(o, 0, 12); o[0] = 1; o[1] = 128; o[2] = 255; return 1; }
+K(VerSetConditionMask, uint64_t, uint64_t m, uint32_t t, uint8_t c) { return m | c; }
+K(VerifyVersionInfoA, int, void *i, uint32_t t, uint64_t m) { return 1; }
+K(VerifyVersionInfoW, int, void *i, uint32_t t, uint64_t m) { return 1; }
+K(VirtualLock, int, void *p, uint64_t n) { return !mlock(p, n); }
+K(VirtualUnlock, int, void *p, uint64_t n) { return !munlock(p, n); }
+K(GlobalAlloc, void *, uint32_t f, uint64_t n) { return f & 0x40 ? calloc(1, n) : malloc(n); }
+K(GlobalLock, void *, void *p) { return p; }
+K(GlobalUnlock, int, void *p) { return 1; }
+K(GlobalFree, void *, void *p) { free(p); return 0; }
+K(GetExitCodeThread, int, obj *o, uint32_t *c) { *c = o->done ? o->code : 259; return 1; }
+K(SleepEx, uint32_t, uint32_t ms, int a) { usleep(ms * 1000); return 0; }
+K(EnumResourceNamesW, int, void *m, void *t, void *f, int64_t l) { err(1813); return 0; }
+K(SetEnvironmentVariableA, int, const char *n, const char *v) { return v ? !setenv(n, v, 1) : !unsetenv(n); }
+K(GetLocaleInfoA, int, uint32_t l, uint32_t t, char *o, int n) { const char *v = (t & 0xffff) == 0x59 ? "en" : (t & 0xffff) == 0x5a ? "US" : "en"; if (n) snprintf(o, n, "%s", v); return (int)strlen(v) + 1; }
+K(GetTimeZoneInformation, uint32_t, uint8_t *o) { memset(o, 0, 172); time_t t = time(0); struct tm *l = localtime(&t); int32_t b = (int32_t)(-l->tm_gmtoff / 60); memcpy(o, &b, 4); return 0; }
+K(GetSystemTime, void, uint16_t *o) { struct timeval v; gettimeofday(&v, 0); struct tm *t = gmtime(&v.tv_sec); o[0] = t->tm_year + 1900; o[1] = t->tm_mon + 1; o[2] = t->tm_wday; o[3] = t->tm_mday; o[4] = t->tm_hour; o[5] = t->tm_min; o[6] = t->tm_sec; o[7] = v.tv_usec / 1000; }
+K(SystemTimeToFileTime, int, const uint16_t *s, uint64_t *f) { struct tm t = {0}; t.tm_year = s[0] - 1900; t.tm_mon = s[1] - 1; t.tm_mday = s[3]; t.tm_hour = s[4]; t.tm_min = s[5]; t.tm_sec = s[6]; *f = ft(timegm(&t)) + s[7] * 10000ull; return 1; }
+K(FormatMessageW, uint32_t, uint32_t f, void *s, uint32_t e, uint32_t l, uint16_t *b, uint32_t n, void *a) { char t[64]; int k = snprintf(t, 64, "Windows error %u", e); if (f & 0x100) { uint16_t *q = calloc(64, 2); for (int i = 0; i <= k; i++) q[i] = t[i]; *(uint16_t **)b = q; return k; } if ((uint32_t)k >= n) return 0; for (int i = 0; i <= k; i++) b[i] = t[i]; return k; }
+K(GetDiskFreeSpaceExW, int, const void *p, uint64_t *a, uint64_t *b, uint64_t *c) { uint64_t v = 8ull << 30; if (a) *a = v; if (b) *b = v * 4; if (c) *c = v; return 1; }
+K(CreateWaitableTimerA, uint64_t, void *s, int m, const void *n) { return mkev(m, 0); }
+K(SetWaitableTimer, int, void *h, const int64_t *d, int p, void *f, void *a, int r) { return 1; }
+K(CreateIoCompletionPort, uint64_t, uint64_t f, uint64_t p, uint64_t k, uint32_t n) { return p ? p : mkev(0, 0); }
+K(PostQueuedCompletionStatus, int, sobj *o, uint32_t n, uint64_t k, void *v) { return w_KERNEL32_SetEvent(o); }
+K(CompareStringA, int, uint32_t l, uint32_t f, const char *a, int n, const char *b, int m) { int la = n < 0 ? (int)strlen(a) : n, lb = m < 0 ? (int)strlen(b) : m, k = la < lb ? la : lb, r = f & 1 ? strncasecmp(a, b, k) : strncmp(a, b, k); if (!r) r = la - lb; return r < 0 ? 1 : r > 0 ? 3 : 2; }

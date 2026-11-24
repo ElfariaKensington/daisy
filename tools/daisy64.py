@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir]: inspect, rewrite and bundle a 64-bit Windows program.
+Modules are prepared here; the Mac code is compiled on the host in DAISY_HOST (default daisy-host) or locally with DAISY_HOST=local."""
+import sys, os, subprocess, shutil, hashlib
+H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H + '/pe2mac'); import pe64
+folder, exe, name = sys.argv[1:4]; opt = lambda k, d='': sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
+skip = set(filter(None, opt('--skip').lower().split(','))); B = f'{H}/build/app_{name}'; shutil.rmtree(B, ignore_errors=True); os.makedirs(B + '/src')
+files = {f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}; order, seen = [], set()
+def visit(f):
+    if f in seen: return
+    seen.add(f)
+    for d in sorted({d for d, _ in pe64.PE64(files[f]).imports()}):
+        if d in files and d not in skip: visit(d)
+    order.append(f)
+visit(exe.lower()); base = 0x200000000; regs = []
+for i, f in enumerate(order):
+    pe64.inspect(files[f]); p = pe64.PE64(files[f]); pfx = 'm%d' % i; b = None
+    if f != exe.lower(): b = base; base += (p.size + 0x2ffffff) & ~0xffffff
+    pe64.build(files[f], pfx, f'{B}/src/{pfx}', b, tables_ok=True); regs.append(pfx)
+    s = open(f'{B}/src/{pfx}.s').read().replace(f'{B}/src/', ''); open(f'{B}/src/{pfx}.s', 'w').write(s)
+open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + ''.join(f'extern const w64_mod {r}_mod;\n' for r in regs) + 'const w64_mod *const app_mods[] = {' + ','.join(f'&{r}_mod' for r in regs) + ',0};\n')
+open(B + '/src/exe_main.c', 'w').write(open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
+flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
+shutil.copytree(H + '/w64', B + '/src/w64')
+if opt('--post'): shutil.copy(H + '/tests/d3d11/post.m', B + '/src/post.m')
+sh = opt('--shaders'); res = B + '/Resources'; os.makedirs(res)
+if sh and any(f.endswith('.dxbc') for f in os.listdir(sh)): subprocess.run([sys.executable, '-I', H + '/tools/build_dx11lib.py', sh, res], check=True)
+host = os.environ.get('DAISY_HOST', 'daisy-host'); R = f'pe2mac-run/app_{name}'
+script = f'''cd {R} && clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
+A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp Resources/* $A/Contents/Resources/ 2>/dev/null
+printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><false/></dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
+subprocess.run(['ssh', host, f'rm -rf {R}/src {R}/Resources; mkdir -p {R}/data'], check=True); subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', f'{host}:{R}/'], check=True)
+subprocess.run(['rsync', '-a', '--exclude', '*.exe', '--exclude', '*.zip', folder.rstrip('/') + '/', f'{host}:{R}/data/'], check=True)
+subprocess.run(['ssh', host, 'bash -s'], input=script, text=True)

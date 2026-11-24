@@ -35,9 +35,10 @@ REG = None  # filled with the capstone instance's reg_name
 JCC = {'je', 'jne', 'ja', 'jae', 'jb', 'jbe', 'jg', 'jge', 'jl', 'jle', 'jo', 'jno', 'js', 'jns', 'jp', 'jnp'}
 # Instructions that do not exist in 64-bit mode or change the meaning of rcx/rsp upper halves. Reaching one is an
 # error the rewriter reports by name instead of emitting something subtly wrong.
-UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds', 'les', 'arpl', 'salc', 'enter',
-               'loop', 'loope', 'loopne', 'jcxz', 'pushal', 'popal', 'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
+UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds', 'les', 'arpl', 'salc',
+               'jcxz', 'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
                'outsb', 'outsd', 'sysenter', 'retf', 'iretd', 'lcall', 'ljmp'}
+LOOPS = {'loop', 'loope', 'loopne'}
 
 
 # The disassembler sometimes prints the wrong memory size for scalar SSE operands (e.g. comisd with xmmword),
@@ -158,6 +159,7 @@ class Rewriter:
         self.covered = {}          # byte rva -> start rva of the instruction covering it
         self.entries = set()       # rvas that get a translation-table entry
         self.problems = defaultdict(list)
+        self.drop_why = {}
 
     # ---------- discovery ----------
     def decode_from(self, start, speculative=False):
@@ -168,21 +170,18 @@ class Rewriter:
             while True:
                 if rva in self.insns or rva in new:
                     break
-                if rva in self.covered or any(rva in (n.address, ) for n in ()):  # mid-instruction of known code
-                    if speculative:
-                        return None
-                    self.problems['overlap'].append(rva)
-                    break
+                # A start inside an already-decoded instruction is allowed: x86 streams can overlap (and the earlier
+                # decode may itself be data read after a call that never returns). Each start gets its own code.
                 code, end = pe.code_bytes(rva)
                 if code is None:
                     if speculative:
-                        return None
+                        self.why = 'out-of-code'; return None
                     self.problems['branch-out-of-code'].append(rva)
                     break
                 insn = next(self.cs.disasm(code[:16], pe.base + rva, 1), None)
                 if insn is None:
                     if speculative:
-                        return None
+                        self.why = 'undecodable'; return None
                     self.problems['undecodable'].append(rva)
                     break
                 # every relocation inside the instruction must sit exactly on its imm or disp field
@@ -190,16 +189,18 @@ class Rewriter:
                     if rva + k in pe.relocs:
                         fld = (insn.disp_offset if insn.disp_offset and k == insn.disp_offset else None,
                                insn.imm_offset if insn.imm_offset and k == insn.imm_offset else None)
-                        if fld == (None, None):
+                        # mov al/eax <-> [moffs32] (A0-A3) carries its address in the last 4 bytes, reported as neither
+                        moffs = insn.opcode[0] in (0xA0, 0xA1, 0xA2, 0xA3) and k == insn.size - 4
+                        if fld == (None, None) and not moffs:
                             if speculative:
-                                return None
+                                self.why = 'reloc-not-on-field'; return None
                             self.problems['reloc-not-on-field'].append(rva)
                 # int3 after a call that never returns is ordinary padding: it ends the path, it does not disprove it
                 if speculative and insn.mnemonic in UNSUPPORTED:
-                    return None
+                    self.why = 'unsupported'; return None
                 new[rva] = insn
                 m = insn.mnemonic
-                if m in JCC or m in ('jecxz', 'jmp', 'call'):
+                if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
                     if op.type == X.X86_OP_IMM:
                         work.append(op.imm - pe.base)
@@ -208,13 +209,6 @@ class Rewriter:
                 if m in ('ret', 'jmp', 'int3', 'hlt', 'ud2') or m in UNSUPPORTED:
                     break
                 rva += insn.size
-        # commit, checking for overlaps between the new code and itself / known code
-        for rva, insn in new.items():
-            for k in range(1, insn.size):
-                if rva + k in new or rva + k in self.insns:
-                    if speculative:
-                        return None
-                    self.problems['overlap'].append(rva + k)
         return new
 
     def commit(self, new):
@@ -239,9 +233,11 @@ class Rewriter:
             if c in self.insns:
                 self.entries.add(c)
                 continue
+            self.why = ''
             new = self.decode_from(c, speculative=True)
             if new is None:
                 dropped += 1
+                self.drop_why[self.why] = self.drop_why.get(self.why, 0) + 1
                 continue
             self.commit(new)
             self.entries.add(c)
@@ -296,7 +292,7 @@ class Rewriter:
             return ['ud2']                     # far transfer through a 16:32 pointer: never real code here
         if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):
             raise ValueError('lock on control flow')
-        if (m in JCC or m in ('jecxz', 'jmp', 'call')) and ops[0].type == X.X86_OP_IMM \
+        if (m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS) and ops[0].type == X.X86_OP_IMM \
                 and ops[0].imm - self.pe.base not in self.insns:
             # only reachable through bytes that were never real code (data decoded after a no-return call)
             return ['ud2']
@@ -320,6 +316,23 @@ class Rewriter:
             if ops[0].size != 4:
                 raise ValueError('16-bit pop')
             return ['mov r11d, dword ptr [esp]', 'lea esp, [esp + 4]', f'mov {self.operand(ops[0])}, r11d']
+        if m in LOOPS:
+            # in 64-bit mode loop counts in rcx; keep it to ecx: decrement without touching flags, then branch
+            t = self.L(ops[0].imm - self.pe.base); out = ['lea ecx, [ecx - 1]', f'jecxz {self.L(nxt)}']
+            out.append(f'jmp {t}' if m == 'loop' else f'{"je" if m == "loope" else "jne"} {t}')
+            return out
+        if m == 'pushal':
+            return ['mov r11d, esp', 'lea esp, [esp - 32]', 'mov dword ptr [esp + 28], eax', 'mov dword ptr [esp + 24], ecx',
+                    'mov dword ptr [esp + 20], edx', 'mov dword ptr [esp + 16], ebx', 'mov dword ptr [esp + 12], r11d',
+                    'mov dword ptr [esp + 8], ebp', 'mov dword ptr [esp + 4], esi', 'mov dword ptr [esp], edi']
+        if m == 'popal':
+            return ['mov edi, dword ptr [esp]', 'mov esi, dword ptr [esp + 4]', 'mov ebp, dword ptr [esp + 8]',
+                    'mov ebx, dword ptr [esp + 16]', 'mov edx, dword ptr [esp + 20]', 'mov ecx, dword ptr [esp + 24]',
+                    'mov eax, dword ptr [esp + 28]', 'lea esp, [esp + 32]']
+        if m == 'enter':
+            if ops[1].imm != 0:
+                raise ValueError('enter with nesting level')
+            return ['mov r11d, ebp', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d', 'mov ebp, esp', f'lea esp, [esp - {ops[0].imm}]']
         if m == 'leave':
             return ['mov esp, ebp', 'mov ebp, dword ptr [esp]', 'lea esp, [esp + 4]']
         if m == 'pushfd':
@@ -349,10 +362,14 @@ class Rewriter:
                 lines = ['ud2']
             for ln in lines:
                 w(f'    {ln}\n')
-            # fall-through into a gap (code ran off into bytes never decoded) must not slide into the next label
+            # fall-through must reach the instruction at nxt; with overlapping streams that may not be the next label
             falls = insn.mnemonic not in ('ret', 'jmp', 'int3', 'hlt', 'ud2') and insn.mnemonic not in UNSUPPORTED
-            if falls and nxt not in self.insns:
-                w('    ud2\n')
+            if falls:
+                following = order[i + 1] if i + 1 < len(order) else None
+                if nxt not in self.insns:
+                    w('    ud2\n')
+                elif following != nxt:
+                    w(f'    jmp {self.L(nxt)}\n')
         w(f'\n.data\n.p2align 3\n.globl _{self.prefix}_entrymap\n_{self.prefix}_entrymap:\n')
         for rva in sorted(self.entries):
             if rva in self.insns:

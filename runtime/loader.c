@@ -333,6 +333,15 @@ static void crash(int sig, siginfo_t *si, void *uc_) {
     if (s->__rsp < 0x100000000ull) {
         uint32_t *st = P(s->__rsp);
         fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", st[0], st[1], st[2], st[3], st[4], st[5]);
+        /* strings referenced from the frame: usually the message an assertion or logger was about to print */
+        uint32_t lo = (uint32_t)s->__rsp, hi = (uint32_t)s->__rbp + 64 > lo + 1024 ? lo + 1024 : (uint32_t)s->__rbp + 64;
+        for (uint32_t p = lo; p + 4 <= hi; p += 4) {
+            uint32_t v = *(uint32_t *)(uintptr_t)p;
+            const uint8_t *c = (v >= 0x01000000 && v < PE2_HEAP_HI) ? P(v) : (const uint8_t *)(uintptr_t)(p);
+            if (c == (const uint8_t *)(uintptr_t)p) continue;
+            int n = 0; while (n < 120 && c[n] >= 32 && c[n] < 127) n++;
+            if (n >= 8 && c[n] == 0) fprintf(stderr, "pe2:   [%08x] -> \"%.*s\"\n", p, n, c);
+        }
     }
     _exit(72);
 }

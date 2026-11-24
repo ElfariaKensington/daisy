@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <strings.h>
 
 #define TRUE_ 1
 static int trace(void) { static int t = -1; if (t < 0) t = getenv("PE2_TRACE") != 0; return t; }
@@ -636,3 +637,27 @@ NATIVE(kernel32, GetTimeFormatA, 6) {
     char t[32]; int k = snprintf(t, sizeof t, "%02u:%02u:%02u", st[4], st[5], st[6]) + 1;
     if (!a[5]) return k; snprintf(P(a[4]), a[5], "%s", t); return k;
 }
+
+/* ---------------- smaller kernel32 pieces ---------------- */
+NATIVE(kernel32, IsProcessorFeaturePresent, 1) {
+    switch (a[0]) { case 2: case 3: case 6: case 8: case 10: case 13: return 1; default: return 0; }   /* cx8, MMX, SSE, rdtsc, SSE2, SSE3 */
+}
+NATIVE(kernel32, SetThreadAffinityMask, 2) { return 0xff; }
+NATIVE(kernel32, SetThreadIdealProcessor, 2) { return 0; }
+NATIVE(kernel32, GetNativeSystemInfo, 1) { return n_kernel32_GetSystemInfo(a); }
+NATIVE(kernel32, GlobalMemoryStatusEx, 1) {
+    uint32_t *m = P(a[0]); memset(m + 1, 0, 60); m[0] = 64; m[1] = 30;
+    uint64_t tot = 2ull << 30, av = 1536ull << 20, virt = 2ull << 30;
+    memcpy(m + 2, &tot, 8); memcpy(m + 4, &av, 8); memcpy(m + 6, &tot, 8); memcpy(m + 8, &av, 8); memcpy(m + 10, &virt, 8); memcpy(m + 12, &av, 8);
+    return 1;
+}
+NATIVE(kernel32, lstrlenA, 1) { return a[0] ? strlen(P(a[0])) : 0; }
+NATIVE(kernel32, lstrlenW, 1) { return a[0] ? wlen(P(a[0])) : 0; }
+NATIVE(kernel32, lstrcpyA, 2) { strcpy(P(a[0]), P(a[1])); return a[0]; }
+NATIVE(kernel32, lstrcpynA, 3) { if (a[2]) { strncpy(P(a[0]), P(a[1]), a[2] - 1); ((char *)P(a[0]))[a[2] - 1] = 0; } return a[0]; }
+NATIVE(kernel32, lstrcatA, 2) { strcat(P(a[0]), P(a[1])); return a[0]; }
+NATIVE(kernel32, lstrcmpA, 2) { int r = strcmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
+NATIVE(kernel32, lstrcmpiA, 2) { int r = strcasecmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
+NATIVE(kernel32, OutputDebugStringW, 1) { return 0; }
+NATIVE(kernel32, GetTickCount64, 0) { return mono_ns() / 1000000; }
+NATIVE(kernel32, QueryDepthSList, 1) { return 0; }

@@ -60,9 +60,10 @@ COM(IDirect3D9, CheckDeviceFormat, 7) {
     if (tr()) fprintf(stderr, "d3d: CheckDeviceFormat usage %#x rtype %u fmt %#x -> %s\n", a[4], a[5], a[6], r ? "no" : "ok");
     return r;
 }
-COM(IDirect3D9, CheckDeviceMultiSampleType, 6) {
-    if (a[5]) *(uint32_t *)P(a[5]) = 1;
-    return a[4] == 0 || a[4] == 2 || a[4] == 4 ? D3D_OK : D3DERR_NOTAVAILABLE;
+/* (this, adapter, devtype, format, windowed, type, pQualityLevels) */
+COM(IDirect3D9, CheckDeviceMultiSampleType, 7) {
+    if (a[6]) *(uint32_t *)P(a[6]) = 1;
+    return a[5] == 0 ? D3D_OK : D3DERR_NOTAVAILABLE;      /* no MSAA yet: offer none */
 }
 COM(IDirect3D9, CheckDepthStencilMatch, 6) { return D3D_OK; }
 COM(IDirect3D9, CheckDeviceFormatConversion, 5) { return D3D_OK; }

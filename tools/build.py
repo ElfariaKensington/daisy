@@ -58,7 +58,7 @@ def main():
     exe_out = os.path.join(outdir, os.path.splitext(os.path.basename(exe))[0].lower())
     cmd = CC + ['-O1', '-g', '-Wall', '-Wno-unused-function', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
           ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-w',
-           '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'CoreGraphics']
+           '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'ImageIO', '-framework', 'CoreServices']
     r = subprocess.run(cmd, capture_output=True, text=True)
     print(r.stderr[-4000:] if r.returncode else 'linked ' + exe_out)
     sys.exit(r.returncode)

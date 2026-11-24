@@ -137,12 +137,7 @@ COM(IDirectInputDevice8A, GetDeviceInfo, 2) { uint32_t *i = P(a[1]); uint32_t sz
 COM(IDirectInputDevice8A, GetObjectInfo, 4) { return 0x80070057; }
 COM(IDirectInputDevice8A, Poll, 1) { pump_if_main(); return 1; }   /* DI_NOEFFECT */
 
-/* ---------------- dsound / winmm: no audio device yet (the game runs silent) ---------------- */
-NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return 0x88780078; }        /* DSERR_NODRIVER */
-NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) { return 0; }
-NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078; }
-NATIVE_ORD(dsound, DirectSoundCaptureEnumerateA, 7, 2) { return 0; }
-NATIVE_ORD(dsound, GetDeviceID, 9, 2) { return 0x80004005; }
+/* ---------------- winmm (waveOut has no device; DirectSound is in dsound.c) ---------------- */
 NATIVE(winmm, timeGetTime, 0) { struct timespec t; clock_gettime(CLOCK_UPTIME_RAW, &t); return (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
 NATIVE(winmm, timeBeginPeriod, 1) { return 0; }
 NATIVE(winmm, timeEndPeriod, 1) { return 0; }

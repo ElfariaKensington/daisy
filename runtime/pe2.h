@@ -65,6 +65,7 @@ char    *lo_strdup(const char *s);
 /* loader */
 void     pe2_init(int argc, char **argv);
 uint32_t pe2_load_library(const char *name);     /* HMODULE or 0 */
+int      pe2_free_library(uint32_t hmod);
 uint32_t pe2_get_proc(uint32_t hmod, const char *name, uint32_t ordinal);
 uint32_t pe2_module_by_name(const char *name);
 const char *pe2_module_name(uint32_t hmod);

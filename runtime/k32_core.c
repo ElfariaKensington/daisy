@@ -180,6 +180,7 @@ static void wake(void) { pthread_cond_broadcast(&g_wc); }
 NATIVE(kernel32, CreateEventA, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
 NATIVE(kernel32, CreateEventW, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
 NATIVE(kernel32, SetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
+uint64_t pe2_set_event_native(uint32_t h) { uint32_t a[1] = {h}; return n_kernel32_SetEvent(a); }
 NATIVE(kernel32, ResetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 0; pthread_mutex_unlock(&g_wl); return 1; }
 NATIVE(kernel32, PulseEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
 NATIVE(kernel32, CreateSemaphoreA, 4) { wobj *o = calloc(1, sizeof *o); o->count = a[1]; o->max = a[2]; set_last_error(0); return h_new(H_SEM, o); }
@@ -426,7 +427,7 @@ NATIVE(kernel32, LoadLibraryA, 1) {
 }
 NATIVE(kernel32, LoadLibraryExA, 3) { uint32_t h = pe2_load_library(P(a[0])); if (!h) { fprintf(stderr, "pe2: LoadLibraryEx(%s) failed\n", (char *)P(a[0])); set_last_error(126); } return h; }
 NATIVE(kernel32, LoadLibraryW, 1) { char *n = w2u(P(a[0])); uint32_t h = pe2_load_library(n); if (!h) fprintf(stderr, "pe2: LoadLibraryW(%s) failed\n", n); free(n); return h; }
-NATIVE(kernel32, FreeLibrary, 1) { return 1; }
+NATIVE(kernel32, FreeLibrary, 1) { return pe2_free_library(a[0]); }
 NATIVE(kernel32, DisableThreadLibraryCalls, 1) { return 1; }
 NATIVE(kernel32, GetProcAddress, 2) {
     uint32_t r = a[1] >> 16 ? pe2_get_proc(a[0], P(a[1]), 0) : pe2_get_proc(a[0], 0, a[1]);

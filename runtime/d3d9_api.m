@@ -16,10 +16,12 @@ static const char *D3D9_M[] = {"QueryInterface", "AddRef", "Release", "RegisterS
     "CheckDeviceFormat", "CheckDeviceMultiSampleType", "CheckDepthStencilMatch", "CheckDeviceFormatConversion",
     "GetDeviceCaps", "GetAdapterMonitor", "CreateDevice"};
 static uint32_t g_d3d_vt;
+uint32_t pe2_d3d9_obj;
 NATIVE(d3d9, Direct3DCreate9, 1) {
     if (!g_d3d_vt) g_d3d_vt = com_vtable("IDirect3D9", D3D9_M, 17);
     if (!MTLCreateSystemDefaultDevice()) { fprintf(stderr, "pe2: no Metal device\n"); return 0; }
-    return A32(com_new(g_d3d_vt, 16));
+    pe2_d3d9_obj = A32(com_new(g_d3d_vt, 16));
+    return pe2_d3d9_obj;
 }
 COM(IDirect3D9, QueryInterface, 3) { return 0x80004002; }
 COM(IDirect3D9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
@@ -28,7 +30,9 @@ COM(IDirect3D9, GetAdapterCount, 1) { return 1; }
 COM(IDirect3D9, GetAdapterIdentifier, 4) {
     uint8_t *id = P(a[3]); memset(id, 0, 1100);
     strcpy((char *)id, "nv4_disp.dll"); strcpy((char *)id + 512, "NVIDIA GeForce 7800 GTX"); strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
-    uint32_t *v = (uint32_t *)(id + 1056); v[0] = 0x0001000a | (0 << 16); v[1] = 0x00060008;   /* driver 6.14.10.8xxx */
+    /* DriverVersion 6.14.10.8198 (ForceWare 81.98): LowPart = 10 << 16 | 8198, HighPart = 6 << 16 | 14.
+       The demo asks for at least the 77.30 driver it shipped with and shows an "update your driver" box below that. */
+    uint32_t *v = (uint32_t *)(id + 1056); v[0] = (10u << 16) | 8198; v[1] = (6u << 16) | 14;
     v[2] = 0x10de; v[3] = 0x0091; v[4] = 0; v[5] = 0xa1;
     return D3D_OK;
 }

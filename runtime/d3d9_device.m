@@ -346,7 +346,8 @@ COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[1] ? --o[1] 
 COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return D3D_OK; }
 COM(IDirect3DDevice9, GetAvailableTextureMem, 1) { return 256u << 20; }
 COM(IDirect3DDevice9, EvictManagedResources, 1) { return D3D_OK; }
-COM(IDirect3DDevice9, GetDirect3D, 2) { *(uint32_t *)P(a[1]) = 0; return D3DERR_INVALIDCALL; }
+extern uint32_t pe2_d3d9_obj;
+COM(IDirect3DDevice9, GetDirect3D, 2) { *(uint32_t *)P(a[1]) = pe2_d3d9_obj; if (pe2_d3d9_obj) ((uint32_t *)P(pe2_d3d9_obj))[1]++; return pe2_d3d9_obj ? D3D_OK : D3DERR_INVALIDCALL; }
 COM(IDirect3DDevice9, GetDeviceCaps, 2) { pe2_d3d_caps(P(a[1])); return D3D_OK; }
 COM(IDirect3DDevice9, GetDisplayMode, 3) { DEV; uint32_t *m = P(a[2]); m[0] = d->pp[0]; m[1] = d->pp[1]; m[2] = 60; m[3] = 22; return D3D_OK; }
 COM(IDirect3DDevice9, GetCreationParameters, 2) { DEV; uint32_t *c = P(a[1]); c[0] = 0; c[1] = 1; c[2] = d->hwnd; c[3] = 0x40; return D3D_OK; }
@@ -413,6 +414,7 @@ static void dump_frame(device *d, uint64_t n) {
     fprintf(stderr, "d3d: wrote %s\n", path);
 }
 static uint64_t g_total_frames;
+uint64_t pe2_frame_no(void) { return g_total_frames; }
 static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
@@ -441,7 +443,8 @@ static uint32_t present(device *d) {
         double now = CACurrentMediaTime();
         if (!g_t0) g_t0 = now;
         if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); g_frames = 0; d->draws = 0; g_t0 = now; }
-        extern void pe2_pump_events(void);
+        extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
+        pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();
     }
     return D3D_OK;

@@ -119,7 +119,7 @@ static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, i
     err[0] = 0;
     char *psrc = ps ? shader_to_msl(ps->code, ps->ncode, &k->pk, 0, err, sizeof err) : ff_ps_msl(&k->ff);
     if (err[0]) fprintf(stderr, "d3d: ps %u: %s\n", ps ? ps->sh_id : 0, err);
-    if (getenv("PE2_DUMP_MSL")) fprintf(stderr, "==== VS %u\n%s\n==== PS %u\n%s\n", vs ? vs->sh_id : 0, vsrc, ps ? ps->sh_id : 0, psrc);
+    if (getenv("PE2_DUMP_MSL") && (vs ? vs->sh_id : 0) == (uint32_t)atoi(getenv("PE2_DUMP_MSL"))) fprintf(stderr, "==== VS %u\n%s\n==== PS %u\n%s\n", vs ? vs->sh_id : 0, vsrc, ps ? ps->sh_id : 0, psrc);
     id<MTLLibrary> vl = vsrc ? library(d, vsrc) : nil, pl = psrc ? library(d, psrc) : nil;
     free(vsrc); free(psrc);
     if (!vl || !pl) { d->pipes[key] = [NSNull null]; return nil; }
@@ -261,6 +261,8 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
     (void)min_index; (void)num_verts;
     if (!count || prim < 1 || prim > 6) return D3D_OK;
+    extern uint64_t pe2_frame_no(void);
+    static long drawlog = -2; if (drawlog == -2) drawlog = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
     make_dummies(d);
     dstate *s = &d->s;
     /* vertex layout */
@@ -369,14 +371,18 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         dv.pixofs[0] = 1.0f / vw; dv.pixofs[1] = -1.0f / vh;
         argb(rs[34], dv.fogcolor);
         dv.fogparams[0] = f_of(rs[36]); dv.fogparams[1] = f_of(rs[37]); dv.fogparams[2] = f_of(rs[38]);
-        if (rs[28]) {
+        static int nofog = -1; if (nofog < 0) nofog = getenv("PE2_NOFOG") != 0;
+        if (rs[28] && drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) fprintf(stderr, "fog: table %u vertex %u start %g end %g density %g color %#x range %u proj33 %g\n", rs[35], rs[140], f_of(rs[36]), f_of(rs[37]), f_of(rs[38]), rs[34], rs[48], s->xf[3][15]);
+        if (rs[28] && !nofog) {
             uint32_t tm = rs[35], vm = rs[140];
             if (tm) dv.fogparams[3] = tm == 3 ? 2 : tm == 1 ? 3 : 4;
             else if (vs && (!ps || ps->info.major < 3)) dv.fogparams[3] = 1;
             else if (vm) dv.fogparams[3] = vm == 3 ? 2 : vm == 1 ? 3 : 4;
             else dv.fogparams[3] = 1;
         }
-        dv.alphatest[0] = rs[15] ? (float)rs[25] : 8.0f; dv.alphatest[1] = (rs[24] & 0xff) / 255.0f; dv.alphatest[2] = rs[194] ? 1.0f : 0.0f;
+        static int noat = -1; if (noat < 0) noat = getenv("PE2_NOATEST") != 0;
+        dv.alphatest[0] = rs[15] && !noat ? (float)rs[25] : 8.0f;
+        if (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog && rs[15]) fprintf(stderr, "atest: func %u ref %u\n", rs[25], rs[24]); dv.alphatest[1] = (rs[24] & 0xff) / 255.0f; dv.alphatest[2] = rs[194] ? 1.0f : 0.0f;
         memcpy(dv.clip, s->clip, sizeof dv.clip);
         dv.misc[0] = rs[152] & 0x3f;
         for (int i = 0; i < 16; i++) if (s->samp[i][11]) dv.misc[1] |= 1u << i;
@@ -449,6 +455,15 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             }
         }
         d->draws++;
+        if (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) {
+            fprintf(stderr, "draw %llu: vs %u ps %u(%d.%d) prim %u n %u idx %d up %d | rt0 %ux%u fmt %#x ds %s | blend %u %u/%u zen %u zw %u zf %u cull %u at %u/%u fog %u | vp %u,%u %ux%u | tex",
+                    d->draws, k.vs, k.ps, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, prim, count, indexed, up_vb != 0,
+                    d->rt[0]->w, d->rt[0]->h, d->rt[0]->fmt, dsr ? "yes" : "no", rs[27], rs[19], rs[20], rs[7], rs[14], rs[23], rs[22], rs[15], rs[24], rs[28],
+                    vx, vy, vw, vh);
+            for (int i = 0; i < 8; i++) { res *t = R(s->tex[i]); if (t) fprintf(stderr, " %d:%ux%u/%#x%s", i, t->w, t->h, t->fmt, t->fi->depth ? "D" : ""); }
+            if (!ps) fprintf(stderr, " | ff c0 %u/%u/%u a0 %u", s->tss[0][1], s->tss[0][2], s->tss[0][3], s->tss[0][4]);
+            fprintf(stderr, " | vsc0 %.3g %.3g %.3g %.3g\n", s->vsf[0][0], s->vsf[0][1], s->vsf[0][2], s->vsf[0][3]);
+        }
         MTLPrimitiveType mp = mprim(prim);
         if (prim == 6) {
             /* triangle fans become lists */

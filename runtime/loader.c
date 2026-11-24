@@ -31,6 +31,10 @@ static const char *g_gamedir_host;
 typedef struct {
     char name[64]; uint32_t base, size, entry_rva, is_dll, tls_index, has_tls;
     uint32_t tls_start, tls_end, tls_zero;
+    /* LoadLibrary/FreeLibrary: refs counts loads; when it reaches 0 the DLL is detached, and a later load restores
+       the image from `pristine` (data as it was right after imports were bound) and runs DllMain again, as Windows
+       does with a fresh mapping. Modules bound as static imports keep a reference and are never unloaded. */
+    uint32_t refs, attached; uint8_t *pristine;
 } module;
 static module g_mods[64]; static uint32_t g_nmods;
 static uint32_t g_tls_count;
@@ -44,8 +48,16 @@ static void fatal(const char *fmt, const char *a) { fprintf(stderr, "pe2: "); fp
 
 static int g_tracenat = -1;
 uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
-    if (g_tracenat < 0) g_tracenat = getenv("PE2_TRACE_NAT") != 0;
+    /* PE2_TRACE_NAT=name1,name2: log only natives whose name contains one of them (a full trace of a running
+       game writes gigabytes in minutes) */
+    static char filt[16][48]; static int nf;
+    if (g_tracenat < 0) {
+        const char *e = getenv("PE2_TRACE_NAT"); g_tracenat = e != 0;
+        while (e && *e && nf < 16) { const char *c = strchr(e, ','); size_t n = c ? (size_t)(c - e) : strlen(e); snprintf(filt[nf++], 48, "%.*s", (int)n, e); e = c ? c + 1 : 0; }
+    }
     if (!g_tracenat) return g_nat[idx].fn(args);
+    int hit = 0; for (int i = 0; i < nf && !hit; i++) hit = strstr(g_nat[idx].name, filt[i]) != 0;
+    if (!hit) return g_nat[idx].fn(args);
     uint64_t r = g_nat[idx].fn(args);
     fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
     return r;
@@ -156,11 +168,21 @@ uint32_t pe2_native_addr(const char *dll, const char *name) {
 static void tls_for_thread(uint8_t *teb);
 static uint32_t load_module(const char *name);
 
+static void dll_attach(module *m);
 uint32_t pe2_load_library(const char *name) {
     char tmp[80]; snprintf(tmp, sizeof tmp, "%s", base_name(name));
     if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
     if (!strcasecmp(tmp, "msvcrt.dll")) snprintf(tmp, sizeof tmp, "msvcr71.dll");
     uint32_t h = pe2_module_by_name(tmp);
+    module *m = h ? mod_by_base(h) : 0;
+    if (m) {
+        if (!m->refs && m->pristine) {                    /* reload after a full FreeLibrary */
+            memcpy(P(m->base), m->pristine, m->size);
+            if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: reloading %s\n", m->name);
+            m->refs = 1; dll_attach(m);
+        } else m->refs++;
+        return h;
+    }
     if (h) return h;
     if (!find_reg(tmp)) return 0;
     return load_module(tmp);
@@ -223,6 +245,7 @@ static uint32_t load_module(const char *name) {
         uint32_t oft = rd32(img + d), ft = rd32(img + d + 16);
         uint32_t h = find_reg(dll) ? pe2_load_library(dll) : 0;
         if (!strcasecmp(dll, "msvcrt.dll") && !h) h = pe2_load_library("msvcr71.dll");
+        if (h) { module *dm = mod_by_base(h); if (dm) dm->refs += 1000000; }   /* static imports are never unloaded */
         for (uint32_t k = 0;; k++) {
             uint32_t e = rd32(img + (oft ? oft : ft) + 4 * k);
             if (!e) break;
@@ -240,15 +263,31 @@ static uint32_t load_module(const char *name) {
         uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
         tls_for_thread(pe2_teb);
     }
-    if (m->is_dll && m->entry_rva) {
-        uint32_t args[3] = {base, 1 /* DLL_PROCESS_ATTACH */, 0};
-        uint32_t ok = (uint32_t)pe2_callback(base + m->entry_rva, args, 3);
-        if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
-    }
+    m->refs = 1;
+    if (m->is_dll) { m->pristine = malloc(m->size); memcpy(m->pristine, img, m->size); }
+    dll_attach(m);
     if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: loaded %s at %#x\n", m->name, base);
     return base;
 }
 
+static void dll_attach(module *m) {
+    if (!m->is_dll || !m->entry_rva) return;
+    uint32_t args[3] = {m->base, 1 /* DLL_PROCESS_ATTACH */, 0};
+    uint32_t ok = (uint32_t)pe2_callback(m->base + m->entry_rva, args, 3);
+    if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
+    m->attached = 1;
+}
+/* FreeLibrary: the last reference detaches the DLL */
+int pe2_free_library(uint32_t h) {
+    module *m = mod_by_base(h);
+    if (!m) return 1;
+    if (m->refs && --m->refs == 0 && m->is_dll && m->attached) {
+        if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: unloading %s\n", m->name);
+        if (m->entry_rva) { uint32_t args[3] = {m->base, 0 /* DLL_PROCESS_DETACH */, 0}; pe2_callback(m->base + m->entry_rva, args, 3); }
+        m->attached = 0;
+    }
+    return 1;
+}
 static void tls_for_thread(uint8_t *teb) {
     uint32_t *arr = P(rd32(teb + TEB_TLSPTR));
     for (uint32_t i = 0; i < g_nmods; i++) {
@@ -326,8 +365,17 @@ uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     return pe2_call_game(neu, args, n, sp, (uint64_t)(uintptr_t)g_table, (uint64_t)(uintptr_t)pe2_teb);
 }
 
+static uint64_t g_text_lo, g_text_hi;
 static void crash(int sig, siginfo_t *si, void *uc_) {
     _STRUCT_X86_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
+    /* An indirect jump whose target is already rewritten code (a return address the program fetched and jumped to:
+       `pop ecx ... jmp ecx`) looks up 0 in the table and lands at 0. It is a valid target: map it to itself and resume
+       there. The call (if any) has already pushed its return address. */
+    if (sig == SIGSEGV && s->__rip == 0 && s->__r10 >= g_text_lo && s->__r10 < g_text_hi) {
+        g_table[(uint32_t)s->__r10] = (uint32_t)s->__r10;
+        s->__rip = s->__r10;
+        return;
+    }
     fprintf(stderr, "pe2: signal %d rip=%#llx addr=%p r10=%#llx esp=%#llx ebp=%#llx eax=%#llx ecx=%#llx edx=%#llx\n",
             sig, s->__rip, si->si_addr, s->__r10, s->__rsp, s->__rbp, s->__rax, s->__rcx, s->__rdx);
     if (s->__rsp < 0x100000000ull) {
@@ -368,6 +416,7 @@ void pe2_init(int argc, char **argv) {
     for (uint32_t i = 0; i < g_nnat; i++) { make_stub(native_stub(i), i, pe2_bridge); pe2_argbytes[i] = g_nat[i].argbytes; }
     mprotect(P(PE2_STUBS), PE2_STUBS_SZ, PROT_READ | PROT_EXEC);
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
+    { unsigned long tsz = 0; uint8_t *t = getsectiondata(&_mh_execute_header, "__TEXT", "__text", &tsz); g_text_lo = (uint64_t)(uintptr_t)t; g_text_hi = g_text_lo + tsz; }
     g_peb = pages_alloc(0x1000);
     pe2_teb = pe2_new_teb(8u << 20);
     const char *root = getenv("PE2_ROOT");

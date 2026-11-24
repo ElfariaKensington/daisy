@@ -271,8 +271,12 @@ NATIVE(user32, ScreenToClient, 2) {
     NSRect c = [w->win contentRectForFrameRect:w->win.frame], s = NSScreen.mainScreen.frame;
     p[0] -= c.origin.x; p[1] -= s.size.height - (c.origin.y + c.size.height); return 1;
 }
+static uint64_t n_user32_ClientToScreen(uint32_t *a);
+int pe2_autoclick_pos(int32_t *x, int32_t *y);
 NATIVE(user32, GetCursorPos, 1) {
-    int32_t *p = P(a[0]); NSPoint m = NSEvent.mouseLocation; NSRect s = NSScreen.mainScreen.frame;
+    int32_t *p = P(a[0]);
+    if (pe2_autoclick_pos(&p[0], &p[1])) { uint32_t b[2] = {focus_hwnd(), a[0]}; n_user32_ClientToScreen(b); return 1; }
+    NSPoint m = NSEvent.mouseLocation; NSRect s = NSScreen.mainScreen.frame;
     p[0] = m.x; p[1] = s.size.height - m.y; return 1;
 }
 NATIVE(user32, SetCursorPos, 2) { CGWarpMouseCursorPosition(CGPointMake((int32_t)a[0], (int32_t)a[1])); return 1; }
@@ -404,3 +408,24 @@ NATIVE(user32, ClipCursor, 1) { return 1; }
 NATIVE(user32, SetCapture, 1) { return 0; }
 NATIVE(user32, ReleaseCapture, 0) { return 1; }
 NATIVE(user32, MonitorFromWindow, 2) { return 0x00050000; }
+
+/* Test input: PE2_AUTOCLICK="x,y,frame;x,y,frame..." clicks client point (x,y) at that frame. The cursor is driven
+   both ways a game may read it: window messages / GetCursorPos, and DirectInput deltas (pushed to the top-left corner
+   first, then across to the point), so menus with their own software cursor follow too. */
+static int g_ac_x = -1, g_ac_y = -1;
+void pe2_autoclick_frame(uint64_t f) {
+    static int parsed; static struct { int x, y; uint64_t at; } ev[32]; static int nev;
+    if (!parsed) {
+        parsed = 1; const char *s = getenv("PE2_AUTOCLICK");
+        while (s && *s && nev < 32) { if (sscanf(s, "%d,%d,%llu", &ev[nev].x, &ev[nev].y, &ev[nev].at) == 3) nev++; s = strchr(s, ';'); if (s) s++; }
+    }
+    uint32_t h = focus_hwnd();
+    for (int i = 0; i < nev; i++) {
+        int64_t d = (int64_t)f - (int64_t)ev[i].at;
+        if (d == 0) { pe2_mouse_dx -= 4000; pe2_mouse_dy -= 4000; }
+        if (d == 3) { pe2_mouse_dx += ev[i].x; pe2_mouse_dy += ev[i].y; g_ac_x = ev[i].x; g_ac_y = ev[i].y; post(h, 0x200, 0, (uint16_t)ev[i].x | (uint32_t)(uint16_t)ev[i].y << 16); }
+        if (d == 8) { pe2_mouse_btn[0] = 0x80; pe2_vk[1] = 0x80; post(h, 0x201, 1, (uint16_t)ev[i].x | (uint32_t)(uint16_t)ev[i].y << 16); fprintf(stderr, "pe2: autoclick (%d,%d) at frame %llu\n", ev[i].x, ev[i].y, f); }
+        if (d == 12) { pe2_mouse_btn[0] = 0; pe2_vk[1] = 0; post(h, 0x202, 0, (uint16_t)ev[i].x | (uint32_t)(uint16_t)ev[i].y << 16); }
+    }
+}
+int pe2_autoclick_pos(int32_t *x, int32_t *y) { if (g_ac_x < 0) return 0; *x = g_ac_x; *y = g_ac_y; return 1; }

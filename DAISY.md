@@ -1,0 +1,82 @@
+# DAISY map (2026-11-24)
+
+Goal: a Mac app. The user points it at a Windows program they legally own; DAISY reads it, rewrites it and builds a
+native .app on their own machine. Nothing of the program is ever redistributed.
+Out of scope: kernel anti-cheat, defeating copy protection or licence checks, guaranteed online play.
+
+Status words: PROVEN (ran) / OPEN (known gap) / TODO (not started).
+"Auto" = the code handles it for a new program unchanged. "By hand" = a person did it for BF2.
+
+## 1. What was done for Battlefield 2 (demo, 32-bit, D3D9, 2005)
+First commit 11-23 20:32, 3D world 11-24 ~02:00, playable bundle 03:24: about 7 hours.
+
+| # | Step | Tool / file | How |
+|---|---|---|---|
+| 1 | Get files out of the installer (InstallShield overlay -> cab, DirectX cabs for d3dx9) | tools/isx_stream.py, unshield, install_layout.py | By hand |
+| 2 | Check the exe: bits, sections, relocations, packed or not | tools/pe_info.py, pe_imports.py | Auto, verdict by hand |
+| 3 | Find every module needed + every OS function (client: 12 binaries + d3dx9_25, 561 functions) | tools/closure.py, osimports.py | Auto; LoadLibrary DLLs added by hand (final list: 16 modules) |
+| 4 | Census of instruction types (1.51M in BF2.exe; x87 is the hard part) | tools/mn_census.py | Auto |
+| 5 | Find all code: entries, relocation targets, candidates judged on their own bodies, repeated to a fixed point | pe2mac/rewrite.py | Auto |
+| 6 | Rewrite x86-32 to x86-64 ahead of time; ~95% of instructions emitted unchanged | pe2mac/rewrite.py | Auto |
+| 7 | Assemble + link all modules and the runtime into one Mach-O, cached per module (~90 s cold) | tools/build.py (clang, lld) | Auto; module list by hand |
+| 8 | Map images below 4 GB, imports, DllMain, FreeLibrary reload | runtime/loader.c, lowheap.c, glue.s | Auto |
+| 9 | Windows functions on native macOS | k32_*.c, user32.m, win_misc.c, support.c, com.c, client_misc.c | Reusable; missing ones added per program |
+| 10 | Direct3D 9 on Metal, shaders 1-3 + fixed function -> MSL | runtime/d3d9_* | Reusable |
+| 11 | Sound on Core Audio, input on Cocoa | dsound.c, client_misc.c, input.h | Reusable |
+| 12 | Harvest shaders, compile to one metallib (749; none of those built at run time) | build_shaderlib.py, shtool.c | Needs one run of the game first |
+| 13 | Bundle and sign the .app | tools/mkapp.sh | Auto; game data sits beside the app, not inside |
+| 14 | Test: frames from the back buffer, synthetic clicks, input log, crash addresses -> original addresses | PE2_SHOT_*, PE2_AUTOCLICK*, PE2_INPUTLOG, PE2_TRACE* | By hand |
+
+Milestone order that worked: one small DLL checked against a known answer (zlib, 48/48) -> the headless server ->
+client to CreateDevice -> first frame -> sound -> precompiled shaders -> 3D world -> fullscreen and mouse.
+
+### What cost the time (general lessons, check these first next time)
+- Looked like networking, was rendering: nested BeginStateBlock accepted when D3D9 refuses it, so a screen was invisible.
+- A wrong stdcall argument count corrupts the stack silently. Generate counts, never type them.
+- Code discovery too strict drops real code (18k starts down to 10 dropped after fixes).
+- Same import ordinal, different function per DLL (wsock32 against ws2_32).
+- Screen points against the game's display mode: test input through real NSEvents, never past them.
+- Vertex inputs need fixed slots and a (0,0,0,1) default; a missing slot drew black.
+
+### BF2 left open
+JOIN GAME click on the briefing page not proven with synthetic clicks; list text invisible; one ps1.x instruction
+(texm3x2tex); fixed-function shaders still built at run time; online needs a dead service.
+
+## 2. What is still tied to BF2 or to our machines
+| Item | Where | Fix |
+|---|---|---|
+| "C:\BF2" and the /BF2 folder | loader.c, k32_files.c, win_misc.c | Read from a per-program manifest |
+| Window title and exe name fallbacks | user32.m, win_misc.c | Manifest |
+| Module list typed by hand | tools/daisy.sh | Closure + scan for DLL names + learn from a trace run |
+| Installer unpacking | isx_stream.py | Ask for an installed folder first; add installer readers later |
+| clang, lld, python, capstone | build.py, rewrite.py | Ship an assembler + linker in the app, or emit Mach-O directly |
+| Metal compiler (Xcode only) | build_shaderlib.py | On user Macs: newLibraryWithSource + MTLBinaryArchive cached on disk |
+| Intel only | rewrite.py | arm64 back end; Apple Silicon is most Macs |
+| Data beside the app | mkapp.sh | Container folder per program |
+
+## 3. The DAISY app pipeline
+Pick folder -> Inspect -> Verdict -> Rewrite -> Graphics -> Bundle -> Run -> Learn
+- Inspect: 32/64-bit, graphics API, imports, packer, .NET/JIT. Verdict: will run / missing N functions (named) / refused, why.
+- Rewrite is hash-keyed per module, so an update only rebuilds what changed.
+- Learn: modules, code entries and shaders seen at run time go back into the next build.
+- One manifest per program holds everything program-specific; the runtime holds none. Every new program must add
+  to the general runtime, never a per-program hack.
+
+## 4. What carries over to a 64-bit program
+Carries: loader design, file/registry/thread/sync/socket code, window and input, sound, bundling, test tools.
+New work:
+1. PE32+ reader. Easier discovery: .pdata lists nearly every non-leaf function.
+2. Pointers are 64-bit, so structs and handles in the runtime need 64-bit layouts. Biggest porting cost.
+3. Win64 calls: clang ms_abi covers the boundary.
+4. Thread block is gs:, which macOS uses itself, and r8-r15 are no longer free. Those accesses must be rewritten.
+5. C++/SEH exceptions unwound from .pdata instead of the fs: chain.
+6. D3D11 + DXGI on Metal, shader models 4-5 (DXBC), compute. Largest new piece; D3D12/DXIL comes after.
+7. XAudio2/WASAPI, XInput, raw input, Media Foundation.
+8. Programs that make code at run time need a run-time rewriter (required for browsers: V8).
+
+## 5. Order of targets
+1. Remove section 2's BF2 ties (manifest), so BF2 builds from one command given only its folder.
+2. 64-bit base: one small 64-bit DLL checked against a known answer, then a console program, then a D3D11 sample.
+3. The next game (the user to confirm which). Census first, no building.
+4. Pro apps: first ones with no licence service; then COM, OLE, GDI text, printing, .NET.
+5. Browsers last: run-time rewriter, sandbox and multi-process.

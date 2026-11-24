@@ -198,6 +198,7 @@ C(sscanf, int, const char *s, const char *f, ...) { mva a; __builtin_ms_va_start
         g[k++] = f[i]; if (f[i] != '%') continue;
         i++; int star = 0; while (f[i] == '*' || isdigit((uint8_t)f[i])) { star |= f[i] == '*'; if (k < 500) g[k++] = f[i]; i++; }
         if (f[i] == 'l' && f[i + 1] && strchr("diuxXon", f[i + 1])) i++;
+        if (f[i] == 'S' || f[i] == 'C' || ((f[i] == 'l' || f[i] == 'w') && f[i + 1] && strchr("sc[", f[i + 1]))) { fprintf(stderr, "w64: sscanf wide string not handled\n"); abort(); }   /* 2-byte on Windows, 4-byte here */
         if (!f[i]) break;
         ns += f[i] != '%' && !star; if (k < 500) g[k++] = f[i];
     }

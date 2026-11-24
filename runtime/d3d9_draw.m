@@ -99,11 +99,12 @@ static MTLBlendOperation bop(uint32_t o) {
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
 static id<MTLLibrary> g_aot; static int g_aot_tried;
 static void load_library(device *d) {
-    if (g_aot_tried || !d) return;
+    if (g_aot_tried) return;
     g_aot_tried = 1;
     NSString *p = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
     NSError *e = nil;
-    if (p) g_aot = [d->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
+    id<MTLDevice> dev = d ? d->dev : MTLCreateSystemDefaultDevice();
+    if (p) g_aot = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
     fprintf(stderr, "d3d: shader library %s (%lu functions)\n", g_aot ? "loaded" : "NOT FOUND", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
 }
 static void learn(const char *name, uint32_t kind, const shader_key *k, const vlink *l, const ff_key *f, const uint32_t *code, uint32_t n) {

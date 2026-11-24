@@ -123,4 +123,13 @@ compress/uncompress 36/36 against macOS zlib; control (gs rewrite off) crashes.
 - d3dcompiler_47.dll (9,962 functions) runs: 13 of 14 sample shaders compiled; ps_flow was refused for a mistake in our
   sample source (its switch falls through), not a DAISY fault. Bad-source control fires. tests/d3d11/compile.sh
 - Data tables inside code sections are handled: gs forms count only in listed functions or as the exact encoding.
-Left from BF2: fixed-function shaders are still generated at run time (breaks the RULE above).
+
+## 9. Purity audit (2026-11-24)
+`tools/pure.sh <app>` must print ok for every built app: no shader converter, no run-time Metal compiler, no foreign layer,
+only Apple's own libraries linked. Control: the build before this audit fails it (3 hits).
+- Was wrong, removed: the BF2 app could convert and compile shaders while running. That code is now in the build tool only
+  (DAISY_BUILDER). BF2 run to the level briefing: 750 shaders from the library, 0 missing, 0 recipes; control without the
+  library reports missing shaders. Levels and states not visited may still lack a shader: they are reported, not converted.
+- Removed: 64-bit code stubs written at run time (now part of the binary).
+- OPEN, 32-bit only: an address map used by indirect calls (old address -> new address), and small import jump stubs written
+  at load. 64-bit programs have neither: their code pointers are direct.

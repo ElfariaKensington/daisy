@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""inno.py <setup.exe> <folder>: unpack an Inno Setup installer (5.2.5 to 6.4) the user owns. Every file is checked against the installer's
+"""inno.py <setup.exe> <folder>: unpack an Inno Setup installer (5.2.5 to 6.7) the user owns. Every file is checked against the installer's
 own SHA-1/SHA-256. Password-encrypted installers are refused."""
 import bz2, hashlib, lzma, os, struct, sys, zlib
 def die(s): sys.exit('Inno Setup: ' + s)
@@ -9,11 +9,11 @@ def raw_lzma(d, two, size=None):
     else:
         b, dic = struct.unpack_from('<BI', d); f = [{'id': lzma.FILTER_LZMA1, 'dict_size': max(dic, 4096), 'lc': b % 9, 'lp': b // 9 % 5, 'pb': b // 45}]; d = d[5:]
     o = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=f); r = o.decompress(d, -1 if size is None else size); return r
-def block(b, o):
-    """one header block: checksum, stored size, compressed flag, then 4096-byte pieces each with a checksum"""
-    crc, n, c = struct.unpack_from('<IIB', b, o)
-    if zlib.crc32(b[o + 4:o + 9]) != crc: die('header checksum')
-    o += 9; e = o + n; d = bytearray()
+def block(b, o, big=False):
+    """one header block: checksum, stored size (64-bit from 6.7), compressed flag, then 4096-byte pieces each with a checksum"""
+    crc, n, c = struct.unpack_from('<IQB' if big else '<IIB', b, o); hl = 13 if big else 9
+    if zlib.crc32(b[o + 4:o + hl]) != crc: die('header checksum')
+    o += hl; e = o + n; d = bytearray()
     while o < e:
         k = min(4096, e - o - 4); p = b[o + 4:o + 4 + k]
         if zlib.crc32(p) != struct.unpack_from('<I', b, o)[0]: die('header piece checksum')
@@ -33,20 +33,28 @@ def unx86(d, new):
 def main(src, out):
     b = open(src, 'rb').read(); m = b.find(b'rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a')
     if m < 0: die('no loader table (an older or different installer)')
-    rev, total, xo, xu, xc, ho, do = struct.unpack_from('<7I', b, m + 12)
-    if rev != 1: die(f'loader table revision {rev} is not known')
+    rev = struct.unpack_from('<I', b, m + 12)[0]
+    if rev == 1: total, xo, xu, xc, ho, do = struct.unpack_from('<6I', b, m + 16)
+    elif rev == 2: total, xo, xu, xc, ho, do = struct.unpack_from('<qqIiqq', b, m + 16)   # 6.5 and later: 64-bit offsets
+    else: die(f'loader table revision {rev} is not known')
     vs = b[ho:ho + 64].rstrip(b'\0').decode('latin-1'); import re
     v = re.match(r'Inno Setup Setup Data \((\d+)\.(\d+)\.(\d+)', vs)
     if not v: die('header not found: ' + vs[:40])
     ver = tuple(map(int, v.groups())); uni = '(u)' in vs or ver >= (6, 3, 0)
-    if not (5, 2, 5) <= ver < (6, 5, 0): die('version %d.%d.%d is not handled' % ver)
-    h1, o = block(b, ho + 64); h2, _ = block(b, o); enc = 'utf-16le' if uni else 'cp1252'; w = 2 if uni else 1
+    if not (5, 2, 5) <= ver < (6, 8, 0): die('version %d.%d.%d is not handled' % ver)
+    o = ho + 64; big = ver >= (6, 7, 0)
+    if ver >= (6, 5, 0):   # 6.5 and later: an encryption record first (checksum, use, salt, rounds, nonce, password test)
+        if zlib.crc32(b[o + 4:o + 53]) != struct.unpack_from('<I', b, o)[0]: die('encryption record checksum')
+        if b[o + 4]: die('this installer is encrypted with a password')
+        o += 53
+    h1, o = block(b, o, big); h2, _ = block(b, o, big); enc = 'utf-16le' if uni else 'cp1252'; w = 2 if uni else 1
     sha = 32 if ver >= (6, 4, 0) else 20; flagn = 2 if ver >= (5, 2, 5) else 1
     best = None   # the number of flag bytes depends on the version: the size that divides the table and gives sane entries
     for tail in (flagn, flagn + 1, 1):
-        z = 4 + 4 + 4 + 8 + 8 + 8 + sha + 8 + 8 + tail
+        so = 8 if ver >= (6, 5, 0) else 4; fo = 32 + so   # 6.5 and later: the chunk start is a 64-bit offset
+        z = 4 + 4 + so + 8 + 8 + 8 + sha + 8 + 8 + tail
         if len(h2) % z == 0 and len(h2):
-            ls = [struct.unpack_from('<IIIQQQ', h2, i) + (h2[i + 36:i + 36 + sha], int.from_bytes(h2[i + 36 + sha + 16:i + z], 'little')) for i in range(0, len(h2), z)]
+            ls = [struct.unpack_from('<IIqQQQ' if so == 8 else '<IIIQQQ', h2, i) + (h2[i + fo:i + fo + sha], int.from_bytes(h2[i + fo + sha + 16:i + z], 'little')) for i in range(0, len(h2), z)]
             if all(a[0] <= a[1] < 4096 and a[4] < 1 << 42 for a in ls): best = ls; break
     if not best: die('file table not understood')
     def st(o):
@@ -59,7 +67,8 @@ def main(src, out):
         try:
             dst, e = st(q - 4)
             if not re.match(r'^\{(app|tmp|commonappdata|userappdata|userdocs|commondocs|localappdata|code:[^}]*|cf|pf|sys|win|group|autopf)[^}]*\}\\.', dst) or any(ord(c) < 32 for c in dst): continue
-            for _ in range(8): _s, e = st(e)
+            for _ in range(13 if ver >= (6, 5, 0) else 8): _s, e = st(e)
+            if ver >= (6, 5, 0): e += 4 + struct.unpack_from('<I', h1, e)[0] + 33   # 6.5 verification: allowed keys (ANSI), SHA-256, kind
             loc = struct.unpack_from('<I', h1, e + 20)[0]
         except (ValueError, struct.error, UnicodeDecodeError): continue
         if loc < len(best): want.setdefault(loc, dst)

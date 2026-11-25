@@ -1,4 +1,10 @@
+// each stage has its own b0 through a root parameter visible to that stage alone; the domain stage's b0 scales the patch
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),CBV(b0,visibility=SHADER_VISIBILITY_VERTEX),SRV(t0),CBV(b0,visibility=SHADER_VISIBILITY_HULL),CBV(b0,visibility=SHADER_VISIBILITY_GEOMETRY),CBV(b0,visibility=SHADER_VISIBILITY_DOMAIN)"
+#ifdef DSB
+cbuffer E:register(b0){float2 dk;}; static float4x4 m; static float2 sz;
+#else
 cbuffer C:register(b0){float4x4 m;float2 sz;};
+#endif
 StructuredBuffer<float4> tint:register(t0);
 struct V{float3 p:POSITION;float4 c:COLOR0;float s:SIZE;};
 struct O{float4 p:SV_Position;float4 c:COLOR0;float s:SIZE;};
@@ -13,4 +19,8 @@ F pc(InputPatch<O,3> i){F f;f.e[0]=f.e[1]=f.e[2]=sz.x;f.n=sz.y;return f;}
 [domain("tri")][partitioning("fractional_odd")][outputtopology("triangle_cw")][outputcontrolpoints(3)][patchconstantfunc("pc")]
 H hs(InputPatch<O,3> i,uint k:SV_OutputControlPointID){H h;h.p=i[k].p;h.c=i[k].c;return h;}
 struct D{float4 p:SV_Position;float4 c:COLOR0;};
-[domain("tri")] D ds(F f,float3 b:SV_DomainLocation,const OutputPatch<H,3> i){D d;d.p=i[0].p*b.x+i[1].p*b.y+i[2].p*b.z;d.p.xy*=1+0.3*(b.x*b.y+b.y*b.z+b.z*b.x);d.c=i[0].c*b.x+i[1].c*b.y+i[2].c*b.z;return d;}
+[domain("tri")] D ds(F f,float3 b:SV_DomainLocation,const OutputPatch<H,3> i){D d;d.p=i[0].p*b.x+i[1].p*b.y+i[2].p*b.z;d.p.xy*=1+0.3*(b.x*b.y+b.y*b.z+b.z*b.x);d.c=i[0].c*b.x+i[1].c*b.y+i[2].c*b.z;
+#ifdef DSB
+d.p.xy*=dk.x;
+#endif
+return d;}

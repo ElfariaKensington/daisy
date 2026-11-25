@@ -60,6 +60,41 @@ def merge(v, g):
 D2D = os.environ.get('DAISY_DXBC2DXIL', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxbc2dxil'))
 SPACE = {'ps': 0, 'vs': 1, 'gs': 2, 'hs': 3, 'ds': 4, 'cs': 5}   # w64/d3d12.h d11sp: one register space per Direct3D 11 stage
 def parts(b): return [b[o:o + 4] for o in (int.from_bytes(b[32 + 4 * i:36 + 4 * i], 'little') for i in range(int.from_bytes(b[28:32], 'little')))]
+def rts(path):
+    """root signature bindings: [(visibility, class, space, first, count)], class 0 SRV, 1 UAV, 2 CBV, 3 sampler (the DXIL resource lists)"""
+    r = open(path, 'rb').read()
+    if r[:4] == b'DXBC':
+        for i in range(int.from_bytes(r[28:32], 'little')):
+            o = int.from_bytes(r[32 + 4 * i:36 + 4 * i], 'little')
+            if r[o:o + 4] == b'RTS0': r = r[o + 8:o + 8 + int.from_bytes(r[o + 4:o + 8], 'little')]; break
+    u = lambda o: int.from_bytes(r[o:o + 4], 'little'); ver, np_, po, ns, so = u(0), u(4), u(8), u(12), u(16); out = []
+    for i in range(np_):
+        ty, vis, off = u(po + 12 * i), u(po + 12 * i + 4), u(po + 12 * i + 8)
+        if ty == 0:
+            nr, ro = u(off), u(off + 4); st = 20 if ver == 1 else 24
+            for j in range(nr):
+                g = ro + st * j; n = u(g + 4); out.append((vis, [0, 1, 2, 3][u(g) & 3], u(g + 12), u(g + 8), 1 << 30 if n == 0xffffffff else n))
+        elif ty == 1: out.append((vis, 2, u(off + 4), u(off), 1))
+        elif ty in (2, 3, 4): out.append((vis, {2: 2, 3: 0, 4: 1}[ty], u(off + 4), u(off), 1))
+    for i in range(ns): g = so + 52 * i; out.append((u(g + 48), 3, u(g + 44), u(g + 40), 1))
+    return out
+def respace(s, fn):
+    """every resource record of a DXIL text gets the space fn(class, space, first, count) gives"""
+    M = md(s); r = re.search(r'^!dx\.resources = !\{!(\d+)\}', s, re.M); new = {}
+    if not r: return s
+    for c, x in enumerate(refs(M[int(r[1])])):
+        for y in (refs(M[x]) if x is not None else []):
+            if y is None: continue
+            m = re.search(r'!"[^"]*", i32 (\d+), i32 (\d+), i32 (-?\d+)', M[y])
+            if m: new[y] = fn(c, int(m[1]), int(m[2]), int(m[3]))
+    return re.sub(r'^!(\d+) = !\{(.*)\}\s*$', lambda z: f'!{z[1]} = !{{{re.sub(r"""(!"[^"]*", i32 )\d+""", lambda w: w[1] + str(new[int(z[1])]), z[2], count=1)}}}' if int(z[1]) in new else z[0], s, flags=re.M)
+def visfix(s, v, R):
+    """stages merged into one vertex shader: a resource this stage reaches only through a root parameter visible to this stage alone
+    moves to space + 100 * stage (tools/msc12/conv12.c moves the parameter the same way), so another stage's b0 is not taken for it"""
+    def fn(c, sp, lo, n):
+        hit = [e[0] for e in R if e[1] == c and e[2] == sp and e[3] <= lo and lo + max(n, 1) <= e[3] + e[4]]
+        return sp + 100 * v if v in hit and 0 not in hit else sp
+    return respace(s, fn) if s and R else s
 def dxbc11(d):
     """Shaders learned from a Direct3D 11 game are DXBC: converted to DXIL in place, each stage's registers moved to its own space,
     because the stages are merged into one shader and every stage has its own b0, t0 and s0."""
@@ -98,8 +133,8 @@ def main(d):
         mh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vx_{mh}_{rs}.req'
         L = open(p).read().split('\n'); vh, gh, hh, dh, cps = L[0].split()
         if os.path.exists(req) or (gh != '-' and os.path.exists(f'{d}/vs_{int(vh, 16) * 31 % 2**64 ^ int(gh, 16):016x}_{rs}.req')): continue
-        lay = [(a[0], *map(int, a[1:])) for a in (x.split() for x in L[1:]) if len(a) == 7]; T = lambda h: None if h == '-' else text(f'{d}/{h}.dxc')
-        try: r = stagemerge.merge(T(vh), lay, gs=T(gh), hs=T(hh), ds=T(dh), cps=int(cps))
+        lay = [(a[0], *map(int, a[1:])) for a in (x.split() for x in L[1:]) if len(a) == 7]; R = rts(f'{d}/{rs}.rts') if os.path.exists(f'{d}/{rs}.rts') else []; T = lambda h, v=0: None if h == '-' else visfix(text(f'{d}/{h}.dxc'), v, R)
+        try: r = stagemerge.merge(T(vh), lay, gs=T(gh, 4), hs=T(hh, 2), ds=T(dh, 3), cps=int(cps))
         except Exception as e: r = f'{type(e).__name__} {e}'
         if isinstance(r, str): print(f'merged stages {mh}: {r}'); bad += 1; continue
         with tempfile.TemporaryDirectory() as t:

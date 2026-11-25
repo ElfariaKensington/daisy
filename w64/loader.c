@@ -57,7 +57,11 @@ void *w64_export(const w64_mod *m, const char *name) {
     uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), *d = AT(m, nt[(24 + 112) / 4], uint32_t);
     if (!nt[(24 + 112) / 4]) return 0;
     uint32_t *fn = AT(m, d[7], uint32_t), *nm = AT(m, d[8], uint32_t); uint16_t *od = AT(m, d[9], uint16_t);
-    for (uint32_t i = 0; i < d[6]; i++) if (!strcmp(AT(m, nm[i], char), name)) return AT(m, fn[od[i]], void);
+    for (uint32_t i = 0; i < d[6]; i++) if (!strcmp(AT(m, nm[i], char), name)) {
+        uint32_t r = fn[od[i]], dr = nt[(24 + 112) / 4], dn = nt[(24 + 116) / 4]; if (r - dr >= dn) return AT(m, r, void);
+        char b[256]; snprintf(b, sizeof b, "%s", AT(m, r, char)); char *q = strrchr(b, '.'); if (!q) return 0; *q = 0; char d[270]; snprintf(d, sizeof d, "%s.dll", b);   /* the name lives in another library */
+        for (int k = 0; k < g_nmods; k++) if (g_mods[k] != m && !strcasecmp(g_mods[k]->name, d)) return w64_export(g_mods[k], q + 1);
+        return find_native(d, q + 1); }
     return 0;
 }
 /* a missing function stops with its name when it is called, never silently; the stubs are part of the binary (seh.s) */

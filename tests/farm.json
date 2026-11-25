@@ -82,7 +82,14 @@
  {
   "name": "heretic",
   "dir": "heretic",
-  "exe": "chocolate-heretic.exe", "copy": ["blasphemer/**/BLASPHEM.WAD","blasphemer/**/blasphem.wad"], "env": ["W64_ARGS=-iwad,blasphem.wad,-window"],
+  "exe": "chocolate-heretic.exe",
+  "copy": [
+   "blasphemer/**/BLASPHEM.WAD",
+   "blasphemer/**/blasphem.wad"
+  ],
+  "env": [
+   "W64_ARGS=-iwad,blasphem.wad,-window"
+  ],
   "gui": 1,
   "secs": 12
  },
@@ -102,7 +109,10 @@
  {
   "name": "nx",
   "dir": "nx",
-  "exe": "nx.exe", "copy": ["rnd/**/SDL2.dll"],
+  "exe": "nx.exe",
+  "copy": [
+   "rnd/**/SDL2.dll"
+  ],
   "gui": 1,
   "secs": 20
  },
@@ -116,7 +126,10 @@
  {
   "name": "openttd",
   "dir": "openttd",
-  "exe": "openttd.exe", "env": ["W64_ARGS=-v,win32"],
+  "exe": "openttd.exe",
+  "env": [
+   "W64_ARGS=-v,win32"
+  ],
   "gui": 1,
   "copy": [],
   "secs": 20
@@ -124,15 +137,83 @@
  {
   "name": "scummvm",
   "dir": "scummvm",
-  "exe": "scummvm.exe", "env": ["W64_ARGS=--gfx-mode=surfacesdl"],
+  "exe": "scummvm.exe",
+  "env": [
+   "W64_ARGS=--gfx-mode=surfacesdl"
+  ],
   "gui": 1,
   "secs": 25
  },
  {
   "name": "supertux",
   "dir": "supertux",
-  "exe": "supertux2.exe", "copy": ["supertux/SuperTux-portable/data"], "env": ["W64_ARGS=--renderer,sdl"],
+  "exe": "supertux2.exe",
+  "copy": [
+   "supertux/SuperTux-portable/data"
+  ],
+  "env": [
+   "W64_ARGS=--renderer,sdl"
+  ],
   "gui": 1,
   "secs": 25
+ },
+ {
+  "name": "ffmpeg",
+  "dir": "ffmpeg",
+  "exe": "ffmpeg.exe",
+  "cmds": [
+   "rm -f a.mp4 b.wav f.md5",
+   "@ -hide_banner -loglevel error -f lavfi -i testsrc=duration=2:size=640x360:rate=30 -f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -c:a aac -y a.mp4 </dev/null",
+   "@ -hide_banner -loglevel error -i a.mp4 -f framemd5 - </dev/null | tail -1",
+   "@ -hide_banner -i a.mp4 </dev/null"
+  ],
+  "expect": [
+   "Video: h264",
+   "Audio: aac",
+   "0:00:02"
+  ]
+ },
+ {
+  "name": "magick",
+  "dir": "magick",
+  "exe": "magick.exe",
+  "cmds": [
+   "rm -f o.png p.jpg",
+   "@ -size 400x300 gradient:red-blue -blur 0x3 -resize 200x o.png",
+   "@ o.png -quality 90 p.jpg",
+   "@ identify o.png p.jpg"
+  ],
+  "expect": [
+   "o.png PNG 200x150",
+   "p.jpg JPEG 200x150"
+  ]
+ },
+ {
+  "name": "hb",
+  "dir": "handbrake",
+  "exe": "HandBrakeCLI.exe",
+  "cmds": [
+   "cp ../../app_ffmpeg/data/a.mp4 in.mp4; rm -f o.mkv",
+   "@ -i in.mp4 -o o.mkv -e x264 -q 24 </dev/null 2>&1 | tr '\\r' '\\n' | tail -8",
+   "ls -la o.mkv"
+  ],
+  "expect": [
+   "Encode done|Finished work",
+   "o.mkv"
+  ]
+ },
+ {
+  "name": "python",
+  "dir": "python",
+  "exe": "python.exe",
+  "cmds": [
+   "printf 'import sys,json,zlib,sqlite3,hashlib,math,threading\\nprint(sys.version_info[:2],sys.platform,json.dumps({\"a\":math.factorial(20)}))\\nc=sqlite3.connect(\":memory:\");print(c.execute(\"select 6*7\").fetchone(),hashlib.sha256(b\"x\").hexdigest()[:8],len(zlib.compress(b\"a\"*9999)))\\nr=[];t=[threading.Thread(target=lambda i=i:r.append(i)) for i in range(8)];[x.start() for x in t];[x.join() for x in t];print(sorted(r))\\n' > t.py",
+   "@ t.py"
+  ],
+  "expect": [
+   "win32",
+   "\\(42,\\) 2d711642",
+   "\\[0, 1, 2, 3, 4, 5, 6, 7\\]"
+  ]
  }
 ]

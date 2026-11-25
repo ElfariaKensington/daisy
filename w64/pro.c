@@ -1,0 +1,147 @@
+/* What command-line and desktop tools ask for beyond games: OpenMP teams, locale names, pipes, registry answers, C library pieces. */
+#include "w64.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <math.h>
+#include <time.h>
+#include <errno.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+void *w64_native_fn(const char *, const char *); int w64_wide(const uint16_t *, char *, int); int w64_hpath(const char *, char *, int);
+static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
+#define K(n, r, ...) W64(KERNEL32, n, r, __VA_ARGS__)
+#define C(n, r, ...) W64(msvcrt, n, r, __VA_ARGS__)
+#define NO(d, n, code, val) W64(d, n, uint64_t, void) { err(code); return val; }
+static int n2w(const char *s, uint16_t *o, int n) { int i = 0; for (; s[i] && i < n - 1; i++) o[i] = (uint8_t)s[i]; if (n) o[i] = 0; return i; }
+/* ---- vcomp140: one team per parallel region, on Mac threads */
+typedef struct team { int n; pthread_mutex_t m; pthread_cond_t c; int in; uint32_t gen; uint32_t dynseq, single; int64_t first, last, step, chunk, pos; uint64_t left; int dynin; } team;
+static __thread team *t_team; static __thread int t_num; static __thread uint32_t t_dyn, t_single; static __thread int t_want; static int g_maxth;
+static int ncpu(void) { int n = 1; size_t l = 4; sysctlbyname("hw.logicalcpu", &n, &l, 0, 0); return n < 1 ? 1 : n > 64 ? 64 : n; }
+static int tn(void) { return t_team ? t_team->n : 1; }
+typedef struct { team *t; int num, argc; void *fn; uint64_t a[32]; } fjob;
+static void call(fjob *j) { team *o = t_team; int on = t_num; uint32_t od = t_dyn, os = t_single; t_team = j->t; t_num = j->num; t_dyn = t_single = 0; uint64_t *a = j->a;
+    ((WINAPI64 void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))j->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23], a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]);
+    t_team = o; t_num = on; t_dyn = od; t_single = os; }
+static void *fth(void *p) { w64_thread_attach(); call(p); return 0; }
+W64(vcomp140, _vcomp_fork, void, int go, int argc, void *fn, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fn); int n = !go || t_team ? 1 : t_want ? t_want : g_maxth ? g_maxth : ncpu(); if (n > 64) n = 64; t_want = 0; if (argc > 32) { fprintf(stderr, "w64: parallel region with %d arguments\n", argc); abort(); }
+    team t = {.n = n}; pthread_mutex_init(&t.m, 0); pthread_cond_init(&t.c, 0); fjob *j = calloc(n, sizeof *j); for (int i = 0; i < argc; i++) j[0].a[i] = __builtin_va_arg(ap, uint64_t); __builtin_ms_va_end(ap); pthread_t th[64]; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 4 << 20);
+    for (int i = 0; i < n; i++) { if (i) memcpy(j[i].a, j[0].a, sizeof j[0].a); j[i].t = &t; j[i].num = i; j[i].argc = argc; j[i].fn = fn; }
+    for (int i = 1; i < n; i++) if (pthread_create(&th[i], &at, fth, &j[i])) { fprintf(stderr, "w64: parallel thread not created\n"); abort(); }
+    call(&j[0]); for (int i = 1; i < n; i++) pthread_join(th[i], 0); free(j); pthread_mutex_destroy(&t.m); pthread_cond_destroy(&t.c); }
+#define V(n, r, ...) W64(vcomp140, n, r, __VA_ARGS__)
+V(_vcomp_barrier, void, void) { team *t = t_team; if (!t || t->n == 1) return; pthread_mutex_lock(&t->m); uint32_t g = t->gen; if (++t->in == t->n) { t->in = 0; t->gen++; pthread_cond_broadcast(&t->c); } else while (g == t->gen) pthread_cond_wait(&t->c, &t->m); pthread_mutex_unlock(&t->m); }
+V(_vcomp_atomic_add_i4, void, int32_t *d, int32_t v) { __atomic_add_fetch(d, v, __ATOMIC_SEQ_CST); }
+V(_vcomp_atomic_add_i8, void, int64_t *d, int64_t v) { __atomic_add_fetch(d, v, __ATOMIC_SEQ_CST); }
+static pthread_mutex_t g_crit = PTHREAD_MUTEX_INITIALIZER;
+V(_vcomp_enter_critsect, void, pthread_mutex_t **c) { pthread_mutex_lock(&g_crit); if (!*c) { *c = malloc(sizeof **c); pthread_mutex_init(*c, 0); } pthread_mutex_unlock(&g_crit); pthread_mutex_lock(*c); }
+V(_vcomp_leave_critsect, void, pthread_mutex_t *c) { pthread_mutex_unlock(c); }
+#define SIMPLE(nm, T, U) V(nm, void, T first, T last, T step, int inc, T *b, T *e) { int n = tn(), k = t_num; if (n == 1) { *b = first; *e = last; return; } if (step <= 0) { *b = 0; *e = -1; return; } U it; if (inc) it = 1 + (U)(last - first) / step; else { it = 1 + (U)(first - last) / step; step = -step; } U per = it / n, rem = it % n; if ((U)k < rem) per++; else if (per) first += (T)rem * step; else { *b = first; *e = first - step; return; } *b = first + (T)per * k * step; *e = *b + (T)(per - 1) * step; }
+SIMPLE(_vcomp_for_static_simple_init, int32_t, uint32_t) SIMPLE(_vcomp_for_static_simple_init_i8, int64_t, uint64_t)
+#define STATIC(nm, T, U) V(nm, void, T first, T last, T step, T chunk, U *loops, T *b, T *e, T *next, T *lastc) { int n = tn(), k = t_num; T nx = 0, lc = 0; if (chunk < 1) chunk = 1; if (n == 1 && chunk != 1) { *loops = 1; *b = first; *e = last; *next = 0; *lastc = first; return; } if (first == last) { *loops = !k; if (!k) { *b = first; *e = last; *next = 0; *lastc = first; } return; } if (step <= 0) { *loops = 0; return; } U it; if (first < last) it = 1 + (U)(last - first) / step; else { it = 1 + (U)(first - last) / step; step = -step; } U nc = (it + chunk - 1) / chunk, per = nc / n, rem = nc % n; *loops = per + ((U)k < rem); *b = first + k * chunk * step; *e = *b + (chunk - 1) * step; *next = chunk * n * step; *lastc = first + (T)(nc - 1) * chunk * step; }
+STATIC(_vcomp_for_static_init, int32_t, uint32_t) STATIC(_vcomp_for_static_init_i8, int64_t, uint64_t)
+V(_vcomp_for_static_end, void, void) {}
+static __thread int64_t t_f, t_l, t_s, t_c; static __thread uint64_t t_it, t_done1; static __thread int t_inc;
+static void dinit(uint32_t fl, int64_t f, int64_t l, int64_t s, int64_t c) { team *t = t_team; if (s <= 0) s = 1; int inc = !!(fl & 0x40); uint64_t it = inc ? (f > l ? 0 : 1 + (uint64_t)(l - f) / s) : (l > f ? 0 : 1 + (uint64_t)(f - l) / s); if (c < 1) c = 1; t_f = f; t_s = inc ? s : -s; t_it = it; t_l = l; t_c = (fl & 0xf) == 1 ? (int64_t)((it + tn() - 1) / tn()) : c; if (t_c < 1) t_c = 1; t_done1 = 0; t_dyn++;
+    if (t && t->n > 1) { pthread_mutex_lock(&t->m); while (t->dynseq != t_dyn && t->dynin) pthread_cond_wait(&t->c, &t->m); if (t->dynseq != t_dyn) { t->dynseq = t_dyn; t->left = it; } t->dynin++; pthread_mutex_unlock(&t->m); } }
+static int dnext(int64_t *b, int64_t *e) { team *t = t_team; uint64_t at, k; if (!t || t->n == 1) { if (t_done1 >= t_it) return 0; at = t_done1; k = t_it - at; t_done1 = t_it; } else { pthread_mutex_lock(&t->m); k = t->left < (uint64_t)t_c ? t->left : (uint64_t)t_c; at = t_it - t->left; t->left -= k; if (!k && !--t->dynin) pthread_cond_broadcast(&t->c); pthread_mutex_unlock(&t->m); if (!k) return 0; } *b = t_f + (int64_t)at * t_s; *e = at + k == t_it ? t_l : *b + (int64_t)(k - 1) * t_s; return 1; }
+V(_vcomp_for_dynamic_init, void, uint32_t fl, int32_t f, int32_t l, int32_t s, int32_t c) { dinit(fl, f, l, s, c); }
+V(_vcomp_for_dynamic_init_i8, void, uint32_t fl, int64_t f, int64_t l, int64_t s, int64_t c) { dinit(fl, f, l, s, c); }
+V(_vcomp_for_dynamic_next, int, int32_t *b, int32_t *e) { int64_t x, y; if (!dnext(&x, &y)) return 0; *b = (int32_t)x; *e = (int32_t)y; return 1; }
+V(_vcomp_for_dynamic_next_i8, int, int64_t *b, int64_t *e) { return dnext(b, e); }
+V(_vcomp_single_begin, int, int fl) { team *t = t_team; t_single++; if (!t || t->n == 1) return 1; pthread_mutex_lock(&t->m); int r = (int32_t)(t_single - t->single) > 0; if (r) t->single = t_single; pthread_mutex_unlock(&t->m); return r; }
+V(_vcomp_single_end, void, void) {}
+V(_vcomp_reduction_r8, void, uint32_t fl, double *d, double v) { pthread_mutex_lock(&g_crit); switch ((fl >> 8) & 0xf) { case 1: *d += v; break; case 2: *d *= v; break; default: fprintf(stderr, "w64: reduction %x not handled\n", fl); abort(); } pthread_mutex_unlock(&g_crit); }
+V(_vcomp_set_num_threads, void, int n) { if (n >= 1) t_want = n; }
+V(omp_set_num_threads, void, int n) { if (n >= 1) g_maxth = n; }
+V(omp_get_max_threads, int, void) { return g_maxth ? g_maxth : ncpu(); }
+V(omp_get_num_threads, int, void) { return tn(); }
+V(omp_get_num_procs, int, void) { return ncpu(); }
+V(omp_get_thread_num, int, void) { return t_num; }
+V(omp_in_parallel, int, void) { return tn() > 1; }
+V(omp_set_nested, void, int n) {}
+V(omp_set_dynamic, void, int n) {}
+V(omp_init_lock, void, pthread_mutex_t **l) { *l = malloc(sizeof **l); pthread_mutex_init(*l, 0); }
+V(omp_destroy_lock, void, pthread_mutex_t **l) { pthread_mutex_destroy(*l); free(*l); }
+V(omp_set_lock, void, pthread_mutex_t **l) { pthread_mutex_lock(*l); }
+V(omp_unset_lock, void, pthread_mutex_t **l) { pthread_mutex_unlock(*l); }
+/* ---- kernel32 */
+K(LocaleNameToLCID, uint32_t, const uint16_t *n, uint32_t f) { return 0x409; }
+K(LCIDToLocaleName, int, uint32_t l, uint16_t *o, int n, uint32_t f) { if (!n) return 6; if (n < 6) { err(122); return 0; } n2w("en-US", o, n); return 6; }
+K(ResolveLocaleName, int, const uint16_t *a, uint16_t *o, int n) { if (!n) return 6; n2w("en-US", o, n); return 6; }
+K(GetSystemDefaultLocaleName, int, uint16_t *o, int n) { n2w("en-US", o, n); return 6; }
+K(GetUserPreferredUILanguages, int, uint32_t f, uint32_t *c, uint16_t *o, uint32_t *n) { *c = 1; if (o && *n >= 7) { memset(o, 0, 14); n2w("en-US", o, 7); } *n = 7; return 1; }
+K(CreatePipe, int, uint64_t *r, uint64_t *w, void *sa, uint32_t n) { int p[2]; if (pipe(p)) { err(8); return 0; } *r = p[0] + 0x100; *w = p[1] + 0x100; return 1; }
+K(GetActiveProcessorCount, uint32_t, uint16_t g) { return ncpu(); }
+K(SetThreadDescription, uint32_t, void *t, void *n) { return 0; }
+K(AddDllDirectory, void *, void *p) { return (void *)1; }
+K(RemoveDllDirectory, int, void *p) { return 1; }
+K(SetDllDirectoryA, int, void *p) { return 1; }
+K(GetErrorMode, uint32_t, void) { return 0; }
+K(SetThreadErrorMode, int, uint32_t m, uint32_t *o) { if (o) *o = 0; return 1; }
+K(GetPriorityClass, uint32_t, void *p) { return 0x20; }
+K(GetThreadTimes, int, void *h, uint64_t *c, uint64_t *e, uint64_t *k, uint64_t *u) { uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 100; *c = *e = 0; *k = 0; *u = t; return 1; }
+K(QueryThreadCycleTime, int, void *h, uint64_t *o) { *o = __builtin_ia32_rdtsc(); return 1; }
+K(K32GetProcessMemoryInfo, int, void *h, uint8_t *o, uint32_t n) { struct mach_task_basic_info i; mach_msg_type_number_t c = MACH_TASK_BASIC_INFO_COUNT; task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (void *)&i, &c); memset(o, 0, n); if (n < 72) return 0; *(uint32_t *)o = n; ((uint64_t *)o)[1] = i.resident_size_max; ((uint64_t *)o)[2] = i.resident_size; ((uint64_t *)o)[7] = i.resident_size; ((uint64_t *)o)[8] = i.resident_size_max; return 1; }
+K(QueryFullProcessImageNameW, int, void *h, uint32_t f, uint16_t *o, uint32_t *n) { uint32_t k = ((WINAPI64 uint32_t (*)(void *, uint16_t *, uint32_t))w64_native_fn("KERNEL32.dll", "GetModuleFileNameW"))(0, o, *n); *n = k; return k != 0; }
+K(GetWindowsDirectoryA, uint32_t, char *o, uint32_t n) { if (n > 10) strcpy(o, "C:\\Windows"); return 10; }
+K(GetLongPathNameW, uint32_t, const uint16_t *a, uint16_t *o, uint32_t n) { uint32_t k = 0; while (a[k]) k++; if (o && n > k) { memmove(o, a, k * 2 + 2); return k; } return k + 1; }
+K(GetShortPathNameW, uint32_t, const uint16_t *a, uint16_t *o, uint32_t n) { return w_KERNEL32_GetLongPathNameW(a, o, n); }
+K(GetLongPathNameA, uint32_t, const char *a, char *o, uint32_t n) { uint32_t k = (uint32_t)strlen(a); if (o && n > k) { memmove(o, a, k + 1); return k; } return k + 1; }
+K(GetTempFileNameW, uint32_t, const uint16_t *d, const uint16_t *pre, uint32_t u, uint16_t *o) { static uint32_t s; if (!u) u = (getpid() * 31 + ++s + (uint32_t)time(0)) & 0xffff; if (!u) u = 1; int k = 0; for (; d[k] && k < 240; k++) o[k] = d[k]; if (k && o[k - 1] != '\\') o[k++] = '\\'; for (int i = 0; i < 3 && pre && pre[i]; i++) o[k++] = pre[i]; char b[16]; snprintf(b, 16, "%X.tmp", u); n2w(b, o + k, 12); char h[1024], q[1024]; if (w64_wide(o, h, 1024) && w64_hpath(h, q, 1024)) { FILE *f = fopen(q, "wbx"); if (f) fclose(f); } return u; }
+K(NeedCurrentDirectoryForExePathW, int, void *p) { return 1; }
+K(GetNumaHighestNodeNumber, int, uint32_t *o) { *o = 0; return 1; }
+K(FreeResource, int, void *p) { return 0; }
+K(GetVolumePathNameW, int, const uint16_t *p, uint16_t *o, uint32_t n) { n2w("C:\\", o, n); return 1; }
+K(GetConsoleWindow, void *, void) { return 0; }
+K(GetConsoleCursorInfo, int, void *h, uint32_t *o) { o[0] = 25; o[1] = 1; return 1; }
+K(SetConsoleCursorInfo, int, void *h, void *o) { return 1; }
+K(GetNumberOfConsoleInputEvents, int, void *h, uint32_t *n) { *n = 0; return 1; }
+K(WaitForMultipleObjectsEx, uint32_t, uint32_t n, void *h, int all, uint32_t ms, int al) { return ((WINAPI64 uint32_t (*)(uint32_t, void *, int, uint32_t))w64_native_fn("KERNEL32.dll", "WaitForMultipleObjects"))(n, h, all, ms); }
+typedef struct { void *f, *a; } qwi; static void *qrun(void *p) { qwi q = *(qwi *)p; free(p); w64_thread_attach(); ((WINAPI64 uint32_t (*)(void *))q.f)(q.a); return 0; }
+K(QueueUserWorkItem, int, void *f, void *a, uint32_t fl) { qwi *q = malloc(sizeof *q); q->f = f; q->a = a; pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); if (pthread_create(&t, &at, qrun, q)) { free(q); err(8); return 0; } return 1; }
+K(HeapQueryInformation, int, void *h, int c, uint32_t *o, uint64_t n, uint64_t *r) { if (o && n >= 4) *o = 2; if (r) *r = 4; return 1; }
+K(RtlCaptureStackBackTrace, uint16_t, uint32_t s, uint32_t n, void **o, uint32_t *h) { return 0; }
+K(GetComputerNameA, int, char *o, uint32_t *n) { if (*n < 4) { *n = 4; err(111); return 0; } strcpy(o, "MAC"); *n = 3; return 1; }
+NO(KERNEL32, GetLogicalProcessorInformationEx, 50, 0) NO(KERNEL32, PeekConsoleInputW, 6, 0) NO(KERNEL32, PeekConsoleInputA, 6, 0) NO(KERNEL32, ReadConsoleInputW, 6, 0) NO(KERNEL32, ReadConsoleInputA, 6, 0) NO(KERNEL32, GetConsoleTitleW, 6, 0) NO(KERNEL32, CancelIoEx, 1168, 0) NO(KERNEL32, CancelSynchronousIo, 1168, 0) NO(KERNEL32, CreateNamedPipeW, 50, ~0ull) NO(KERNEL32, CreateNamedPipeA, 50, ~0ull) NO(KERNEL32, OpenFileMappingA, 2, 0) NO(KERNEL32, GetNamedPipeHandleStateW, 6, 0) NO(KERNEL32, Module32FirstW, 18, 0) NO(KERNEL32, Module32NextW, 18, 0) NO(KERNEL32, FindFirstVolumeW, 18, ~0ull) NO(KERNEL32, Wow64DisableWow64FsRedirection, 1, 0) NO(KERNEL32, Wow64RevertWow64FsRedirection, 1, 0)
+/* registry: empty. Keys cannot be made or found. */
+NO(advapi32, RegCreateKeyW, 0, 5) NO(advapi32, RegDeleteKeyW, 0, 2) NO(advapi32, RegDeleteKeyExW, 0, 2) NO(advapi32, RegDeleteValueW, 0, 2) NO(advapi32, RegEnumKeyA, 0, 259) NO(advapi32, RegEnumKeyExA, 0, 259) NO(advapi32, RegEnumKeyExW, 0, 259) NO(advapi32, RegEnumValueA, 0, 259) NO(advapi32, RegEnumValueW, 0, 259) NO(advapi32, RegFlushKey, 0, 0) NO(advapi32, RegGetValueW, 0, 2) NO(advapi32, RegQueryInfoKeyW, 0, 2) NO(advapi32, RegNotifyChangeKeyValue, 0, 2) NO(advapi32, RegConnectRegistryW, 0, 53)
+NO(advapi32, EventRegister, 0, 0) NO(advapi32, EventUnregister, 0, 0) NO(advapi32, EventWriteTransfer, 0, 0) NO(advapi32, EventSetInformation, 0, 0) NO(advapi32, RegisterEventSourceW, 5, 0) NO(advapi32, RegisterEventSourceA, 5, 0) NO(advapi32, GetTokenInformation, 5, 0) NO(advapi32, AllocateAndInitializeSid, 5, 0) NO(advapi32, LookupAccountSidW, 1332, 0)
+W64(advapi32, CryptAcquireContextW, int, void **h, void *a, void *b, uint32_t t, uint32_t f) { *h = (void *)1; return 1; }
+NO(version, GetFileVersionInfoSizeW, 1812, 0) NO(version, GetFileVersionInfoW, 1812, 0) NO(version, VerQueryValueW, 1812, 0) NO(avicap32, capGetDriverDescriptionA, 0, 0) NO(shlwapi, SHLoadIndirectString, 0, 0x80004005) NO(dwrite, DWriteCreateFactory, 0, 0x80004005) NO(d2d1, D2D1CreateFactory, 0, 0x80004005)
+NO(crypt32, CertOpenSystemStoreW, 2, 0) NO(crypt32, CertOpenStore, 2, 0) NO(crypt32, CertEnumCertificatesInStore, 2, 0) NO(crypt32, CertCloseStore, 0, 1)
+NO(gdiplus, GdiplusStartup, 0, 18)
+W64(ole32, CoTaskMemAlloc, void *, uint64_t n) { return malloc(n); }
+W64(rpcrt4, UuidCreate, uint32_t, uint8_t *u) { arc4random_buf(u, 16); u[7] = (u[7] & 15) | 0x40; u[8] = (u[8] & 63) | 0x80; return 0; }
+W64(psapi, GetModuleFileNameExW, uint32_t, void *p, void *m, uint16_t *o, uint32_t n) { return ((WINAPI64 uint32_t (*)(void *, uint16_t *, uint32_t))w64_native_fn("KERNEL32.dll", "GetModuleFileNameW"))(m, o, n); }
+W64(shlwapi, PathRemoveFileSpecW, int, uint16_t *p) { int l = -1, i = 0; for (; p[i]; i++) if (p[i] == '\\' || p[i] == '/') l = i; if (l < 0) return 0; p[l] = 0; return 1; }
+/* ---- C library */
+C(__fpe_flt_rounds, int, void) { return 1; }
+C(asinhf, float, float x) { return asinhf(x); }
+C(tanhf, float, float x) { return tanhf(x); }
+C(erff, float, float x) { return erff(x); }
+C(log1pf, float, float x) { return log1pf(x); }
+C(llrint, int64_t, double x) { return llrint(x); }
+C(llroundf, int64_t, float x) { return llroundf(x); }
+C(strtoumax, uint64_t, const char *s, char **e, int b) { return strtoull(s, e, b); }
+C(btowc, uint16_t, int c) { return c >= 0 && c < 128 ? c : 0xffff; }
+C(wctob, int, uint16_t c) { return c < 128 ? c : -1; }
+C(_putenv_s, int, const char *n, const char *v) { return *v ? setenv(n, v, 1) : unsetenv(n); }
+C(_wputenv_s, int, const uint16_t *n, const uint16_t *v) { char a[512], b[4096]; if (!w64_wide(n, a, 512) || !w64_wide(v, b, 4096)) return 22; return *b ? setenv(a, b, 1) : unsetenv(a); }
+C(_set_thread_local_invalid_parameter_handler, void *, void *h) { static __thread void *o; void *p = o; o = h; return p; }
+C(_create_locale, void *, int c, const char *l) { return (void *)1; }
+C(_free_locale, void, void *l) {}
+C(_aligned_realloc, void *, void *p, uint64_t n, uint64_t a) { WINAPI64 void *(*am)(uint64_t, uint64_t) = w64_native_fn("msvcrt.dll", "_aligned_malloc"); WINAPI64 void (*af)(void *) = w64_native_fn("msvcrt.dll", "_aligned_free"); if (!n) { af(p); return 0; } void *q = am(n, a); if (p && q) { extern size_t malloc_size(const void *); uint64_t k = malloc_size(p); if (!k) { fprintf(stderr, "w64: _aligned_realloc size unknown\n"); abort(); } memcpy(q, p, k < n ? k : n); af(p); } return q; }
+C(_pipe, int, int *f, uint32_t n, int m) { return pipe(f); }
+C(_wcreat, int, const uint16_t *p, int m) { WINAPI64 int (*o)(const uint16_t *, int, int) = w64_native_fn("msvcrt.dll", "_wopen"); return o(p, 0x301, m); }
+C(_ftime64_s, int, uint8_t *o) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); memset(o, 0, 16); int64_t s = t.tv_sec; memcpy(o, &s, 8); uint16_t ms = t.tv_nsec / 1000000; memcpy(o + 8, &ms, 2); return 0; }
+C(_ctime64, char *, const int64_t *t) { time_t x = *t; return ctime(&x); }
+C(asctime, char *, const struct tm *t) { return asctime(t); }
+C(_heapmin, int, void) { return 0; }
+C(_locking, int, int f, int m, int n) { return 0; }
+C(wcstoll, int64_t, const uint16_t *s, uint16_t **e, int b) { char t[128]; int i = 0; for (; s[i] && i < 127 && s[i] < 128; i++) t[i] = (char)s[i]; t[i] = 0; char *q; int64_t v = strtoll(t, &q, b); if (e) *e = (uint16_t *)s + (q - t); return v; }
+C(wcstoull, uint64_t, const uint16_t *s, uint16_t **e, int b) { char t[128]; int i = 0; for (; s[i] && i < 127 && s[i] < 128; i++) t[i] = (char)s[i]; t[i] = 0; char *q; uint64_t v = strtoull(t, &q, b); if (e) *e = (uint16_t *)s + (q - t); return v; }
+C(wcstok_s, uint16_t *, uint16_t *s, const uint16_t *d, uint16_t **c) { if (!s) s = *c; if (!s) return 0; for (; *s; s++) { const uint16_t *q = d; while (*q && *q != *s) q++; if (!*q) break; } if (!*s) { *c = s; return 0; } uint16_t *r = s; for (; *s; s++) { const uint16_t *q = d; while (*q && *q != *s) q++; if (*q) { *s++ = 0; break; } } *c = s; return r; }

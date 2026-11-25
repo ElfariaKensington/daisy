@@ -44,6 +44,12 @@ class PE64:
     def functions(s):
         r, n = s.dirs[3]
         return sorted({struct.unpack_from('<II', s.img, r + 12*i) for i in range(n // 12)} - {(0, 0)})
+    def iscode(s, sec):
+        """Some assemblers mark plain data writable + executable. Such a section is data when it says it holds data, starts no listed function and does not hold the entry."""
+        nm, va, vs, rs, rp, ch = sec
+        if not ch & 0x20000000: return False
+        if ch & 0x40 and ch & 0x80000000 and nm.lower().startswith(('.rodata', '.data', '.rdata')) and not va <= s.entry < va + vs and s.functions() and not any(va <= f[0] < va + vs for f in s.functions()): return False
+        return True
     def gs_sites(s):
         """Every gs: instruction. Listed functions (.pdata) are decoded and any form must be handled. Between them lie leaf
         functions but also data tables, so there only the exact encoding of mov reg, gs:[thread-block offset] counts."""
@@ -57,10 +63,10 @@ class PE64:
                 o = i.operands; m = [x for x in o if x.type == X86_OP_MEM and x.mem.segment == X86_REG_GS]
                 if not m: continue
                 if i.mnemonic in ('mov', 'movabs') and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size in (4, 8) and \
-                   m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and i.size >= 8:
+                   m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and i.size >= 8 and 0 <= m[0].mem.disp < 0x2000:
                     good[i.address] = (i.size, i.reg_name(o[0].reg), o[0].size, m[0].mem.disp)
                 elif i.mnemonic == 'mov' and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size == 8 and m[0].mem.base != X86_REG_INVALID and \
-                     m[0].mem.index == X86_REG_INVALID and i.size >= 5 and 'sp' not in i.reg_name(m[0].mem.base) and 'ip' not in i.reg_name(m[0].mem.base):
+                     m[0].mem.index == X86_REG_INVALID and i.size >= 5 and 'sp' not in i.reg_name(m[0].mem.base) and 'ip' not in i.reg_name(m[0].mem.base) and abs(m[0].mem.disp) < 0x10000:
                     good[i.address] = (i.size, i.reg_name(o[0].reg), 8, (i.reg_name(m[0].mem.base), m[0].mem.disp))
                 elif i.mnemonic[:3] != 'mov' and m[0].mem.base != X86_REG_INVALID: s.tables = getattr(s, 'tables', 0) + 1   # no compiler emits these on the thread block: data
                 else: bad[i.address] = f'{i.mnemonic} {i.op_str}'
@@ -123,7 +129,8 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
     base = base or p.base; delta = base - p.base; nrel = 0
     if delta:
         r, n = p.dirs[5]; end = r + n
-        if not n: raise SystemExit(f'{path}: no relocations, cannot move')
+        if not n and any(p.iscode(x) for x in p.secs): raise SystemExit(f'{path}: no relocations, cannot move')
+        if not n: end = r
         while r < end:
             pg, sz = struct.unpack_from('<II', p.img, r)
             if not sz: break
@@ -145,8 +152,8 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
         p.img[a:a+sz] = b'\xe9' + struct.pack('<i', at - (a + 5)) + b'\x90' * (sz - 5)
     parts = [('h', 0, (p.hdr + 0xfff) & ~0xfff, 'rw')]
     for i, (nm, va, vs, rs, rp, ch) in enumerate(p.secs):
-        parts.append((str(i), va, (vs + 0xfff) & ~0xfff, 'rx' if ch & 0x20000000 else 'rw'))
-        if ch & 0x20000000 and ch & 0x80000000: raise SystemExit(f'{path}: section {nm} is both writable and executable (self-modifying or packed)')
+        parts.append((str(i), va, (vs + 0xfff) & ~0xfff, 'rx' if p.iscode(p.secs[i]) else 'rw'))
+        if p.iscode(p.secs[i]) and ch & 0x80000000: raise SystemExit(f'{path}: section {nm} is both writable and executable (self-modifying or packed)')
     parts += [('s', slot, 0x1000, 'rw'), ('t', cs, (max(len(tc), 1) + 0xfff) & ~0xfff, 'rx')]
     # neighbours with the same protection become one segment: the Mac linker allows 255 in a program
     parts.sort(key=lambda q: q[1]); merged = []
@@ -184,7 +191,7 @@ def inspect(path):
     if p.dirs[14][1]: stop.append('.NET program: code is made at run time')
     for nm, va, vs, rs, rp, ch in p.secs:
         if nm.lower() in PACKERS: stop.append(f'section {nm}: {PACKERS[nm.lower()]}')
-        if ch & 0x20000000:
+        if p.iscode((nm, va, vs, rs, rp, ch)):
             e = entropy(p.b[rp:rp+rs])
             if rs > 4096 and e > 7.6: stop.append(f'code section {nm} looks encrypted or packed (entropy {e:.2f} of 8)')
             if ch & 0x80000000: stop.append(f'section {nm} is writable and executable')

@@ -189,7 +189,8 @@ def _merge(vs, lay, gs, hs, ds, cps):
     def alloca(n, nm): al.append(f'  %{nm}.a = alloca [{max(n, 1)} x i32], align 4\n  %{nm} = getelementptr [{max(n, 1)} x i32], [{max(n, 1)} x i32]* %{nm}.a, i32 0, i32 0'); return f'%{nm}'
     if gs:
         G = last; pr = [int(x) for x in re.findall(r'i32 (\d+)', G.md[int(G.props[1][1:])])]; ip, maxv, streams, topo, inst = pr[:5]
-        nv = {1: 1, 2: 2, 4: 3, 6: 4, 7: 6}.get(ip) if ip in (1, 2, 4, 6, 7) else nv
+        nv = {1: 1, 2: 2, 3: 3, 6: 4, 7: 6}[ip] if ip in (1, 2, 3, 6, 7) else None
+        if nv is None: raise Bad(f"geometry input primitive {ip}")
         K = {1: 1, 2: 2, 3: 2, 4: 3, 5: 3}.get(topo)
         if not nv or not K: raise Bad(f'geometry shader topology {ip} -> {topo}')
         if streams != 1 and bin(streams).count('1') != 1: raise Bad('several output streams')

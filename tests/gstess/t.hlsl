@@ -24,3 +24,4 @@ struct D{float4 p:SV_Position;float4 c:COLOR0;};
 d.p.xy*=dk.x;
 #endif
 return d;}
+float4 ps2(O i):SV_Target{return i.c;}

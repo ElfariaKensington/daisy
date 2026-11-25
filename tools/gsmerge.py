@@ -95,6 +95,20 @@ def visfix(s, v, R):
         hit = [e[0] for e in R if e[1] == c and e[2] == sp and e[3] <= lo and lo + max(n, 1) <= e[3] + e[4]]
         return sp + 100 * v if v in hit and 0 not in hit else sp
     return respace(s, fn) if s and R else s
+def passgs(vs, n, d, vh):
+    """a geometry shader that passes each point, line or triangle (n corners) on unchanged, for this vertex shader's outputs: merged with it,
+    the vertex shader reads its own vertices, so indirect commands may change vertex and index buffers (w64/d3d12.h pull12)"""
+    f = f'{d}/p{n}_{vh}.dxc'
+    if not os.path.exists(f):
+        T = {9: 'float', 4: 'int', 5: 'uint'}; m = []
+        for i, nm, kd, ix, c, ty, _ in stagemerge.Mod(vs, 'p', 0).sig(1):
+            for r, si in enumerate(ix): m.append(f'{T.get(ty, "float")}{c} e{i}_{r} : {nm}{si};')
+        pr, st = {1: ('point', 'PointStream'), 2: ('line', 'LineStream'), 3: ('triangle', 'TriangleStream')}[n]
+        src = 'struct V { ' + ' '.join(m) + f' }};\n[maxvertexcount({n})] void main({pr} V i[{n}], inout {st}<V> s) {{ [unroll] for (uint k = 0; k < {n}; k++) s.Append(i[k]); }}\n'
+        with tempfile.TemporaryDirectory() as t:
+            open(t + '/p.hlsl', 'w').write(src); q = subprocess.run([DXC, '-T', 'gs_6_0', '-E', 'main', t + '/p.hlsl', '-Fo', f], capture_output=True, text=True)
+            if q.returncode: raise stagemerge.Bad('pass-through geometry shader: ' + (q.stderr or q.stdout)[:160])
+    return text(f)
 def dxbc11(d):
     """Shaders learned from a Direct3D 11 game are DXBC: converted to DXIL in place, each stage's registers moved to its own space,
     because the stages are merged into one shader and every stage has its own b0, t0 and s0."""
@@ -132,9 +146,9 @@ def main(d):
         # the general case: geometry or tessellation stages become part of one vertex shader (stagemerge.py)
         mh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vx_{mh}_{rs}.req'
         L = open(p).read().split('\n'); vh, gh, hh, dh, cps = L[0].split()
-        if os.path.exists(req) or (gh != '-' and os.path.exists(f'{d}/vs_{int(vh, 16) * 31 % 2**64 ^ int(gh, 16):016x}_{rs}.req')): continue
+        if os.path.exists(req) or (gh != '-' and gh[0] != 'p' and os.path.exists(f'{d}/vs_{int(vh, 16) * 31 % 2**64 ^ int(gh, 16):016x}_{rs}.req')): continue
         lay = [(a[0], *map(int, a[1:])) for a in (x.split() for x in L[1:]) if len(a) == 7]; R = rts(f'{d}/{rs}.rts') if os.path.exists(f'{d}/{rs}.rts') else []; T = lambda h, v=0: None if h == '-' else visfix(text(f'{d}/{h}.dxc'), v, R)
-        try: r = stagemerge.merge(T(vh), lay, gs=T(gh, 4), hs=T(hh, 2), ds=T(dh, 3), cps=int(cps))
+        try: r = stagemerge.merge(T(vh), lay, gs=passgs(T(vh), int(gh[1:]), d, vh) if gh[0] == 'p' else T(gh, 4), hs=T(hh, 2), ds=T(dh, 3), cps=int(cps))
         except Exception as e: r = f'{type(e).__name__} {e}'
         if isinstance(r, str): print(f'merged stages {mh}: {r}'); bad += 1; continue
         with tempfile.TemporaryDirectory() as t:

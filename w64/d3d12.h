@@ -14,7 +14,7 @@ typedef struct t12 { void **vt; int ref, kind; const char *iface, *also; pthread
     /* queue, list */ uint32_t ltype; id<MTLCommandBuffer> cb; id<MTLRenderCommandEncoder> re; id<MTLComputeCommandEncoder> ce; id<MTLBlitCommandEncoder> be; struct lst *L;
     /* fence */ id<MTLSharedEvent> ev; uint64_t val; struct { uint64_t v; void *h; } wait[64]; int nwait; pthread_cond_t cv;
     /* root signature */ rparam rp[64]; int nrp; uint32_t rsize, sampoff; id<MTLBuffer> samp; uint64_t hash; void *blob; uint64_t blobn;
-    /* pipeline */ struct pso12 *P;
+    /* pipeline */ struct pso12 *P; /* bundle */ NSMutableData *blog;
     /* signature */ uint32_t stride, nargs, argt[16][4]; } t12;
 typedef struct pso12 { int compute; uint32_t tg[3]; id<MTLComputePipelineState> cps; id<MTLRenderPipelineState> rps; MTLRenderPipelineDescriptor *rd; NSMutableDictionary *var; id<MTLDepthStencilState> dss;
     struct { int slot; uint32_t off, fmt, cls, step, attr; } el[32]; int nel; uint32_t slots, rast[11], topo; uint32_t stride0[32]; t12 *rs; id<MTLFunction> vs, ps; int ok; int vx, np, nv, vpp, vout, voff; uint8_t vsl[16]; char nm[160]; } pso12;
@@ -325,7 +325,8 @@ M(ID3D12PipelineState, GetCachedBlob, uint32_t, t12 *t, t12 **o) { *o = mkblob("
 M(ID3D12Device, CreateCommandAllocator, uint32_t, t12 *t, uint32_t ty, const void *iid, t12 **o) { t12 *a = mk12(T_ALLOC, "ID3D12CommandAllocator", "ID3D12Object ID3D12DeviceChild ID3D12Pageable"); a->ltype = ty; *o = a; return 0; }
 M(ID3D12CommandAllocator, Reset, uint32_t, t12 *a) { return 0; }
 static void lreset(t12 *l, t12 *ps) { endl(l); [l->cb release]; l->cb = nil; if (l->ltype != 1) { MTLCommandBufferDescriptor *d = [[MTLCommandBufferDescriptor new] autorelease]; d.retainedReferences = NO; l->cb = [[g12q[qidx(l->ltype)] commandBuffer] retain]; } memset(l->L, 0, sizeof *l->L); l->L->pso = ps; l->L->pdirty = l->L->sdirty = l->L->vbdirty = 1; for (int i = 0; i < 4; i++) l->L->bf[i] = 1; }
-M(ID3D12Device4, CreateCommandList1, uint32_t, t12 *t, uint32_t node, uint32_t ty, uint32_t fl, const void *iid, t12 **o) { t12 *l = mk12(T_LIST, "ID3D12GraphicsCommandList6", "ID3D12Object ID3D12DeviceChild ID3D12CommandList ID3D12GraphicsCommandList ID3D12GraphicsCommandList1 ID3D12GraphicsCommandList2 ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList4 ID3D12GraphicsCommandList5"); l->ltype = ty; l->L = calloc(1, sizeof(lst)); *o = l; return 0; }
+static void **bvt12(void);
+M(ID3D12Device4, CreateCommandList1, uint32_t, t12 *t, uint32_t node, uint32_t ty, uint32_t fl, const void *iid, t12 **o) { t12 *l = mk12(T_LIST, "ID3D12GraphicsCommandList6", "ID3D12Object ID3D12DeviceChild ID3D12CommandList ID3D12GraphicsCommandList ID3D12GraphicsCommandList1 ID3D12GraphicsCommandList2 ID3D12GraphicsCommandList3 ID3D12GraphicsCommandList4 ID3D12GraphicsCommandList5"); l->ltype = ty; l->L = calloc(1, sizeof(lst)); if (ty == 1) { l->vt = bvt12(); l->blog = [NSMutableData new]; } *o = l; return 0; }
 M(ID3D12Device, CreateCommandList, uint32_t, t12 *t, uint32_t node, uint32_t ty, t12 *a, t12 *ps, const void *iid, t12 **o) { @autoreleasepool { w_ID3D12Device4_CreateCommandList1(t, node, ty, 0, iid, o); lreset(*o, ps); return 0; } }
 #define G(n, ret, ...) M(ID3D12GraphicsCommandList, n, ret, t12 *l, ##__VA_ARGS__)
 static void flushclr(t12 *l);
@@ -470,7 +471,32 @@ static void arm12(t12 *l) { lst *L = l->L; if (!L->narm || !L->armuse) return; L
 G(ResourceBarrier, void, uint32_t n, const uint8_t *b) { @autoreleasepool { if (l->cb && l->L->narm) arm12(l); barr12(l, n, b); if (!l->cb) return; lst *L = l->L;
     for (uint32_t i = 0; i < n; i++) { const uint8_t *q = b + 32 * i; if (RD32(q, 0) != 1) continue; t12 *x = (t12 *)RD64(q, 8), *y = (t12 *)RD64(q, 16), *c = 0; if (y && y->twin && fi(RD32(y->desc, 32), 0).blk == 4) twin12(l, y); else if (y && y->twin) c = y->twin; else if (x && x->twin && !y) c = fi(RD32(x->desc, 32), 0).blk == 4 ? x : x->twin; if (!c) continue; int k = 0; while (k < L->narm && L->arm[k] != c) k++; if (k == L->narm && k < 8) L->arm[L->narm++] = c; L->armleft = 1; L->armuse = 0; } } }
 M(ID3D12GraphicsCommandList2, WriteBufferImmediate, void, t12 *l, uint32_t n, const uint64_t *p, const uint32_t *m) { @autoreleasepool { for (uint32_t i = 0; i < n; i++) { uint64_t off; id<MTLBuffer> b = vafind(p[2 * i], &off); if (!b || !l->cb) continue; id<MTLBuffer> t = [g_dev newBufferWithBytes:&p[2 * i + 1] length:4 options:MTLResourceStorageModeShared]; [blit12(l) copyFromBuffer:t sourceOffset:0 toBuffer:b destinationOffset:off size:4]; [t release]; } } }
-G(ExecuteBundle, void, t12 *b) { once12("bundle ignored"); }
+/* a bundle records the calls a bundle may make (pointed-to data copied) and they are made again on each list that runs it */
+#define BUNDLE12(X) X(0, DrawInstanced) X(1, DrawIndexedInstanced) X(2, Dispatch) X(3, SetPipelineState) X(4, SetDescriptorHeaps) X(5, SetComputeRootSignature) X(6, SetGraphicsRootSignature) \
+    X(7, SetComputeRootDescriptorTable) X(8, SetGraphicsRootDescriptorTable) X(9, SetComputeRoot32BitConstant) X(10, SetGraphicsRoot32BitConstant) X(11, SetComputeRoot32BitConstants) X(12, SetGraphicsRoot32BitConstants) \
+    X(13, SetComputeRootConstantBufferView) X(14, SetGraphicsRootConstantBufferView) X(15, SetComputeRootShaderResourceView) X(16, SetGraphicsRootShaderResourceView) X(17, SetComputeRootUnorderedAccessView) \
+    X(18, SetGraphicsRootUnorderedAccessView) X(19, IASetPrimitiveTopology) X(20, IASetIndexBuffer) X(21, IASetVertexBuffers) X(22, OMSetBlendFactor) X(23, OMSetStencilRef) X(24, ExecuteIndirect) X(25, DispatchMesh)
+typedef WINAPI64 uint64_t (*bfn12)(t12 *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static const char *bname12[] = {
+#define BN(i, n) #n,
+BUNDLE12(BN) };
+static bfn12 breal12[26];
+typedef struct { uint32_t k, dl, ds, pad; uint64_t a[6]; } brec12;
+static uint64_t brec(t12 *l, uint32_t k, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { brec12 r = {k, 0, 0, 0, {a, b, c, d, e, f}}; const void *src = 0;
+    switch (k) { case 11: case 12: src = (void *)c; r.dl = 4 * (uint32_t)b; r.ds = 2; break; case 21: src = (void *)c; r.dl = 16 * (uint32_t)b; r.ds = 2; break; case 20: src = (void *)a; r.dl = 16; r.ds = 0; break; case 4: src = (void *)b; r.dl = 8 * (uint32_t)a; r.ds = 1; break; case 22: src = (void *)a; r.dl = 16; r.ds = 0; break; }
+    if (!src) r.dl = 0; r.dl = (r.dl + 7) & ~7u; [l->blog appendBytes:&r length:sizeof r]; if (r.dl) [l->blog appendBytes:src length:r.dl]; return 0; }
+#define BT(i, n) static WINAPI64 uint64_t bt12_##n(t12 *l, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { return brec(l, i, a, b, c, d, e, f); }
+BUNDLE12(BT)
+static WINAPI64 uint32_t bclose12(t12 *l) { return 0; }
+static WINAPI64 uint32_t breset12(t12 *l, t12 *a, t12 *ps) { [l->blog setLength:0]; if (ps) brec(l, 3, (uint64_t)ps, 0, 0, 0, 0, 0); return 0; }
+static void **bvt12(void) { static void **v; if (v) return v; const char *I = "ID3D12GraphicsCommandList6"; void **base = vtfor(I); int n = 0, at = -1; for (size_t k = 0; k < sizeof vt_all / sizeof *vt_all; k++) if (!strcmp(vt_all[k].iface, I)) at = (int)k; if (at < 0) return base;
+    while (vt_all[at].m[n]) n++; void **w = calloc(n, 8); memcpy(w, base, 8 * n); void *th[] = {
+#define BP(i, n) (void *)bt12_##n,
+BUNDLE12(BP) };
+    for (int j = 0; j < n; j++) { const char *m = vt_all[at].m[j]; if (!strcmp(m, "Close")) w[j] = (void *)bclose12; else if (!strcmp(m, "Reset")) w[j] = (void *)breset12; else for (int i = 0; i < 26; i++) if (!strcmp(m, bname12[i])) { breal12[i] = (bfn12)base[j]; w[j] = th[i]; } }
+    return v = w; }
+G(ExecuteBundle, void, t12 *b) { if (!b || !b->blog) return; const uint8_t *p = b->blog.bytes, *e = p + b->blog.length;
+    while (p + sizeof(brec12) <= e) { brec12 r; memcpy(&r, p, sizeof r); p += sizeof r; uint64_t a[6]; memcpy(a, r.a, sizeof a); if (r.dl) a[r.ds] = (uint64_t)p; p += r.dl; if (r.k < 26 && breal12[r.k]) breal12[r.k](l, a[0], a[1], a[2], a[3], a[4], a[5]); } }
 G(SOSetTargets, void, uint32_t s, uint32_t n, void *v) { once12("stream output ignored"); }
 G(SetPredication, void, t12 *b, uint64_t o, uint32_t op) { if (b) once12("predication ignored"); }
 G(SetMarker, void, uint32_t m, const void *d, uint32_t n) {} G(BeginEvent, void, uint32_t m, const void *d, uint32_t n) {} G(EndEvent, void) {}

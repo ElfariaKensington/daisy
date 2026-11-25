@@ -1,3 +1,4 @@
+#include <mach-o/ldsyms.h>
 #include "w64.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,7 @@ void w64_init(void) {
 }
 static void *find_native(const char *dll, const char *fn) {
     if (!fn) return 0;
-    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
+    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)&_mh_execute_header, "__DATA", "w64nat", &n);
     /* the api-ms-* names and ntdll are doors to the same functions */
     int crt = !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll");
     if (!strcasecmp(dll, "libgcc_s_seh-1.dll")) dll = "libgcc_s_seh_1.dll"; if (!strcasecmp(dll, "dxgi.dll") || 0) {}
@@ -128,7 +129,7 @@ void *w64_module(const char *name) {
     for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') name = q + 1; char b[256]; snprintf(b, sizeof b, "%s%s", name, strchr(name, '.') ? "" : ".dll"); if (b[0] && b[strlen(b) - 1] == '.') b[strlen(b) - 1] = 0;
     static char *missd[64]; static int missn; for (int i = 0; i < missn && i < 64; i++) if (missd[i] && !strcasecmp(missd[i], b)) return 0; /* programs ask for the same absent library thousands of times */
     for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
-    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
+    unsigned long n; const w64_native *r = (void *)getsectiondata((void *)&_mh_execute_header, "__DATA", "w64nat", &n);
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
     if (!strcasecmp(b, "security.dll")) return (void *)"secur32.dll"; if (!strcasecmp(b, "shfolder.dll")) return (void *)"shell32.dll";
     if (!strncasecmp(b, "api-ms-win-crt", 14) || !strcasecmp(b, "ucrtbase.dll")) return (void *)"msvcrt.dll";

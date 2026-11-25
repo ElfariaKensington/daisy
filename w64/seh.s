@@ -65,9 +65,8 @@ _w64_longjmp:        # rcx = buffer, edx = value
 _w64_missing_tab:
 .set idx, 0
 .rept 4096
-    movl $idx,%edi
-    jmp 1f
+    pushq %rdi; movl $idx,%edi; jmp 1f
     .p2align 4
     .set idx, idx+1
 .endr
-1:  andq $-16,%rsp; call _w64_missing
+1:  pushq %rbp; movq %rsp,%rbp; pushq %rsi; andq $-16,%rsp; call _w64_missing; movq -8(%rbp),%rsi; leave; popq %rdi; xorl %eax,%eax; ret

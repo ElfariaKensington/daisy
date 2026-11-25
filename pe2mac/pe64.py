@@ -59,6 +59,10 @@ class PE64:
                 if i.mnemonic in ('mov', 'movabs') and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size in (4, 8) and \
                    m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and i.size >= 8:
                     good[i.address] = (i.size, i.reg_name(o[0].reg), o[0].size, m[0].mem.disp)
+                elif i.mnemonic == 'mov' and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size == 8 and m[0].mem.base != X86_REG_INVALID and \
+                     m[0].mem.index == X86_REG_INVALID and i.size >= 5 and 'sp' not in i.reg_name(m[0].mem.base) and 'ip' not in i.reg_name(m[0].mem.base):
+                    good[i.address] = (i.size, i.reg_name(o[0].reg), 8, (i.reg_name(m[0].mem.base), m[0].mem.disp))
+                elif i.mnemonic[:3] != 'mov' and m[0].mem.base != X86_REG_INVALID: s.tables = getattr(s, 'tables', 0) + 1   # no compiler emits these on the thread block: data
                 else: bad[i.address] = f'{i.mnemonic} {i.op_str}'
             # jump tables inside a function decode as nonsense: keep a refusal only when the function's own branches reach it
             here = [x for x in bad if a <= x < e]
@@ -92,7 +96,16 @@ class PE64:
 R64 = ['rax','rcx','rdx','rbx','rsp','rbp','rsi','rdi'] + ['r%d' % i for i in range(8, 16)]
 R32 = ['eax','ecx','edx','ebx','esp','ebp','esi','edi'] + ['r%dd' % i for i in range(8, 16)]
 
+def thunk_based(reg, base, disp, at, slot, back):
+    """mov reg, gs:[base + disp]: a scratch register is saved on the stack; no flags change"""
+    d = R64.index(reg); w = base in R64; b = (R64 if w else R32).index(base); s = 1 if 1 not in (d, b) else 2 if 2 not in (d, b) else 3
+    c = bytearray([0x50 | s, 0x48, 0x8b, s << 3 | 5]) + struct.pack('<i', slot - (at + 8)) + bytes([0x65, 0x48, 0x8b, s << 3 | s])
+    c += bytes([0x40 | (8 if w else 0) | (d >> 3) << 2 | b >> 3, 0x8d, 0x80 | (d & 7) << 3 | b & 7]) + (b'\x24' if b & 7 == 4 else b'') + struct.pack('<i', disp)
+    c += bytes([0x48 | (d >> 3) << 2 | (d >> 3) << 1, 0x8b, (d & 7) << 3 | 4, (d & 7) << 3 | s, 0x58 | s])
+    return bytes(c + b'\xe9' + struct.pack('<i', back - (at + len(c) + 5)))
+
 def thunk(reg, size, disp, at, slot, back):
+    if isinstance(disp, tuple): return thunk_based(reg, disp[0], disp[1], at, slot, back)
     n = (R64 if size == 8 else R32).index(reg); hi, lo = n >> 3, n & 7
     c = bytearray()
     c += bytes([0x48 | hi << 2, 0x8b, lo << 3 | 5]) + struct.pack('<i', slot - (at + 7))          # mov r, [rip+slot]
@@ -135,6 +148,12 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
         parts.append((str(i), va, (vs + 0xfff) & ~0xfff, 'rx' if ch & 0x20000000 else 'rw'))
         if ch & 0x20000000 and ch & 0x80000000: raise SystemExit(f'{path}: section {nm} is both writable and executable (self-modifying or packed)')
     parts += [('s', slot, 0x1000, 'rw'), ('t', cs, (max(len(tc), 1) + 0xfff) & ~0xfff, 'rx')]
+    # neighbours with the same protection become one segment: the Mac linker allows 255 in a program
+    parts.sort(key=lambda q: q[1]); merged = []
+    for k, va, n, prot in parts:
+        if merged and merged[-1][3] == prot: merged[-1] = (merged[-1][0], merged[-1][1], va + n - merged[-1][1], prot)
+        else: merged.append((k, va, n, prot))
+    parts = merged
     full = bytes(p.img) + b'\0' * 0x1000 + bytes(tc) + b'\0' * 0x1000
     full += b'\0' * (-len(full) % 0x1000)
     flags = []
@@ -143,7 +162,7 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
             seg = f'__W{pfx[:8]}{k}'; bin_ = f'{out}.{k}.bin'
             d = full[va:va+n]; open(bin_, 'wb').write(d + b'\0' * (n - len(d)))
             f.write(f'.section {seg},__w,regular{",pure_instructions" if prot == "rx" else ""}\n.p2align 12\n.globl _{pfx}_{k}\n_{pfx}_{k}:\n.incbin "{bin_}"\n')
-            flags += [f'-Wl,-segaddr,{seg},{base+va:#x}', f'-Wl,-segprot,{seg},{prot},{prot}']
+            flags += [f'-Wl,-segaddr,{seg},{base+va:#x}', f'-Wl,-segprot,{seg},{"rwx" if prot == "rx" else prot},{prot}']
         f.write('.section __DATA,__const\n.p2align 3\n.globl _%s_mod\n_%s_mod:\n.quad %#x, %#x, %#x, %#x\n' % (pfx, pfx, base, p.size, p.entry, base + slot))
         f.write('.asciz "%s"\n' % os.path.basename(path).lower())
     open(out + '.flags', 'w').write('\n'.join(flags) + '\n')

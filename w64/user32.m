@@ -164,8 +164,6 @@ static int devmode(uint32_t i, uint8_t *o) { static const int m[][2] = {{0, 0}, 
 U(EnumDisplaySettingsW, int, const void *d, uint32_t i, uint8_t *o) { return devmode(i, o); }
 U(EnumDisplaySettingsExW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { return devmode(i, o); }
 U(ChangeDisplaySettingsExW, int, const void *d, void *m, void *w, uint32_t f, void *l) { return 0; }
-U(GetDC, void *, void *w) { return (void *)2; }
-U(ReleaseDC, int, void *w, void *d) { return 1; }
 static struct { void *w; char n[48]; void *v; } g_prop[64];
 U(SetPropW, int, void *w, const uint16_t *n, void *v) { char b[48]; nrw(n, b, 48); int f = -1; for (int i = 0; i < 64; i++) { if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) { g_prop[i].v = v; return 1; } if (!g_prop[i].w && f < 0) f = i; } if (f < 0) return 0; g_prop[f].w = w; strcpy(g_prop[f].n, b); g_prop[f].v = v; return 1; }
 U(GetPropW, void *, void *w, const uint16_t *n) { char b[48]; nrw(n, b, 48); for (int i = 0; i < 64; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) return g_prop[i].v; return 0; }
@@ -195,10 +193,9 @@ U(GetMenu, void *, void *w) { return 0; }
 U(GetClipCursor, int, int32_t *r) { r[0] = r[1] = 0; r[2] = CX1; r[3] = CY1; return 1; }
 U(PtInRect, int, const int32_t *r, uint64_t p) { int x = (int)p, y = (int)(p >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
 U(IntersectRect, int, int32_t *o, const int32_t *a, const int32_t *b) { o[0] = a[0] > b[0] ? a[0] : b[0]; o[1] = a[1] > b[1] ? a[1] : b[1]; o[2] = a[2] < b[2] ? a[2] : b[2]; o[3] = a[3] < b[3] ? a[3] : b[3]; return o[0] < o[2] && o[1] < o[3]; }
-U(InvalidateRect, int, void *w, void *r, int e) { return 1; }
+U(InvalidateRect, int, w64win *w, void *r, int e) { if (w) post(w, 0xf, 0, 0); return 1; }
 U(ValidateRect, int, void *w, void *r) { return 1; }
 U(GetUpdateRect, int, void *w, void *r, int e) { return 0; }
-U(FillRect, int, void *d, void *r, void *b) { return 1; }
 U(TrackMouseEvent, int, void *t) { return 1; }
 U(SetWindowsHookExW, void *, int i, void *f, void *m, uint32_t t) { return (void *)1; }
 U(UnhookWindowsHookEx, int, void *h) { return 1; }
@@ -221,3 +218,26 @@ U(IsWindowUnicode, int, void *w) { return 1; }
 U(GetWindow, void *, void *w, uint32_t c) { return 0; }
 U(GetParent, void *, void *w) { return 0; }
 U(SetCursorA, int, void *c) { return 0; }
+
+U(DialogBoxIndirectParamW, int64_t, void *i, void *t, void *w, void *f, int64_t l) { fprintf(stderr, "w64: dialog box not shown\n"); return -1; }
+U(DrawTextW, int, void *d, void *t, int n, void *r, uint32_t f) { return 14; }
+U(RegisterClipboardFormatW, uint32_t, void *n) { return 0xc200; }
+U(GetWindowPlacement, int, void *w, uint8_t *o) { memset(o + 4, 0, 40); o[8] = 1; return 1; }
+U(SetWindowPlacement, int, void *w, void *p) { return 1; }
+U(IsZoomed, int, void *w) { return 0; }
+U(SetRect, int, int32_t *r, int a, int b, int c, int d) { r[0] = a; r[1] = b; r[2] = c; r[3] = d; return 1; }
+U(SetRectEmpty, int, int32_t *r) { memset(r, 0, 16); return 1; }
+U(IsRectEmpty, int, const int32_t *r) { return r[2] <= r[0] || r[3] <= r[1]; }
+U(OffsetRect, int, int32_t *r, int x, int y) { r[0] += x; r[2] += x; r[1] += y; r[3] += y; return 1; }
+U(EnableWindow, int, void *w, int e) { return 0; }
+U(GetSysColor, uint32_t, int i) { return 0xf0f0f0; }
+U(GetSysColorBrush, void *, int i) { return 0; }
+U(wsprintfA, int, char *o, const char *f, ...) { *o = 0; return 0; }
+U(SetProcessDPIAware, int, void) { return 1; }
+U(GetDpiForWindow, uint32_t, void *w) { return 96; }
+U(GetDpiForSystem, uint32_t, void) { return 96; }
+U(MapVirtualKeyA, uint32_t, uint32_t c, uint32_t t) { return w_user32_MapVirtualKeyW(c, t); }
+U(MessageBeep, int, uint32_t t) { return 1; }
+U(GetAncestor, void *, void *w, uint32_t f) { return w; }
+U(FindWindowW, void *, void *c, void *t) { return 0; }
+U(RedrawWindow, int, void *w, void *r, void *g, uint32_t f) { post(w, 0xf, 0, 0); return 1; }

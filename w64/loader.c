@@ -42,6 +42,7 @@ static void *find_native(const char *dll, const char *fn) {
     int crt = !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll");
     if (!strcasecmp(dll, "libgcc_s_seh-1.dll")) dll = "libgcc_s_seh_1.dll"; if (!strcasecmp(dll, "dxgi.dll") || 0) {}
     const char *want = crt ? "msvcrt.dll" : !strncasecmp(dll, "api-ms-win-", 11) || !strcasecmp(dll, "ntdll.dll") || !strcasecmp(dll, "kernelbase.dll") ? "KERNEL32.dll" : dll;
+    char dash[96]; snprintf(dash, 96, "%s", want); for (char *q = dash; *q; q++) if (*q == '-') *q = '_'; want = dash;
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
     if (!strcasecmp(want, "ws2_32.dll")) return find_native("wsock32.dll", fn);
     return 0;
@@ -55,7 +56,7 @@ void *w64_export(const w64_mod *m, const char *name) {
 }
 /* a missing function stops with its name when it is called, never silently; the stubs are part of the binary (seh.s) */
 static const char *g_miss[4096]; static int g_nmiss; extern uint8_t w64_missing_tab[];
-void w64_missing(uint32_t i) { fprintf(stderr, "w64: MISSING %s called\n", g_miss[i]); fflush(stderr); _exit(70); }
+void w64_missing(uint32_t i) { fprintf(stderr, "w64: MISSING %s called\n", g_miss[i]); fflush(stderr); if (!getenv("W64_SOFT")) _exit(70); /* W64_SOFT: discovery runs only, answers 0 */ }
 static void *missing_stub(const char *what) { if (g_nmiss == 4096) { fprintf(stderr, "w64: too many missing functions\n"); abort(); } g_miss[g_nmiss] = what; return w64_missing_tab + 16 * g_nmiss++; }
 int w64_load(const w64_mod *m) {
     uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], miss = 0, n = 0;
@@ -91,6 +92,9 @@ void *w64_module(const char *name) {
     for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
+    if (!strncasecmp(b, "api-ms-win-crt", 14) || !strcasecmp(b, "ucrtbase.dll")) return (void *)"msvcrt.dll";
+    if (!strncasecmp(b, "api-ms-win-core", 15) || !strcasecmp(b, "ntdll.dll") || !strcasecmp(b, "kernelbase.dll")) return (void *)"KERNEL32.dll";
+    if (getenv("W64_SOFT")) fprintf(stderr, "w64: no DLL %s\n", b);
     return 0;
 }
 void *w64_proc(void *h, const char *fn) {

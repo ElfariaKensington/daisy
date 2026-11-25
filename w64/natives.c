@@ -14,8 +14,9 @@ W64(KERNEL32, EnterCriticalSection, void, cs64 *c) { pthread_mutex_lock(c->m); }
 W64(KERNEL32, LeaveCriticalSection, void, cs64 *c) { pthread_mutex_unlock(c->m); }
 W64(KERNEL32, GetLastError, uint32_t, void) { return *(uint32_t *)(w64_teb() + 0x68); }
 W64(KERNEL32, Sleep, void, uint32_t ms) { usleep(ms * 1000); }
-/* every module page already has its final protection; mingw start-up only asks so it can patch its own imports */
-W64(KERNEL32, VirtualProtect, int, void *p, uint64_t n, uint32_t prot, uint32_t *old) { if (old) *old = 4; return 1; }
+/* old GNU programs fix their own imported addresses at start-up and ask for writable pages to do it */
+#include <sys/mman.h>
+W64(KERNEL32, VirtualProtect, int, void *p, uint64_t n, uint32_t prot, uint32_t *old) { uint64_t a = (uint64_t)p & ~4095ull, e = ((uint64_t)p + n + 4095) & ~4095ull; int pr = prot == 1 ? 0 : prot == 2 ? PROT_READ : prot == 4 || prot == 8 ? PROT_READ | PROT_WRITE : prot == 0x40 || prot == 0x80 ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_READ | PROT_EXEC; if (old) { const w64_mod *w64_mod_at(uint64_t); *old = w64_mod_at(a) && prot == 0x40 ? 0x20 : 4; } return !mprotect((void *)a, e - a, pr); }
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 W64(msvcrt, _lock, void, int n) { pthread_mutex_lock(&g_lock); }
 W64(msvcrt, _unlock, void, int n) { pthread_mutex_unlock(&g_lock); }
@@ -40,5 +41,10 @@ W64(KERNEL32, LoadLibraryW, void *, const uint16_t *n) { char b[128]; int i = 0;
 W64(KERNEL32, IsProcessorFeaturePresent, int, uint32_t f) { return f == 6 || f == 10 || f == 13 || f == 17; }   /* SSE, SSE2, SSE3, XSAVE */
 W64(KERNEL32, IsDBCSLeadByteEx, int, uint32_t cp, uint8_t c) { return 0; }
 W64(KERNEL32, GetCurrentProcess, void *, void) { return (void *)-1; }
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 W64(KERNEL32, VirtualQuery, uint64_t, const void *a, uint64_t *i, uint64_t n) {
-    if (n < 48) return 0; i[0] = (uint64_t)a & ~0xfffull; i[1] = i[0]; ((uint32_t *)i)[4] = 4; i[3] = 0x1000; ((uint32_t *)i)[8] = 0x1000; ((uint32_t *)i)[9] = 4; ((uint32_t *)i)[10] = 0x1000000; return 48; }
+    if (n < 48) return 0; mach_vm_address_t ad = (uint64_t)a & ~0xfffull; mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t b; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o; mach_vm_address_t q = ad;
+    if (mach_vm_region(mach_task_self(), &q, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&b, &c, &o) || q > ad) { i[0] = ad; i[1] = 0; ((uint32_t *)i)[4] = 0; i[3] = 0x10000; ((uint32_t *)i)[8] = 0x10000; ((uint32_t *)i)[9] = 1; ((uint32_t *)i)[10] = 0; return 48; }
+    uint32_t pr = b.protection & 4 ? (b.protection & 2 ? 0x40 : 0x20) : b.protection & 2 ? 4 : b.protection & 1 ? 2 : 1; const w64_mod *w64_mod_at(uint64_t); const w64_mod *m = w64_mod_at(ad);
+    i[0] = ad; i[1] = m ? m->base : q; ((uint32_t *)i)[4] = pr; i[3] = q + sz - ad; ((uint32_t *)i)[8] = 0x1000; ((uint32_t *)i)[9] = pr; ((uint32_t *)i)[10] = m ? 0x1000000 : 0x20000; return 48; }

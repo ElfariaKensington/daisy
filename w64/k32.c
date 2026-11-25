@@ -273,3 +273,143 @@ K(SetWaitableTimer, int, void *h, const int64_t *d, int p, void *f, void *a, int
 K(CreateIoCompletionPort, uint64_t, uint64_t f, uint64_t p, uint64_t k, uint32_t n) { return p ? p : mkev(0, 0); }
 K(PostQueuedCompletionStatus, int, sobj *o, uint32_t n, uint64_t k, void *v) { return w_KERNEL32_SetEvent(o); }
 K(CompareStringA, int, uint32_t l, uint32_t f, const char *a, int n, const char *b, int m) { int la = n < 0 ? (int)strlen(a) : n, lb = m < 0 ? (int)strlen(b) : m, k = la < lb ? la : lb, r = f & 1 ? strncasecmp(a, b, k) : strncmp(a, b, k); if (!r) r = la - lb; return r < 0 ? 1 : r > 0 ? 3 : 2; }
+
+/* ---- third group */
+static void *g_flsf[128]; static uint8_t g_flsu[128]; static __thread void *g_flsv[128];
+K(FlsAlloc, uint32_t, void *f) { for (int i = 0; i < 128; i++) if (!__sync_lock_test_and_set(&g_flsu[i], 1)) { g_flsf[i] = f; return i; } return ~0u; }
+K(FlsFree, int, uint32_t i) { if (i < 128) g_flsu[i] = 0; return i < 128; }
+K(FlsGetValue, void *, uint32_t i) { err(0); return i < 128 ? g_flsv[i] : 0; }
+K(FlsSetValue, int, uint32_t i, void *v) { if (i >= 128) return 0; g_flsv[i] = v; return 1; }
+K(GetACP, uint32_t, void) { return 65001; }
+K(GetOEMCP, uint32_t, void) { return 65001; }
+K(GetConsoleCP, uint32_t, void) { return 65001; }
+K(GetConsoleOutputCP, uint32_t, void) { return 65001; }
+K(SetConsoleOutputCP, int, uint32_t c) { return 1; }
+K(IsValidCodePage, int, uint32_t c) { return 1; }
+K(SetConsoleMode, int, void *h, uint32_t m) { err(6); return 0; }
+K(GetConsoleScreenBufferInfo, int, void *h, void *o) { err(6); return 0; }
+K(SetConsoleTextAttribute, int, void *h, uint16_t a) { return 1; }
+K(SetStdHandle, int, uint32_t n, uint64_t h) { return 1; }
+K(lstrlenW, int, const uint16_t *s) { int n = 0; while (s && s[n]) n++; return n; }
+K(lstrlenA, int, const char *s) { return s ? (int)strlen(s) : 0; }
+K(GetEnvironmentStringsW, uint16_t *, void) { extern char **environ; size_t n = 1; for (int i = 0; environ[i]; i++) n += strlen(environ[i]) + 1; uint16_t *o = calloc(n + 1, 2), *p = o; for (int i = 0; environ[i]; i++) { for (char *c = environ[i]; *c; c++) *p++ = (uint8_t)*c; *p++ = 0; } return o; }
+K(FreeEnvironmentStringsW, int, void *p) { free(p); return 1; }
+K(GetEnvironmentVariableW, uint32_t, const uint16_t *n, uint16_t *o, uint32_t c) { char b[256]; if (!wide(n, b, 256)) return 0; const char *v = getenv(b); if (!v) { err(203); return 0; } uint32_t l = (uint32_t)strlen(v); if (l >= c) return l + 1; for (uint32_t i = 0; i <= l; i++) o[i] = (uint8_t)v[i]; return l; }
+K(SetEnvironmentVariableW, int, const uint16_t *n, const uint16_t *v) { char a[256], b[2048]; if (!wide(n, a, 256)) return 0; if (!v) return !unsetenv(a); return wide(v, b, 2048) && !setenv(a, b, 1); }
+K(ExpandEnvironmentStringsW, uint32_t, const uint16_t *s, uint16_t *o, uint32_t n) { uint32_t l = w_KERNEL32_lstrlenW(s); if (o && l < n) memcpy(o, s, l * 2 + 2); return l + 1; }
+K(SetCurrentDirectoryW, int, const uint16_t *p) { char b[1024], q[1024]; return wide(p, b, 1024) && hpath(b, q, 1024) && !chdir(q); }
+K(FindFirstFileExW, uint64_t, const uint16_t *n, int l, uint8_t *o, int s, void *f, uint32_t fl) { return w_KERNEL32_FindFirstFileW(n, o); }
+K(GetFileTime, int, uint64_t h, uint64_t *a, uint64_t *b, uint64_t *c) { struct stat s; if (fstat(FD(h), &s)) { herr(); return 0; } if (a) *a = ft(s.st_ctime); if (b) *b = ft(s.st_atime); if (c) *c = ft(s.st_mtime); return 1; }
+K(SetFileTime, int, uint64_t h, void *a, void *b, const uint64_t *c) { if (c) { struct timeval t[2]; t[0].tv_sec = t[1].tv_sec = (time_t)((*c - 116444736000000000ull) / 10000000); t[0].tv_usec = t[1].tv_usec = 0; futimes(FD(h), t); } return 1; }
+K(SetFileAttributesW, int, const uint16_t *n, uint32_t a) { return 1; }
+K(SetFileInformationByHandle, int, uint64_t h, int c, void *p, uint32_t n) { if (c == 6) { return !ftruncate(FD(h), *(int64_t *)p); } return 1; }
+K(GetFinalPathNameByHandleW, uint32_t, uint64_t h, uint16_t *o, uint32_t n, uint32_t f) { char b[1100] = "\\\\?\\C:", p[1024]; if (fcntl(FD(h), F_GETPATH, p) < 0) { herr(); return 0; } strncat(b, p, 1000); for (char *q = b; *q; q++) if (*q == '/') *q = '\\'; uint32_t l = (uint32_t)strlen(b); if (l >= n) return l + 1; for (uint32_t i = 0; i <= l; i++) o[i] = (uint8_t)b[i]; return l; }
+static void fts(uint64_t f, uint16_t *o) { time_t t = (time_t)((f - 116444736000000000ull) / 10000000); struct tm k; gmtime_r(&t, &k); o[0] = k.tm_year + 1900; o[1] = k.tm_mon + 1; o[2] = k.tm_wday; o[3] = k.tm_mday; o[4] = k.tm_hour; o[5] = k.tm_min; o[6] = k.tm_sec; o[7] = f / 10000 % 1000; }
+K(FileTimeToSystemTime, int, const uint64_t *f, uint16_t *o) { fts(*f, o); return 1; }
+K(FileTimeToLocalFileTime, int, const uint64_t *f, uint64_t *o) { time_t t = (time_t)((*f - 116444736000000000ull) / 10000000); struct tm k; localtime_r(&t, &k); *o = *f + k.tm_gmtoff * 10000000ll; return 1; }
+K(LocalFileTimeToFileTime, int, const uint64_t *f, uint64_t *o) { time_t t = time(0); struct tm k; localtime_r(&t, &k); *o = *f - k.tm_gmtoff * 10000000ll; return 1; }
+K(SystemTimeToTzSpecificLocalTime, int, void *z, const uint16_t *s, uint16_t *o) { uint64_t f, g; w_KERNEL32_SystemTimeToFileTime(s, &f); w_KERNEL32_FileTimeToLocalFileTime(&f, &g); fts(g, o); return 1; }
+K(GetLocalTime, void, uint16_t *o) { uint64_t f, g; w_KERNEL32_GetSystemTimeAsFileTime(&f); w_KERNEL32_FileTimeToLocalFileTime(&f, &g); fts(g, o); }
+K(GetSystemTimePreciseAsFileTime, void, uint64_t *t) { w_KERNEL32_GetSystemTimeAsFileTime(t); }
+K(CompareFileTime, int, const uint64_t *a, const uint64_t *b) { return *a < *b ? -1 : *a > *b; }
+K(FileTimeToDosDateTime, int, const uint64_t *f, uint16_t *d, uint16_t *t) { uint16_t s[8]; fts(*f, s); *d = (s[0] - 1980) << 9 | s[1] << 5 | s[3]; *t = s[4] << 11 | s[5] << 5 | s[6] / 2; return 1; }
+K(GetProcessTimes, int, void *p, uint64_t *c, uint64_t *e, uint64_t *k, uint64_t *u) { *c = *e = 0; *k = 0; *u = clock() * 10ull; return 1; }
+K(GetProcessAffinityMask, int, void *p, uint64_t *a, uint64_t *b) { int n = 1; size_t z = 4; sysctlbyname("hw.logicalcpu", &n, &z, 0, 0); *a = *b = n >= 64 ? ~0ull : (1ull << n) - 1; return 1; }
+K(SetProcessAffinityMask, int, void *p, uint64_t m) { return 1; }
+K(SetThreadAffinityMask, uint64_t, void *t, uint64_t m) { return 1; }
+K(GetThreadPriority, int, void *t) { return 0; }
+K(ResumeThread, uint32_t, void *t) { return 1; }
+K(DuplicateHandle, int, void *a, uint64_t h, void *b, uint64_t *o, uint32_t x, int i, uint32_t f) { if (h >= 0x100 && h < 0x10000) { int d = dup(FD(h)); if (d < 0) return 0; *o = 0x100 + d; } else *o = h; return 1; }
+K(GetVersionExA, int, uint32_t *o) { o[1] = 10; o[2] = 0; o[3] = 19045; o[4] = 2; return 1; }
+K(GetVersionExW, int, uint32_t *o) { o[1] = 10; o[2] = 0; o[3] = 19045; o[4] = 2; return 1; }
+K(GetWindowsDirectoryW, uint32_t, uint16_t *o, uint32_t n) { const char *s = "C:\\Windows"; for (int i = 0; i < 11; i++) o[i] = s[i]; return 10; }
+K(GetSystemDirectoryW, uint32_t, uint16_t *o, uint32_t n) { const char *s = "C:\\Windows\\System32"; int i = 0; for (; s[i]; i++) o[i] = s[i]; o[i] = 0; return i; }
+K(GetSystemDirectoryA, uint32_t, char *o, uint32_t n) { return snprintf(o, n, "C:\\Windows\\System32"); }
+K(GetDriveTypeW, uint32_t, const void *p) { return 3; }
+K(GetLogicalDrives, uint32_t, void) { return 4; }
+K(AreFileApisANSI, int, void) { return 1; }
+K(GetStringTypeW, int, uint32_t t, const uint16_t *s, int n, uint16_t *o) { if (n < 0) n = w_KERNEL32_lstrlenW(s) + 1; for (int i = 0; i < n; i++) { uint16_t c = s[i]; o[i] = c > 127 ? (t == 1 ? 0x100 : 0) : t != 1 ? 0 : (isupper(c) ? 1 : 0) | (islower(c) ? 2 : 0) | (isdigit(c) ? 4 : 0) | (isspace(c) ? 8 : 0) | (ispunct(c) ? 16 : 0) | (iscntrl(c) ? 32 : 0) | (c == ' ' ? 64 : 0) | (isxdigit(c) ? 128 : 0) | (isalpha(c) ? 256 : 0); } return 1; }
+K(LCMapStringEx, int, void *l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c, void *a, void *b, int64_t d) { return w_KERNEL32_LCMapStringW(0, f, s, n, o, c); }
+static int cmpw(const uint16_t *a, int n, const uint16_t *b, int m, int ic) { if (n < 0) n = w_KERNEL32_lstrlenW(a); if (m < 0) m = w_KERNEL32_lstrlenW(b); for (int i = 0; i < n && i < m; i++) { int x = a[i], y = b[i]; if (ic && x < 128) x = tolower(x); if (ic && y < 128) y = tolower(y); if (x != y) return x < y ? 1 : 3; } return n < m ? 1 : n > m ? 3 : 2; }
+K(CompareStringW, int, uint32_t l, uint32_t f, const uint16_t *a, int n, const uint16_t *b, int m) { return cmpw(a, n, b, m, f & 1); }
+K(CompareStringEx, int, void *l, uint32_t f, const uint16_t *a, int n, const uint16_t *b, int m, void *x, void *y, int64_t z) { return cmpw(a, n, b, m, f & 1); }
+K(CompareStringOrdinal, int, const uint16_t *a, int n, const uint16_t *b, int m, int i) { return cmpw(a, n, b, m, i); }
+K(GetLocaleInfoW, int, uint32_t l, uint32_t t, uint16_t *o, int n) { const char *v = (t & 0xffff) == 0x59 ? "en" : (t & 0xffff) == 0x5a ? "US" : "en"; if (n > 2) { o[0] = v[0]; o[1] = v[1]; o[2] = 0; } return 3; }
+K(GetLocaleInfoEx, int, void *l, uint32_t t, uint16_t *o, int n) { return w_KERNEL32_GetLocaleInfoW(0, t, o, n); }
+K(GetUserDefaultLCID, uint32_t, void) { return 0x409; }
+K(GetUserDefaultUILanguage, uint16_t, void) { return 0x409; }
+K(GetUserDefaultLangID, uint16_t, void) { return 0x409; }
+K(GetUserDefaultLocaleName, int, uint16_t *o, int n) { const char *s = "en-US"; for (int i = 0; i < 6 && i < n; i++) o[i] = s[i]; return 6; }
+K(AddVectoredExceptionHandler, void *, uint32_t f, void *h) { return (void *)1; }
+K(RemoveVectoredExceptionHandler, uint32_t, void *h) { return 1; }
+K(TryAcquireSRWLockExclusive, int, void **v) { return !pthread_rwlock_trywrlock(srw(v)); }
+K(TryAcquireSRWLockShared, int, void **v) { return !pthread_rwlock_tryrdlock(srw(v)); }
+/* a condition variable with a slim lock: bounded re-checks keep it simple; wake-ups may be spurious, as Windows allows */
+K(SleepConditionVariableSRW, int, void **v, void **l, uint32_t ms, uint32_t f) { pthread_rwlock_unlock(srw(l)); pthread_mutex_lock(&g_sm); uint32_t d = ms > 2 ? 2 : ms; struct timespec ts = {0, d * 1000000}; pthread_cond_timedwait_relative_np(cvp(v), &g_sm, &ts); pthread_mutex_unlock(&g_sm); if (f & 1) pthread_rwlock_rdlock(srw(l)); else pthread_rwlock_wrlock(srw(l)); return 1; }
+K(WaitOnAddress, int, const void *a, const void *c, uint64_t n, uint32_t ms) { uint64_t end = ms == ~0u ? ~0ull : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull; while (!memcmp(a, c, n)) { if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > end) { err(1460); return 0; } pthread_mutex_lock(&g_sm); struct timespec ts = {0, 1000000}; pthread_cond_timedwait_relative_np(&g_sc, &g_sm, &ts); pthread_mutex_unlock(&g_sm); } return 1; }
+K(WakeByAddressSingle, void, void *a) { w64_wake(); }
+K(WakeByAddressAll, void, void *a) { w64_wake(); }
+K(InitOnceExecuteOnce, int, void **o, WINAPI64 int (*f)(void *, void *, void **), void *p, void **c) { static pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER; pthread_mutex_lock(&m); int ok = 1; if (!*o) { void *x = 0; ok = f(o, p, &x); if (ok) *o = (void *)((uint64_t)x | 2); } if (c) *c = (void *)((uint64_t)*o & ~3ull); pthread_mutex_unlock(&m); return ok; }
+K(InitOnceBeginInitialize, int, void **o, uint32_t f, int *p, void **c) { *p = !*o; return 1; }
+K(InitOnceComplete, int, void **o, uint32_t f, void *c) { *o = (void *)2; return 1; }
+K(CreateEventExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return mkev(f & 1, f >> 1 & 1); }
+K(CreateSemaphoreExW, uint64_t, void *s, int i, int m, const void *n, uint32_t f, uint32_t a) { return mksem(i, m); }
+K(CreateWaitableTimerExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return mkev(f & 1, 0); }
+K(SignalObjectAndWait, uint32_t, sobj *a, void *b, uint32_t ms, int al) { w_KERNEL32_SetEvent(a); return waitn(1, &b, 0, ms); }
+K(GetThreadId, uint32_t, obj *o) { uint64_t t = 0; if (o->kind == 1) pthread_threadid_np(o->t, &t); return (uint32_t)t; }
+K(GetCurrentProcessorNumber, uint32_t, void) { return 0; }
+K(GetLogicalProcessorInformation, int, void *b, uint32_t *n) { *n = 0; err(50); return 0; }
+K(SetThreadStackGuarantee, int, uint32_t *n) { return 1; }
+K(SetHandleInformation, int, void *h, uint32_t m, uint32_t f) { return 1; }
+K(SetDllDirectoryW, int, const void *p) { return 1; }
+K(SetDefaultDllDirectories, int, uint32_t f) { return 1; }
+K(FlushInstructionCache, int, void *p, void *a, uint64_t n) { return 1; }
+K(FlushProcessWriteBuffers, void, void) { __sync_synchronize(); }
+K(RaiseFailFastException, void, void *a, void *b, uint32_t f) { fprintf(stderr, "w64: fail fast\n"); abort(); }
+K(HeapSetInformation, int, void *h, int c, void *p, uint64_t n) { return 1; }
+K(HeapValidate, int, void *h, uint32_t f, void *p) { return 1; }
+K(InterlockedPopEntrySList, void *, void **h) { pthread_mutex_lock(&g_sl); void *o = h[1]; if (o) h[1] = *(void **)o; pthread_mutex_unlock(&g_sl); return o; }
+W64(bcryptprimitives, ProcessPrng, int, void *p, uint64_t n) { arc4random_buf(p, n); return 1; }
+K(RtlNtStatusToDosError, uint32_t, uint32_t s) { return 31; }
+K(RtlGetVersion, uint32_t, uint32_t *o) { o[1] = 10; o[2] = 0; o[3] = 19045; return 0; }
+
+K(GetHandleInformation, int, void *h, uint32_t *f) { *f = 0; return 1; }
+K(LockFileEx, int, uint64_t h, uint32_t f, uint32_t r, uint32_t a, uint32_t b, void *o) { return 1; }
+K(UnlockFileEx, int, uint64_t h, uint32_t r, uint32_t a, uint32_t b, void *o) { return 1; }
+K(LockFile, int, uint64_t h, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return 1; }
+K(UnlockFile, int, uint64_t h, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return 1; }
+K(SetFileApisToOEM, void, void) {}
+K(AllocConsole, int, void) { return 0; }
+K(SetConsoleTitleW, int, void *t) { return 1; }
+K(SetConsoleTitleA, int, void *t) { return 1; }
+K(lstrcatW, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while (*p) p++; while ((*p++ = *s++)) ; return d; }
+K(lstrcpyW, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while ((*p++ = *s++)) ; return d; }
+K(lstrcmpW, int, const uint16_t *a, const uint16_t *b) { return cmpw(a, -1, b, -1, 0) - 2; }
+K(lstrcmpiW, int, const uint16_t *a, const uint16_t *b) { return cmpw(a, -1, b, -1, 1) - 2; }
+K(GetComputerNameExW, int, int t, uint16_t *o, uint32_t *n) { const char *c = "MAC"; if (!o || *n < 4) { *n = 4; err(234); return 0; } for (int i = 0; i < 4; i++) o[i] = c[i]; *n = 3; return 1; }
+K(GetComputerNameW, int, uint16_t *o, uint32_t *n) { return w_KERNEL32_GetComputerNameExW(0, o, n); }
+K(NtQueryVolumeInformationFile, uint32_t, void *h, void *io, void *b, uint32_t n, int c) { return 0xc0000002u; }
+K(LoadResource, void *, void *m, void *r) { return 0; }
+K(FindResourceW, void *, void *m, void *n, void *t) { err(1812); return 0; }
+K(FindResourceExW, void *, void *m, void *t, void *n, uint16_t l) { err(1812); return 0; }
+K(FindResourceA, void *, void *m, void *n, void *t) { err(1812); return 0; }
+K(SizeofResource, uint32_t, void *m, void *r) { return 0; }
+K(LockResource, void *, void *r) { return r; }
+K(GetTickCountPrecise, uint64_t, void) { return 0; }
+K(OpenThread, void *, uint32_t a, int i, uint32_t t) { err(87); return 0; }
+K(GetDiskFreeSpaceW, int, const void *p, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { *a = 8; *b = 512; *c = *d = 2000000; return 1; }
+K(GetVolumeInformationW, int, const void *r, uint16_t *n, uint32_t nn, uint32_t *s, uint32_t *m, uint32_t *f, uint16_t *fs, uint32_t fn) { if (n && nn) n[0] = 0; if (s) *s = 1; if (m) *m = 255; if (f) *f = 6; return 1; }
+K(DeviceIoControl, int, void *h, uint32_t c, void *a, uint32_t b, void *d, uint32_t e, uint32_t *r, void *o) { err(1); return 0; }
+K(CreateHardLinkW, int, const void *a, const void *b, void *s) { err(1); return 0; }
+K(GetSystemDefaultLangID, uint16_t, void) { return 0x409; }
+K(IsWow64Process, int, void *p, int *o) { *o = 0; return 1; }
+K(GetModuleHandleExA, int, uint32_t f, const void *n, void **o) { return w_KERNEL32_GetModuleHandleExW(f, n, o); }
+K(SetFilePointerExDummy, int, void) { return 0; }
+K(GetNumberOfProcessorsDummy, int, void) { return 0; }
+K(SetUnhandledExceptionFilterDummy, int, void) { return 0; }
+K(CreateFile2, uint64_t, const uint16_t *n, uint32_t a, uint32_t s, uint32_t d, void *p) { return w_KERNEL32_CreateFileW(n, a, s, 0, d, 0, 0); }
+K(GetFileAttributesExA, int, const char *n, int l, uint8_t *o) { uint16_t w[1024]; w_KERNEL32_MultiByteToWideChar(65001, 0, (const uint8_t *)n, -1, w, 1024); return w_KERNEL32_GetFileAttributesExW(w, l, o); }
+K(PeekNamedPipe, int, void *h, void *b, uint32_t n, uint32_t *r, uint32_t *a, uint32_t *l) { if (a) *a = 0; return 1; }
+K(CreateProcessW, int, void *a, void *b, void *c, void *d, int e, uint32_t f, void *g, void *h, void *i, void *j) { err(50); return 0; }
+K(OpenProcess, void *, uint32_t a, int i, uint32_t p) { err(5); return 0; }
+K(ReadConsoleW, int, void *h, uint16_t *o, uint32_t n, uint32_t *r, void *c) { char b[512]; if (!fgets(b, n < 512 ? n : 512, stdin)) { *r = 0; return 1; } int k = 0; for (; b[k]; k++) o[k] = (uint8_t)b[k]; *r = k; return 1; }

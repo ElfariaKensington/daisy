@@ -1,0 +1,138 @@
+[
+ {
+  "name": "jq",
+  "dir": "jq",
+  "exe": "jq-windows-amd64.exe",
+  "cmds": [
+   "echo '{\"a\":[1,2,{\"b\":\"x\"}]}' > t.json",
+   "@ -c '.a[2].b, (.a[0:2]|add)' t.json"
+  ],
+  "expect": [
+   "\"x\"",
+   "\n3"
+  ]
+ },
+ {
+  "name": "rg",
+  "dir": "rg",
+  "exe": "rg.exe",
+  "cmds": [
+   "printf 'alpha\\nbeta42\\ngamma\\n' > t.txt",
+   "@ -n 'b.ta[0-9]+' t.txt"
+  ],
+  "expect": [
+   "2:.*beta42|beta42"
+  ]
+ },
+ {
+  "name": "sevenzip",
+  "dir": "sevenzip/x64",
+  "exe": "7za.exe",
+  "cmds": [
+   "seq 1 200000 > s.txt; rm -f s.7z; rm -rf x",
+   "@ a -bd -mmt4 s.7z s.txt",
+   "@ x -bd -ox s.7z",
+   "cmp s.txt x/s.txt && echo IDENTICAL"
+  ],
+  "expect": [
+   "Everything is Ok",
+   "IDENTICAL"
+  ]
+ },
+ {
+  "name": "sqlite",
+  "dir": "sqlite",
+  "exe": "sqlite3.exe",
+  "cmds": [
+   "rm -f t.db",
+   "@ t.db 'create table t(a,b); insert into t values(1,2.5),(3,4.25); select sum(a),sum(b) from t;'",
+   "@ t.db 'select count(*) from t;'"
+  ],
+  "expect": [
+   "4\\|6.75",
+   "\n2"
+  ]
+ },
+ {
+  "name": "curl",
+  "dir": "curl",
+  "exe": "curl.exe",
+  "cmds": [
+   "@ --version",
+   "echo hello > h.txt; @ -s file:///C:/daisy/h.txt"
+  ],
+  "expect": [
+   "libcurl/8",
+   "hello"
+  ]
+ },
+ {
+  "name": "chocdoom",
+  "dir": "chocdoom",
+  "exe": "chocolate-doom.exe",
+  "gui": 1,
+  "copy": [
+   "freedoom/**/freedoom1.wad"
+  ],
+  "env": [
+   "W64_ARGS=-iwad,freedoom1.wad,-nogui,-window"
+  ],
+  "secs": 20
+ },
+ {
+  "name": "heretic",
+  "dir": "heretic",
+  "exe": "chocolate-heretic-setup.exe", "events": "4000:key:125;5000:key:126;6000:key:125;7000:key:126;8000:key:125",
+  "gui": 1,
+  "secs": 12
+ },
+ {
+  "name": "crispy",
+  "dir": "crispy",
+  "exe": "crispy-doom.exe",
+  "gui": 1,
+  "copy": [
+   "freedoom/**/freedoom1.wad"
+  ],
+  "env": [
+   "W64_ARGS=-iwad,freedoom1.wad,-window"
+  ],
+  "secs": 20
+ },
+ {
+  "name": "nx",
+  "dir": "nx",
+  "exe": "nx.exe",
+  "gui": 1,
+  "secs": 20
+ },
+ {
+  "name": "rnd",
+  "dir": "rnd",
+  "exe": "rocksndiamonds.exe",
+  "gui": 1,
+  "secs": 25
+ },
+ {
+  "name": "openttd",
+  "dir": "openttd",
+  "exe": "openttd.exe",
+  "gui": 1,
+  "copy": [],
+  "secs": 20
+ },
+ {
+  "name": "scummvm",
+  "dir": "scummvm",
+  "exe": "scummvm.exe",
+  "gui": 1,
+  "secs": 25
+ },
+ {
+  "name": "supertux",
+  "dir": "supertux",
+  "exe": "supertux2.exe", "env": ["W64_ARGS=--renderer,sdl"],
+  "gui": 1,
+  "secs": 25
+ }
+]

@@ -73,7 +73,10 @@ static uint32_t rs_serialize(uint32_t ver, const uint8_t *d, t12 **out) { /* D3D
     set32(&w, so, w.n - b); for (uint32_t i = 0; i < ns * 13; i++) put32(&w, S[i]);
     uint32_t h[9] = {0x43425844, 0, 0, 0, 0, 1, w.n, 1, 36}; memcpy(w.p, h, 36); set32(&w, 40, w.n - 44); *out = mkblob(w.p, w.n); free(w.p); return 0; }
 W64(d3d12, D3D12SerializeRootSignature, uint32_t, const uint8_t *d, uint32_t ver, t12 **o, t12 **e) { if (e) *e = 0; return rs_serialize(1, d, o); }
-W64(d3d12, D3D12SerializeVersionedRootSignature, uint32_t, const uint8_t *d, t12 **o, t12 **e) { if (e) *e = 0; uint32_t v = *(uint32_t *)d; if (v > 2) { once12("root signature 1.2 not handled"); return E_INVALIDARG; } return rs_serialize(v, d + 8, o); }
+W64(d3d12, D3D12SerializeVersionedRootSignature, uint32_t, const uint8_t *d, t12 **o, t12 **e) { if (e) *e = 0; uint32_t v = *(uint32_t *)d; if (v > 3) { once12("root signature newer than 1.2 not handled"); return E_INVALIDARG; } if (v < 3) return rs_serialize(v, d + 8, o);
+    /* 1.2 is 1.1 with a flags word after each static sampler: written as 1.1 */
+    uint8_t q[40]; memcpy(q, d + 8, 40); uint32_t ns; memcpy(&ns, q + 16, 4); const uint8_t *ss = *(const uint8_t **)(q + 24); uint8_t *t = ns ? malloc(52 * (size_t)ns) : 0; for (uint32_t i = 0; i < ns; i++) memcpy(t + 52 * i, ss + 56 * i, 52); memcpy(q + 24, &t, 8);
+    uint32_t r = rs_serialize(2, q, o); free(t); return r; }
 W64(d3d12, D3D12GetDebugInterface, uint32_t, const void *i, void **o) { if (o) *o = 0; return E_NOINTERFACE; }
 W64(d3d12, D3D12GetInterface, uint32_t, const void *c, const void *i, void **o) { if (o) *o = 0; return E_NOINTERFACE; }
 W64(d3d12, D3D12EnableExperimentalFeatures, uint32_t, uint32_t n, void *a, void *b, void *c) { return E_NOINTERFACE; }
@@ -189,8 +192,20 @@ M(ID3D12Resource, GetDesc, uint8_t *, t12 *t, uint8_t *r) { memcpy(r, t->desc, 5
 M(ID3D12Resource2, GetDesc1, uint8_t *, t12 *t, uint8_t *r) { memcpy(r, t->desc, 56); memset(r + 52, 0, 12); return r; }
 M(ID3D12Resource, GetGPUVirtualAddress, uint64_t, t12 *t) { return t->va; }
 M(ID3D12Resource, GetHeapProperties, uint32_t, t12 *t, uint32_t *h, uint32_t *f) { if (h) { uint32_t v[5] = {t->heap, 0, 0, 1, 1}; memcpy(h, v, 20); } if (f) *f = 0; return 0; }
-M(ID3D12Resource, WriteToSubresource, uint32_t, t12 *t, uint32_t s, const void *b, const void *p, uint32_t r, uint32_t d) { once12("WriteToSubresource refused"); return E_FAIL; }
-M(ID3D12Resource, ReadFromSubresource, uint32_t, t12 *t, void *p, uint32_t r, uint32_t d, uint32_t s, const void *b) { once12("ReadFromSubresource refused"); return E_FAIL; }
+/* CPU copies into or out of one subresource of a texture, through a staging buffer, finished before returning (the app orders them with its fences) */
+static uint32_t subres12(t12 *t, uint32_t s, const uint32_t *b, void *p, uint32_t rp, uint32_t dp, int wr) { @autoreleasepool { id<MTLTexture> x = t->tex; if (!x || !p) return E_INVALIDARG;
+    uint32_t mips = (uint32_t)x.mipmapLevelCount, lv = s % mips, sl = s / mips, td = x.textureType == MTLTextureType3D; if (!td && sl >= x.arrayLength) return E_INVALIDARG;
+    uint32_t W = mipd(x.width, lv), H = mipd(x.height, lv), Z = td ? mipd(x.depth, lv) : 1, x0 = b ? b[0] : 0, y0 = b ? b[1] : 0, z0 = b ? b[2] : 0, x1 = b ? b[3] : W, y1 = b ? b[4] : H, z1 = b ? b[5] : Z;
+    if (x1 <= x0 || y1 <= y0 || z1 <= z0 || x1 > W || y1 > H || z1 > Z) return E_INVALIDARG; fmtinfo f = fi(RD32(t->desc, 32), 0); uint32_t blk = f.blk ? f.blk : 1, bpp = f.bpp ? f.bpp : 4;
+    uint64_t rows = (y1 - y0 + blk - 1) / blk, rb = (uint64_t)(x1 - x0 + blk - 1) / blk * bpp, img = rp * rows; if (rp < rb) return E_INVALIDARG; if (z1 - z0 > 1 && dp < img) return E_INVALIDARG; if (z1 - z0 > 1) img = dp;
+    id<MTLBuffer> g = [g_dev newBufferWithLength:img * (z1 - z0) options:MTLResourceStorageModeShared]; if (!g) return 0x8007000eu; [g autorelease];
+    for (uint32_t z = 0; wr && z < z1 - z0; z++) memcpy((uint8_t *)g.contents + img * z, (const uint8_t *)p + (uint64_t)dp * z, img);
+    id<MTLCommandBuffer> c = [g12q[0] commandBuffer]; id<MTLBlitCommandEncoder> e = [c blitCommandEncoder]; MTLOrigin o = {x0, y0, z0}; MTLSize sz = {x1 - x0, y1 - y0, z1 - z0};
+    if (wr) [e copyFromBuffer:g sourceOffset:0 sourceBytesPerRow:rp sourceBytesPerImage:img sourceSize:sz toTexture:x destinationSlice:td ? 0 : sl destinationLevel:lv destinationOrigin:o];
+    else [e copyFromTexture:x sourceSlice:td ? 0 : sl sourceLevel:lv sourceOrigin:o sourceSize:sz toBuffer:g destinationOffset:0 destinationBytesPerRow:rp destinationBytesPerImage:img];
+    [e endEncoding]; [c commit]; [c waitUntilCompleted]; for (uint32_t z = 0; !wr && z < z1 - z0; z++) memcpy((uint8_t *)p + (uint64_t)dp * z, (uint8_t *)g.contents + img * z, img); return 0; } }
+M(ID3D12Resource, WriteToSubresource, uint32_t, t12 *t, uint32_t s, const uint32_t *b, const void *p, uint32_t r, uint32_t d) { return subres12(t, s, b, (void *)p, r, d, 1); }
+M(ID3D12Resource, ReadFromSubresource, uint32_t, t12 *t, void *p, uint32_t r, uint32_t d, uint32_t s, const uint32_t *b) { return subres12(t, s, b, p, r, d, 0); }
 M(ID3D12Resource1, GetProtectedResourceSession, uint32_t, t12 *t, const void *i, void **o) { *o = 0; return 0x887a0002u; }
 /* ---- descriptors */
 M(ID3D12Device, CreateDescriptorHeap, uint32_t, t12 *t, const uint32_t *d, const void *iid, t12 **out) { @autoreleasepool { t12 *o = mk12(T_DHEAP, "ID3D12DescriptorHeap", "ID3D12Object ID3D12DeviceChild ID3D12Pageable"); o->htype = d[0]; o->nslots = d[1]; o->hflags = d[2]; o->slots = calloc(d[1] + 1, sizeof(slot));

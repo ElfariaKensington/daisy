@@ -550,3 +550,7 @@ C(_findnext64i32, int, ffind *h, void *o) { return fnext(h, o, 1, 0); }
 C(_wfindnext64, int, ffind *h, void *o) { return fnext(h, o, 0, 1); }
 C(_wfindnext64i32, int, ffind *h, void *o) { return fnext(h, o, 1, 1); }
 C(_findclose, int, ffind *h) { if ((int64_t)h == -1 || !h) return -1; closedir(h->d); free(h); return 0; }
+C(_get_initial_wide_environment, uint16_t **, void) { return *w_msvcrt___p__wenviron(); }
+static int g_nerr64 = 43; static const char *g_errs64[44];
+C(__sys_nerr, int *, void) { return &g_nerr64; }
+C(__sys_errlist, const char **, void) { if (!g_errs64[1]) for (int i = 0; i < 44; i++) g_errs64[i] = strdup(strerror(i)); return g_errs64; }

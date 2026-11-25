@@ -15,7 +15,7 @@ for e in L:
     for extra in e.get('copy', []):
         for f in glob.glob(f'{D}/{extra}', recursive=True): sh(['cp', '-R', f, folder])
     for rnd in range(2 if e.get('gui') else 1):
-        o = sh([f'{H}/.venv/bin/python', '-I', f'{H}/tools/daisy64.py', folder, os.path.basename(hit[0]), n, '--shaders', learn] + (['--skip', e['skip']] if 'skip' in e else []) + (['--post', '1'] if 'events' in e else []))
+        o = sh([f'{H}/.venv/bin/python', '-I', f'{H}/tools/daisy64.py', folder, os.path.basename(hit[0]), n, '--shaders', learn] + (['--skip', e['skip']] if 'skip' in e else []) + (['--post', '1'] if 'events' in e else []) + (['--plugins'] if 'plugins' in e else []))
         bad = [l for l in o.split('\n') if re.search(r'error|Undefined|REFUSED|not handled,|not a 64|writable and exec', l)]
         if 'rwx' not in o.split('\n')[0:1][0] and not re.search(r'-rwx', o): why = 'build: ' + ' '.join(bad)[:200] + (o[-150:] if not bad else ''); break
         if e.get('gui'):

@@ -20,7 +20,15 @@ def visit(f):
         if x.endswith('.dll') and x not in skip and not x.startswith(NATIVE) and (x.encode() in b or x.encode('utf-16le') in b):
             try: visit(x)
             except Exception as e: print('not built', x, e)
-visit(exe.lower()); base = 0x200000000; regs = []
+plug = []   # add-in libraries below the program's folder are built in too
+for d, _, fs in os.walk(folder):
+    for f in fs:
+        if f.lower().endswith('.pyd') or (d.rstrip('/') != folder.rstrip('/') and f.lower().endswith('.dll') and '--plugins' in sys.argv): files.setdefault(f.lower(), os.path.join(d, f)); plug.append(f.lower())
+for f in sorted(plug):
+    try:
+        if pe64.PE64(files[f]).is64 and f not in skip: visit(f)
+    except Exception as e: print('not built', f, e)
+order = [f for f in order if f != exe.lower()]; seen.discard(exe.lower()); visit(exe.lower()); base = 0x200000000; regs = []
 for i, f in enumerate(order):
     pe64.inspect(files[f]); p = pe64.PE64(files[f]); pfx = 'm%d' % i; b = None
     if f != exe.lower(): b = base; base += (p.size + 0x2ffffff) & ~0xffffff
@@ -34,9 +42,9 @@ if opt('--post'): shutil.copy(H + '/tests/d3d11/post.m', B + '/src/post.m')
 sh = opt('--shaders'); res = B + '/Resources'; os.makedirs(res)
 if sh and any(f.endswith('.dxbc') for f in os.listdir(sh)): subprocess.run([sys.executable, '-I', H + '/tools/build_dx11lib.py', sh, res], check=True)
 host = os.environ.get('DAISY_HOST', 'daisy-host'); R = f'pe2mac-run/app_{name}'
-script = f'''cd {R} && clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
+script = f'''cd {R} && rm -f bin && clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
 A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp Resources/* $A/Contents/Resources/ 2>/dev/null
 printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><false/></dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
 subprocess.run(['ssh', host, f'rm -rf {R}/src {R}/Resources; mkdir -p {R}/data'], check=True); subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', f'{host}:{R}/'], check=True)
-subprocess.run(['rsync', '-a', '--exclude', '*.exe', '--exclude', '*.zip', folder.rstrip('/') + '/', f'{host}:{R}/data/'], check=True)
+subprocess.run(['rsync', '-a', '--exclude', '*.exe', folder.rstrip('/') + '/', f'{host}:{R}/data/'], check=True)
 subprocess.run(['ssh', host, 'bash -s'], input=script, text=True)

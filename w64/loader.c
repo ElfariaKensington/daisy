@@ -99,7 +99,7 @@ int w64_load(const w64_mod *m) {
 }
 /* A handle to one of our own (native) DLLs is the address of its name; a built module's handle is its base. */
 void *w64_module(const char *name) {
-    char b[128]; snprintf(b, sizeof b, "%s%s", name, strchr(name, '.') ? "" : ".dll");
+    for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') name = q + 1; char b[256]; snprintf(b, sizeof b, "%s%s", name, strchr(name, '.') ? "" : ".dll"); if (b[0] && b[strlen(b) - 1] == '.') b[strlen(b) - 1] = 0;
     for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
@@ -115,6 +115,6 @@ void *w64_proc(void *h, const char *fn) {
 }
 const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a - g_mods[i]->base < g_mods[i]->size) return g_mods[i]; return 0; }
 int w64_argc; char **w64_argv; const w64_mod *w64_main;
-int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; *(uint64_t *)(w64_peb + 0x10) = m->base; if (getenv("W64_ROOT") && chdir(getenv("W64_ROOT"))) perror("W64_ROOT"); if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
+int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; static char a0[300]; snprintf(a0, sizeof a0, "C:\\daisy\\%s", m->name); if (argc > 0) argv[0] = a0; *(uint64_t *)(w64_peb + 0x10) = m->base; if (getenv("W64_ROOT") && chdir(getenv("W64_ROOT"))) perror("W64_ROOT"); if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
 void *w64_proc_or_missing(const char *dll, const char *name) { void *f = find_native(dll, name); if (f) return f; char *w; asprintf(&w, "%s!%s", dll, name); return missing_stub(w); }
 void *w64_native_fn(const char *dll, const char *name) { return find_native(dll, name); }

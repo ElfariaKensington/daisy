@@ -157,3 +157,10 @@ Game data: the project's free shareware spawn.mpq. discord_game_sdk.dll is not r
 `tools/daisy64.py <folder> <exe> <name>` inspects, rewrites and bundles; `tools/run64.sh` runs; a learn run collected its 12
 shaders, the next build had all of them. Result: menus, new hero, town, character sheet, save file, sound at 22050 Hz, 118-120 fps
 (display limit). Keyboard and clicks were posted inside the app. Not there: network, gamepads, clipboard, GDI drawing.
+
+## 13. Test farm (2026-11-24, paused at the usage limit)
+tests/farm.json + tools/farm.py; downloads in ~/Work/pe2mac-data/farm. W64_SOFT=1 = discovery only (missing functions answer 0), never a pass.
+RUNS: DevilutionX, Chocolate Doom, Crispy Doom (35 fps; last two ran in a W64_SOFT run with no missing call logged; pictures not viewed).
+Open: jq rg 7za sqlite curl, heretic-setup, nx, rnd, openttd, scummvm, supertux. A soft run of these was going when paused.
+Known missing kinds: OpenGL, networking, dialogs/GDI text, Win64 older tests not rerun after this batch. No 32-bit farm program yet.
+the user: delete farm downloads/builds once done (only farm ones; keep BF2, Diablo). Nothing deleted yet.

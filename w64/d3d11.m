@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "d3d11_vtbl.h"
 void *w64_proc_or_missing(const char *dll, const char *name);
 #define E_INVALIDARG 0x80070057u

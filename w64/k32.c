@@ -396,12 +396,6 @@ K(lstrcmpiW, int, const uint16_t *a, const uint16_t *b) { return cmpw(a, -1, b, 
 K(GetComputerNameExW, int, int t, uint16_t *o, uint32_t *n) { const char *c = "MAC"; if (!o || *n < 4) { *n = 4; err(234); return 0; } for (int i = 0; i < 4; i++) o[i] = c[i]; *n = 3; return 1; }
 K(GetComputerNameW, int, uint16_t *o, uint32_t *n) { return w_KERNEL32_GetComputerNameExW(0, o, n); }
 K(NtQueryVolumeInformationFile, uint32_t, void *h, void *io, void *b, uint32_t n, int c) { return 0xc0000002u; }
-K(LoadResource, void *, void *m, void *r) { return 0; }
-K(FindResourceW, void *, void *m, void *n, void *t) { err(1812); return 0; }
-K(FindResourceExW, void *, void *m, void *t, void *n, uint16_t l) { err(1812); return 0; }
-K(FindResourceA, void *, void *m, void *n, void *t) { err(1812); return 0; }
-K(SizeofResource, uint32_t, void *m, void *r) { return 0; }
-K(LockResource, void *, void *r) { return r; }
 K(GetTickCountPrecise, uint64_t, void) { return 0; }
 K(OpenThread, void *, uint32_t a, int i, uint32_t t) { err(87); return 0; }
 K(GetDiskFreeSpaceW, int, const void *p, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { *a = 8; *b = 512; *c = *d = 2000000; return 1; }

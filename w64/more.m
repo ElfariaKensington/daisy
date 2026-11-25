@@ -62,22 +62,12 @@ W64(oleaut32, SysStringByteLen, uint32_t, void *b) { return blen(b); }
 W64(oleaut32, SysAllocStringByteLen, void *, const void *s, uint32_t n) { return bs(s, n); }
 W64(oleaut32, VariantClear, uint32_t, uint16_t *v) { if (v[0] == 8) bfree(*(void **)(v + 4)); memset(v, 0, 24); return 0; }
 W64(oleaut32, VariantCopy, uint32_t, uint16_t *d, const uint16_t *s) { if (d == s) return 0; if (d[0] == 8) bfree(*(void **)(d + 4)); memcpy(d, s, 24); if (s[0] == 8) { void *b = *(void **)(s + 4); *(void **)(d + 4) = b ? bs(b, blen(b)) : 0; } return 0; }
-W64(user32, CharUpperW, uint64_t, uint64_t s) { if (s < 0x10000) return towupper((int)s); for (uint16_t *q = (uint16_t *)s; *q; q++) *q = towupper(*q); return s; }
 W64(user32, CharPrevExA, const char *, uint16_t cp, const char *s, const char *p, uint32_t f) { return p > s ? p - 1 : s; }
 /* clipboard: text on the Mac pasteboard. GlobalAlloc memory is plain memory here. */
 static void *g_clip;
-W64(user32, CloseClipboard, int, void) { return 1; }
-W64(user32, EmptyClipboard, int, void) { [[NSPasteboard generalPasteboard] clearContents]; return 1; }
-W64(user32, GetClipboardData, void *, uint32_t f) { @autoreleasepool { NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]; if (!s || f != 13) return 0; free(g_clip); NSUInteger n = s.length; uint16_t *p = malloc(n * 2 + 2); [s getCharacters:p range:NSMakeRange(0, n)]; p[n] = 0; g_clip = p; return p; } }
-W64(user32, SetClipboardData, void *, uint32_t f, const uint16_t *p) { if (f == 13 && p) @autoreleasepool { [[NSPasteboard generalPasteboard] setString:[NSString stringWithCharacters:p length:wl(p)] forType:NSPasteboardTypeString]; } return (void *)p; }
 /* dialogs from templates are not drawn yet; say so and answer cancel */
-W64(user32, DialogBoxParamW, int64_t, void *i, void *t, void *w, void *p, int64_t l) { fprintf(stderr, "w64: dialog box not shown\n"); return -1; }
-W64(user32, GetDlgItem, void *, void *w, int i) { return 0; }
-W64(user32, EndDialog, int, void *w, int64_t r) { return 0; }
-W64(user32, SetDlgItemTextW, int, void *w, int i, void *t) { return 0; }
-W64(user32, SendDlgItemMessageW, int64_t, void *w, int i, uint32_t m, uint64_t a, int64_t b) { return 0; }
 W64(user32, ChangeDisplaySettingsW, int, void *m, uint32_t f) { return 0; }
-NO(user32, SetClassLongPtrW, 0, 0) NO(user32, SetClassLongPtrA, 0, 0)
+
 /* C library */
 W64(msvcrt, _j0, double, double x) { return j0(x); }
 W64(msvcrt, _j1, double, double x) { return j1(x); }

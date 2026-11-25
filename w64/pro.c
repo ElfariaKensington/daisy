@@ -95,7 +95,6 @@ K(GetLongPathNameA, uint32_t, const char *a, char *o, uint32_t n) { uint32_t k =
 K(GetTempFileNameW, uint32_t, const uint16_t *d, const uint16_t *pre, uint32_t u, uint16_t *o) { for (int tries = 0; tries < 64; tries++) { uint32_t v = u ? u & 0xffff : arc4random_uniform(0xffff) + 1; int k = 0; for (; d[k] && k < 240; k++) o[k] = d[k]; if (k && o[k - 1] != '\\') o[k++] = '\\'; for (int i = 0; i < 3 && pre && pre[i]; i++) o[k++] = pre[i]; char b[16]; snprintf(b, 16, "%X.tmp", v); n2w(b, o + k, 12); if (u) return v; char h[1024], q[1024]; if (!w64_wide(o, h, 1024) || !w64_hpath(h, q, 1024)) return 0; int f = open(q, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR, 0600); if (f >= 0) { close(f); return v; } if (errno != EEXIST) { err(3); return 0; } } err(80); return 0; }
 K(NeedCurrentDirectoryForExePathW, int, void *p) { return 1; }
 K(GetNumaHighestNodeNumber, int, uint32_t *o) { *o = 0; return 1; }
-K(FreeResource, int, void *p) { return 0; }
 K(GetVolumePathNameW, int, const uint16_t *p, uint16_t *o, uint32_t n) { n2w("C:\\", o, n); return 1; }
 K(GetConsoleWindow, void *, void) { return 0; }
 K(GetConsoleCursorInfo, int, void *h, uint32_t *o) { o[0] = 25; o[1] = 1; return 1; }
@@ -172,10 +171,10 @@ NO(imm32, ImmAssociateContextEx, 0, 1) NO(imm32, ImmGetDefaultIMEWnd, 0, 0) NO(i
 NO(ole32, OleSetClipboard, 0, 0) NO(ole32, OleGetClipboard, 0, 0x80004005) NO(ole32, OleFlushClipboard, 0, 0) NO(ole32, OleIsCurrentClipboard, 0, 1) NO(ole32, ReleaseStgMedium, 0, 0) NO(ole32, CoLockObjectExternal, 0, 0)
 W64(ole32, CoCreateGuid, uint32_t, uint8_t *u) { arc4random_buf(u, 16); u[7] = (u[7] & 15) | 0x40; u[8] = (u[8] & 63) | 0x80; return 0; }
 W64(ole32, StringFromGUID2, int, const uint8_t *g, uint16_t *o, int n) { char b[48]; uint32_t a; uint16_t c, d; memcpy(&a, g, 4); memcpy(&c, g + 4, 2); memcpy(&d, g + 6, 2); int k = snprintf(b, 48, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", a, c, d, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); if (n < k + 1) return 0; n2w(b, o, n); return k + 1; }
-NO(shell32, SHGetFileInfoW, 0, 0) NO(shell32, SHGetStockIconInfo, 0, 0x80004005) NO(shell32, SHCreateItemFromParsingName, 0, 0x80070002) NO(shell32, SHGetMalloc, 0, 0x80004005) NO(shell32, SHGetPathFromIDListW, 0, 0) NO(shell32, SHGetKnownFolderIDList, 0, 0x80070002)
+NO(shell32, SHGetFileInfoW, 0, 0) NO(shell32, SHGetStockIconInfo, 0, 0x80004005) NO(shell32, SHGetMalloc, 0, 0x80004005) NO(shell32, SHGetPathFromIDListW, 0, 0) NO(shell32, SHGetKnownFolderIDList, 0, 0x80070002)
 NO(wtsapi32, WTSQuerySessionInformationW, 0, 0) NO(KERNEL32, GetGeoInfoW, 0, 0) NO(KERNEL32, GetUserGeoID, 0, 244) NO(KERNEL32, FindFirstChangeNotificationW, 50, ~0ull) NO(KERNEL32, GetVolumePathNamesForVolumeNameW, 18, 0) NO(KERNEL32, GetVolumeNameForVolumeMountPointW, 18, 0) NO(KERNEL32, CheckRemoteDebuggerPresent, 0, 0) NO(KERNEL32, WTSGetActiveConsoleSessionId, 0, 1) NO(KERNEL32, GetProductInfo, 0, 0) NO(KERNEL32, SetSearchPathMode, 0, 1) NO(KERNEL32, RegisterWaitForSingleObject, 50, 0) NO(KERNEL32, UnregisterWaitEx, 0, 1) NO(KERNEL32, DisconnectNamedPipe, 0, 0)
 W64(KERNEL32, NtQueryTimerResolution, uint32_t, uint32_t *a, uint32_t *b, uint32_t *c) { *a = 156250; *b = 5000; *c = 10000; return 0; }
-NO(gdi32, GetBkMode, 0, 1) NO(gdi32, SetGraphicsMode, 0, 1) NO(gdi32, SetWorldTransform, 0, 1) NO(gdi32, SaveDC, 0, 1) NO(gdi32, RestoreDC, 0, 1) NO(gdi32, SelectClipRgn, 0, 1) NO(gdi32, OffsetRgn, 0, 1) NO(gdi32, SetLayout, 0, 0) NO(gdi32, AddFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontResourceExW, 0, 0)
+NO(gdi32, SetGraphicsMode, 0, 1) NO(gdi32, SetWorldTransform, 0, 1) NO(gdi32, SetLayout, 0, 0) NO(gdi32, AddFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontResourceExW, 0, 0)
 C(_get_initial_narrow_environment, char **, void) { extern char **environ; return environ; }
 C(copysignf, float, float a, float b) { return copysignf(a, b); }
 C(_get_timezone, int, int *o) { time_t t = time(0); struct tm m; localtime_r(&t, &m); *o = -(int)m.tm_gmtoff; return 0; }

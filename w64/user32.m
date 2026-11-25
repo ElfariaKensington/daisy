@@ -76,7 +76,7 @@ U(CreateWindowExA, w64win *, uint32_t ex, const char *c, const char *t, uint32_t
 U(CreateWindowExW, w64win *, uint32_t ex, const uint16_t *c, const uint16_t *t, uint32_t st, int x, int y, int w, int h, void *p, void *m, void *i, void *pr) { char a[64], b[256]; int at = (uint64_t)c < 0x10000; return mkwin(at ? 0 : nrw(c, a, 64), at ? (uint64_t)c : 0, nrw(t, b, 256), ex, st, x, y, w, h, i, pr); }
 NSView *w64_view(void *h) { return ((w64win *)h)->win.contentView; }
 U(ShowWindow, int, w64win *w, int c) { int was = w->shown; if (c) showwin(w); else { [w->win orderOut:nil]; w->shown = 0; } return was; }
-U(DestroyWindow, int, w64win *w) { wsend(w, 2, 0, 0); [w->win orderOut:nil]; for (int i = 0; i < g_nw; i++) if (g_w[i] == w) g_w[i] = 0; if (g_focus == w) g_focus = 0; return 1; }
+U(DestroyWindow, int, w64win *w) { if (!w) return 0; wsend(w, 2, 0, 0); [w->win orderOut:nil]; for (int i = 0; i < g_nw; i++) if (g_w[i] == w) g_w[i] = 0; if (g_focus == w) g_focus = 0; return 1; }
 U(UpdateWindow, int, void *w) { return 1; }
 U(IsWindow, int, w64win *w) { for (int i = 0; i < g_nw; i++) if (w && g_w[i] == w) return 1; return 0; }
 U(IsWindowVisible, int, w64win *w) { return w && w->shown; }
@@ -185,8 +185,8 @@ U(GetMessageTime, int, void) { return (int)(clock_gettime_nsec_np(CLOCK_UPTIME_R
 U(GetMessageExtraInfo, int64_t, void) { return 0; }
 U(GetDoubleClickTime, uint32_t, void) { return 500; }
 U(GetClipboardSequenceNumber, uint32_t, void) { return (uint32_t)[NSPasteboard generalPasteboard].changeCount; }
-U(IsClipboardFormatAvailable, int, uint32_t f) { return 0; }
-U(OpenClipboard, int, void *w) { return 0; }
+U(IsClipboardFormatAvailable, int, uint32_t f) { return f == 13 && [[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]] != nil; }
+U(OpenClipboard, int, void *w) { return 1; }
 U(SetTimer, uint64_t, void *w, uint64_t i, uint32_t ms, void *f) { return i ? i : 1; }
 U(KillTimer, int, void *w, uint64_t i) { return 1; }
 U(GetMenu, void *, void *w) { return 0; }

@@ -82,7 +82,7 @@
  {
   "name": "heretic",
   "dir": "heretic",
-  "exe": "chocolate-heretic-setup.exe", "events": "4000:key:125;5000:key:126;6000:key:125;7000:key:126;8000:key:125",
+  "exe": "chocolate-heretic.exe", "copy": ["blasphemer/**/BLASPHEM.WAD","blasphemer/**/blasphem.wad"], "env": ["W64_ARGS=-iwad,blasphem.wad,-window"],
   "gui": 1,
   "secs": 12
  },
@@ -124,7 +124,7 @@
  {
   "name": "scummvm",
   "dir": "scummvm",
-  "exe": "scummvm.exe",
+  "exe": "scummvm.exe", "env": ["W64_ARGS=--gfx-mode=surfacesdl"],
   "gui": 1,
   "secs": 25
  },

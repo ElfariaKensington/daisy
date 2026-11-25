@@ -42,6 +42,9 @@ static void *find_native(const char *dll, const char *fn) {
     int crt = !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll");
     if (!strcasecmp(dll, "libgcc_s_seh-1.dll")) dll = "libgcc_s_seh_1.dll"; if (!strcasecmp(dll, "dxgi.dll") || 0) {}
     const char *want = crt ? "msvcrt.dll" : !strncasecmp(dll, "api-ms-win-", 11) || !strcasecmp(dll, "ntdll.dll") || !strcasecmp(dll, "kernelbase.dll") ? "KERNEL32.dll" : dll;
+    const char *w64_ws_ord(int); if (fn[0] == '#' && (!strcasecmp(want, "ws2_32.dll") || !strcasecmp(want, "wsock32.dll"))) { const char *q = w64_ws_ord(atoi(fn + 1)); if (q) fn = q; }
+    const char *w64_ole_ord(int); if (fn[0] == '#' && !strcasecmp(want, "oleaut32.dll")) { const char *q = w64_ole_ord(atoi(fn + 1)); if (q) fn = q; }
+    if (!strcasecmp(want, "shfolder.dll")) want = "shell32.dll";
     char dash[96]; snprintf(dash, 96, "%s", want); for (char *q = dash; *q; q++) if (*q == '-') *q = '_'; want = dash;
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
     if (!strcasecmp(want, "ws2_32.dll")) return find_native("wsock32.dll", fn);
@@ -69,6 +72,7 @@ int w64_load(const w64_mod *m) {
             char ord[16]; const char *fn = ord; if (*t >> 63) snprintf(ord, 16, "#%d", (int)(*t & 0xffff)); else fn = AT(m, (uint32_t)*t + 2, char);
             void *f = from ? w64_export(from, fn) : find_native(dll, fn);
             for (int i = 0; !f && !from && i < g_nmods; i++) if (!strncasecmp(g_mods[i]->name, "vcruntime", 9)) f = w64_export(g_mods[i], fn);
+            if (!f && !from && !strcmp(fn, "__CxxFrameHandler")) for (int i = 0; !f && i < g_nmods; i++) f = w64_export(g_mods[i], "__CxxFrameHandler3");
             if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
             *iat = (uint64_t)f;
         }

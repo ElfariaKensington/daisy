@@ -1,0 +1,89 @@
+/* Further Windows calls on the Mac: clipboard, BSTR strings, security tokens, small kernel32 pieces. A device the Mac build does not have answers "not present". */
+#include "w64.h"
+#import <Cocoa/Cocoa.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+void *w64_native_fn(const char *, const char *); int w64_wide(const uint16_t *, char *, int);
+static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
+#define K(n, r, ...) W64(KERNEL32, n, r, __VA_ARGS__)
+#define NO(d, n, code, val) W64(d, n, uint64_t, void) { err(code); return val; }
+/* kernel32 */
+typedef struct { int kind; pthread_t t; int done; uint32_t code; } thr;
+K(GetExitCodeThread, int, thr *o, uint32_t *c) { *c = o && o->kind == 1 && o->done ? o->code : 259; return 1; }
+K(GetExitCodeProcess, int, void *p, uint32_t *c) { *c = 259; return 1; }
+K(GetProcessId, uint32_t, void *p) { return getpid(); }
+K(IsDBCSLeadByte, int, uint8_t c) { return 0; }
+K(IsThreadAFiber, int, void) { return 0; }
+K(HeapCompact, uint64_t, void *h, uint32_t f) { return 1 << 20; }
+K(DebugBreak, void, void) { fprintf(stderr, "w64: DebugBreak\n"); abort(); }
+K(FreeConsole, int, void) { return 1; }
+K(GetLargePageMinimum, uint64_t, void) { return 0; }
+K(IsValidLocale, int, uint32_t l, uint32_t f) { return l == 0x409 || l == 0x400 || l == 0x7f; }
+K(GetThreadLocale, uint32_t, void) { return 0x409; }
+K(EnumSystemLocalesW, int, WINAPI64 int (*f)(const uint16_t *), uint32_t fl) { static const uint16_t l[] = {'0','0','0','0','0','4','0','9',0}; f(l); return 1; }
+K(DosDateTimeToFileTime, int, uint16_t d, uint16_t t, uint64_t *o) { struct tm m = {0}; m.tm_year = (d >> 9) + 80; m.tm_mon = ((d >> 5) & 15) - 1; m.tm_mday = d & 31; m.tm_hour = t >> 11; m.tm_min = (t >> 5) & 63; m.tm_sec = (t & 31) * 2; *o = ((uint64_t)timegm(&m) + 11644473600ull) * 10000000ull; return 1; }
+K(GetDateFormatW, int, uint32_t l, uint32_t f, const uint16_t *st, const uint16_t *fm, uint16_t *o, int n) { char b[32]; time_t t = time(0); struct tm m; localtime_r(&t, &m); int y = m.tm_year + 1900, mo = m.tm_mon + 1, d = m.tm_mday; if (st) { y = st[0]; mo = st[1]; d = st[3]; } int k = snprintf(b, 32, "%d/%d/%d", mo, d, y) + 1; if (n) for (int i = 0; i < k && i < n; i++) o[i] = b[i]; return k; }
+K(GetTimeFormatW, int, uint32_t l, uint32_t f, const uint16_t *st, const uint16_t *fm, uint16_t *o, int n) { char b[32]; time_t t = time(0); struct tm m; localtime_r(&t, &m); int h = m.tm_hour, mi = m.tm_min, s = m.tm_sec; if (st) { h = st[4]; mi = st[5]; s = st[6]; } int k = snprintf(b, 32, "%d:%02d:%02d %s", h % 12 ? h % 12 : 12, mi, s, h < 12 ? "AM" : "PM") + 1; if (n) for (int i = 0; i < k && i < n; i++) o[i] = b[i]; return k; }
+K(GetLogicalDriveStringsW, uint32_t, uint32_t n, uint16_t *o) { static const uint16_t s[] = {'C', ':', '\\', 0, 0}; if (n >= 5) memcpy(o, s, 10); return n >= 5 ? 4 : 5; }
+K(GetDriveTypeA, uint32_t, const char *n) { return 3; }
+K(QueryDosDeviceW, uint32_t, void *a, void *b, uint32_t n) { err(2); return 0; }
+K(MoveFileExA, int, const char *a, const char *b, uint32_t f) { uint16_t x[1024], y[1024]; int i; for (i = 0; a[i] && i < 1023; i++) x[i] = (uint8_t)a[i]; x[i] = 0; for (i = 0; b && b[i] && i < 1023; i++) y[i] = (uint8_t)b[i]; y[i] = 0; return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(x, b ? y : 0, f); }
+K(MoveFileWithProgressW, int, void *a, void *b, void *cb, void *d, uint32_t f) { return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(a, b, f); }
+K(CreateToolhelp32Snapshot, void *, uint32_t f, uint32_t p) { err(5); return (void *)-1; }
+K(GetDynamicTimeZoneInformation, uint32_t, int32_t *o) { memset(o, 0, 432); o[0] = -(int32_t)([NSTimeZone localTimeZone].secondsFromGMT / 60); return 0; }
+NO(KERNEL32, Process32First, 18, 0) NO(KERNEL32, Process32Next, 18, 0) NO(KERNEL32, Module32First, 18, 0) NO(KERNEL32, Module32Next, 18, 0)
+NO(KERNEL32, OpenEventW, 2, 0) NO(KERNEL32, OpenFileMappingW, 2, 0) NO(KERNEL32, FindFirstStreamW, 38, ~0ull) NO(KERNEL32, FindNextStreamW, 38, 0) NO(KERNEL32, GetOverlappedResult, 6, 0)
+NO(KERNEL32, WaitNamedPipeA, 2, 0) NO(KERNEL32, WaitNamedPipeW, 2, 0) NO(KERNEL32, CreateSymbolicLinkW, 1314, 0) NO(KERNEL32, CancelIo, 6, 0) NO(KERNEL32, GetCommState, 6, 0) NO(KERNEL32, SetCommState, 6, 0)
+/* security: the Mac decides; there are no Windows privileges to raise */
+NO(advapi32, LookupPrivilegeValueW, 1313, 0) NO(advapi32, AdjustTokenPrivileges, 1300, 0) NO(advapi32, GetFileSecurityW, 5, 0) NO(advapi32, SetFileSecurityW, 5, 0) NO(advapi32, RegSetValueExW, 5, 5)
+/* no devices of these kinds */
+NO(winmm, midiOutOpen, 0, 2) NO(winmm, midiStreamOpen, 0, 2) NO(winmm, midiOutGetDevCapsA, 0, 2) NO(winmm, midiOutGetDevCapsW, 0, 2) NO(winmm, waveInOpen, 0, 2) NO(winmm, waveInGetDevCapsW, 0, 2) NO(winmm, timeSetEvent, 0, 0) NO(winmm, timeKillEvent, 0, 97)
+NO(winmm, midiOutClose, 0, 5) NO(winmm, midiOutReset, 0, 5) NO(winmm, midiOutShortMsg, 0, 5) NO(winmm, midiOutLongMsg, 0, 5) NO(winmm, midiOutPrepareHeader, 0, 5) NO(winmm, midiOutUnprepareHeader, 0, 5) NO(winmm, midiStreamClose, 0, 5) NO(winmm, midiStreamStop, 0, 5)
+NO(imm32, ImmNotifyIME, 0, 0) NO(imm32, ImmSetCompositionWindow, 0, 0) NO(imm32, ImmSetCandidateWindow, 0, 0) NO(imm32, ImmGetCompositionStringW, 0, 0) NO(imm32, ImmSetCompositionStringW, 0, 0) NO(imm32, ImmGetCandidateListW, 0, 0) NO(imm32, ImmGetProperty, 0, 0)
+NO(setupapi, SetupDiGetDeviceRegistryPropertyA, 13, 0) NO(setupapi, SetupDiGetDeviceInterfaceDetailA, 13, 0) NO(user32, GetRawInputDeviceInfoA, 0, 0xffffffff)
+NO(version, GetFileVersionInfoA, 1812, 0) NO(version, VerQueryValueA, 1812, 0) NO(dbghelp, StackWalk64, 0, 0) NO(dbghelp, SymFromAddr, 487, 0) NO(dbghelp, SymFunctionTableAccess64, 0, 0) NO(dbghelp, SymGetLineFromAddr64, 487, 0) NO(dbghelp, SymGetModuleBase64, 0, 0) NO(avrt, AvSetMmThreadCharacteristicsW, 1552, 0) NO(avrt, AvRevertMmThreadCharacteristics, 6, 0)
+NO(shell32, DragFinish, 0, 0) NO(shell32, DragQueryFileW, 0, 0) NO(shell32, SHAddToRecentDocs, 0, 0)
+/* palettes: a 32-bit screen has none */
+NO(gdi32, CreatePalette, 0, 0) NO(gdi32, RealizePalette, 0, 0) NO(gdi32, SelectPalette, 0, 0) NO(gdi32, EnumFontFamiliesExW, 0, 0) NO(gdi32, GetFontData, 0, 0xffffffff) NO(gdi32, GetGlyphOutlineW, 0, 0xffffffff) NO(gdi32, GetOutlineTextMetricsW, 0, 0) NO(gdi32, SetMapMode, 0, 1) NO(gdi32, DescribePixelFormat, 2000, 0) NO(gdi32, GetPixelFormat, 0, 0) NO(gdi32, SetPixelFormat, 2000, 0)
+/* oleaut32 strings: byte length sits before the text */
+static uint16_t *bs(const void *s, uint32_t n) { uint8_t *p = malloc(n + 8 + 6); if (!p) return 0; *(uint32_t *)(p + 4) = n; if (s) memcpy(p + 8, s, n); else memset(p + 8, 0, n); memset(p + 8 + n, 0, 6); return (uint16_t *)(p + 8); }
+static uint32_t wl(const uint16_t *s) { uint32_t n = 0; while (s[n]) n++; return n; }
+static void bfree(void *b) { if (b) free((uint8_t *)b - 8); }
+static uint32_t blen(void *b) { return b ? ((uint32_t *)b)[-1] : 0; }
+W64(oleaut32, SysAllocString, void *, const uint16_t *s) { return s ? bs(s, wl(s) * 2) : 0; }
+W64(oleaut32, SysAllocStringLen, void *, const uint16_t *s, uint32_t n) { return bs(s, n * 2); }
+W64(oleaut32, SysFreeString, void, void *b) { bfree(b); }
+W64(oleaut32, SysStringLen, uint32_t, void *b) { return blen(b) / 2; }
+W64(oleaut32, SysStringByteLen, uint32_t, void *b) { return blen(b); }
+W64(oleaut32, SysAllocStringByteLen, void *, const void *s, uint32_t n) { return bs(s, n); }
+W64(oleaut32, VariantClear, uint32_t, uint16_t *v) { if (v[0] == 8) bfree(*(void **)(v + 4)); memset(v, 0, 24); return 0; }
+W64(oleaut32, VariantCopy, uint32_t, uint16_t *d, const uint16_t *s) { if (d == s) return 0; if (d[0] == 8) bfree(*(void **)(d + 4)); memcpy(d, s, 24); if (s[0] == 8) { void *b = *(void **)(s + 4); *(void **)(d + 4) = b ? bs(b, blen(b)) : 0; } return 0; }
+const char *w64_ole_ord(int n) { switch (n) { case 2: return "SysAllocString"; case 4: return "SysAllocStringLen"; case 6: return "SysFreeString"; case 7: return "SysStringLen"; case 9: return "VariantClear"; case 10: return "VariantCopy"; case 149: return "SysStringByteLen"; case 150: return "SysAllocStringByteLen"; } return 0; }
+W64(user32, CharUpperW, uint64_t, uint64_t s) { if (s < 0x10000) return towupper((int)s); for (uint16_t *q = (uint16_t *)s; *q; q++) *q = towupper(*q); return s; }
+W64(user32, CharPrevExA, const char *, uint16_t cp, const char *s, const char *p, uint32_t f) { return p > s ? p - 1 : s; }
+/* clipboard: text on the Mac pasteboard. GlobalAlloc memory is plain memory here. */
+static void *g_clip;
+W64(user32, CloseClipboard, int, void) { return 1; }
+W64(user32, EmptyClipboard, int, void) { [[NSPasteboard generalPasteboard] clearContents]; return 1; }
+W64(user32, GetClipboardData, void *, uint32_t f) { @autoreleasepool { NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]; if (!s || f != 13) return 0; free(g_clip); NSUInteger n = s.length; uint16_t *p = malloc(n * 2 + 2); [s getCharacters:p range:NSMakeRange(0, n)]; p[n] = 0; g_clip = p; return p; } }
+W64(user32, SetClipboardData, void *, uint32_t f, const uint16_t *p) { if (f == 13 && p) @autoreleasepool { [[NSPasteboard generalPasteboard] setString:[NSString stringWithCharacters:p length:wl(p)] forType:NSPasteboardTypeString]; } return (void *)p; }
+/* dialogs from templates are not drawn yet; say so and answer cancel */
+W64(user32, DialogBoxParamW, int64_t, void *i, void *t, void *w, void *p, int64_t l) { fprintf(stderr, "w64: dialog box not shown\n"); return -1; }
+W64(user32, GetDlgItem, void *, void *w, int i) { return 0; }
+W64(user32, EndDialog, int, void *w, int64_t r) { return 0; }
+W64(user32, SetDlgItemTextW, int, void *w, int i, void *t) { return 0; }
+W64(user32, SendDlgItemMessageW, int64_t, void *w, int i, uint32_t m, uint64_t a, int64_t b) { return 0; }
+W64(user32, ChangeDisplaySettingsW, int, void *m, uint32_t f) { return 0; }
+/* C library */
+W64(msvcrt, _j0, double, double x) { return j0(x); }
+W64(msvcrt, _j1, double, double x) { return j1(x); }
+W64(msvcrt, _jn, double, int n, double x) { return jn(n, x); }
+W64(msvcrt, _y0, double, double x) { return y0(x); }
+W64(msvcrt, _y1, double, double x) { return y1(x); }
+W64(msvcrt, _yn, double, int n, double x) { return yn(n, x); }
+static WINAPI64 void ti_dtor(void *t) {} static WINAPI64 void cxx_term(void) { fprintf(stderr, "w64: terminate\n"); abort(); }
+__attribute__((used, section("__DATA,w64nat"))) static const w64_native r_ti = {"msvcrt.dll", "??1type_info@@UEAA@XZ", (void *)ti_dtor}, r_tm = {"msvcrt.dll", "?terminate@@YAXXZ", (void *)cxx_term};

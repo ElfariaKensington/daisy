@@ -34,22 +34,6 @@ WM(timeBeginPeriod, uint32_t, uint32_t p) { return 0; }
 WM(timeEndPeriod, uint32_t, uint32_t p) { return 0; }
 WM(timeGetTime, uint32_t, void) { return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); }
 /* ---- sockets: start-up and byte order only; there is no network yet, and calls say so */
-#define WS(n, r, ...) W64(wsock32, n, r, __VA_ARGS__) W64ALIAS(wsock32, ws2_32, n)
-static __thread int g_wse;
-static uint32_t wsstart(uint16_t v, uint8_t *d) { memset(d, 0, 408); memcpy(d, &v, 2); memcpy(d + 2, &v, 2); return 0; }
-W64(wsock32, WSAStartup, uint32_t, uint16_t v, uint8_t *d) { return wsstart(v, d); }
-W64(wsock32, WSACleanup, int, void) { return 0; }
-W64(wsock32, WSAGetLastError, int, void) { return g_wse; }
-W64(wsock32, WSASetLastError, void, int e) { g_wse = e; }
-W64(wsock32, socket, uint64_t, int a, int b, int c) { g_wse = 10050; return ~0ull; }
-W64(ws2_32, WSASocketW, uint64_t, int a, int b, int c, void *i, uint32_t g, uint32_t f) { g_wse = 10050; return ~0ull; }
-W64(wsock32, closesocket, int, uint64_t s) { return 0; }
-W64(wsock32, htons, uint16_t, uint16_t v) { return __builtin_bswap16(v); }
-W64(wsock32, ntohs, uint16_t, uint16_t v) { return __builtin_bswap16(v); }
-W64(wsock32, htonl, uint32_t, uint32_t v) { return __builtin_bswap32(v); }
-W64(wsock32, ntohl, uint32_t, uint32_t v) { return __builtin_bswap32(v); }
-W64(ws2_32, getaddrinfo, int, void *a, void *b, void *c, void **o) { *o = 0; return 11001; }
-W64(ws2_32, freeaddrinfo, void, void *a) {}
 /* ---- random numbers, shell, COM not present, version, registry */
 W64(advapi32, SystemFunction036, uint8_t, void *p, uint32_t n) { arc4random_buf(p, n); return 1; }
 W64(advapi32, CryptAcquireContextA, int, void **h, void *a, void *b, uint32_t t, uint32_t f) { *h = (void *)1; return 1; }
@@ -111,8 +95,6 @@ W64(advapi32, OpenProcessToken, int, void *p, uint32_t a, void **t) { *t = (void
 W64(advapi32, RegCreateKeyExW, int, void *k, void *n, uint32_t r, void *c, uint32_t o, uint32_t s, void *a, void **h, void *d) { return 5; }
 W64(dbghelp, SymInitializeW, int, void *p, void *s, int i) { return 0; }
 W64(dbghelp, SymSetOptions, uint32_t, uint32_t o) { return o; }
-W64(wsock32, gethostname, int, char *o, int n) { snprintf(o, n, "mac"); return 0; }
-W64(wsock32, inet_addr, uint32_t, const char *s) { return 0xffffffff; }
 W64(winmm, timeGetDevCaps, uint32_t, uint32_t *o, uint32_t n) { o[0] = 1; o[1] = 1000000; return 0; }
 W64(winmm, midiOutGetNumDevs, uint32_t, void) { return 0; }
 W64(iphlpapi, GetAdaptersAddresses, uint32_t, uint32_t f, uint32_t g, void *r, void *a, uint32_t *n) { return 232; }

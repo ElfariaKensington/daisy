@@ -12,6 +12,7 @@ def visit(f):
     seen.add(f)
     for d in sorted({d for d, _ in pe64.PE64(files[f]).imports()}):
         if d in files and d not in skip and not d.startswith(NATIVE): visit(d)
+    if any('__CxxFrameHandler' in (n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()) and 'vcruntime140.dll' in files: visit('vcruntime140.dll')
     order.append(f)
 visit(exe.lower()); base = 0x200000000; regs = []
 for i, f in enumerate(order):

@@ -164,3 +164,16 @@ RUNS: DevilutionX, Chocolate Doom, Crispy Doom (35 fps; last two ran in a W64_SO
 Open: jq rg 7za sqlite curl, heretic-setup, nx, rnd, openttd, scummvm, supertux. A soft run of these was going when paused.
 Known missing kinds: OpenGL, networking, dialogs/GDI text, Win64 older tests not rerun after this batch. No 32-bit farm program yet.
 the user: delete farm downloads/builds once done (only farm ones; keep BF2, Diablo). Nothing deleted yet.
+
+## 14. Farm result (2026-11-24 evening, normal runs, no W64_SOFT)
+PROVEN: jq, ripgrep, 7-Zip, SQLite, curl (local file) pass their text checks. Chocolate Doom 35 fps, Crispy Doom 35, Chocolate
+Heretic (Blasphemer), Cave Story NXEngine 48.5, Rocks'n'Diamonds 50, OpenTTD 36.8 (GDI), ScummVM (surface mode, no game loaded),
+SuperTux 66.6 (SDL renderer), DevilutionX 119.5 run; pictures viewed for all but Crispy, DevilutionX (this pass). Nobody has played them; sound not heard.
+By hand: NXEngine uses a newer SDL2.dll because its own only has D3D9/OpenGL. Launch options are in tests/farm.json.
+Packed: tools/pack64.sh -> Desktop/DAISY Games on the 256.
+Design, stated plainly: 64-bit programs keep their own machine code; Windows and Direct3D calls land in our Mac code while it
+runs (w64/). Shaders are done at build. OpenGL was written and REMOVED: it would compile game shaders during play.
+Networking is real sockets but untested against a remote host. Fake answers found and fixed: file listing, socket calls, localeconv.
+OPEN review findings (the user: skip for now): g_err stream lifetime, TLS slot 0 for threads made before the program loads,
+function-table lock, DLL file names in generated assembly.
+TODO: D3D9 64-bit, D3D12, Vulkan, .NET, 16-bit, XAudio2, gamepads, dialogs, more 32-bit programs.

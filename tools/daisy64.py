@@ -21,10 +21,13 @@ def visit(f):
             try: visit(x)
             except Exception as e: print('not built', x, e)
 import re as _re
+AC = _re.compile(r'easyanticheat|battleye|beclient|beservice|equ8|xigncode|nprotect|faceit|mhyprot|punkbuster', _re.I)   # never loaded, faked or bypassed: left out, and the app gets no network (single player only)
+_ac = sorted({n for q, ds, fs in os.walk(opt('--top') or folder) for n in ds + fs if AC.search(n)}); skip |= {f for f in files if AC.search(f)}; offline = '--offline' in sys.argv or bool(_ac)
+if _ac: print('anti-cheat left out:', ', '.join(_ac[:6]), '- built for single player, network off')
 plug = []   # add-in libraries below the program's folder are built in too
 for d, _, fs in os.walk((opt('--top') or folder) if '--plugins' in sys.argv else folder):
     for f in fs:
-        if not _re.match(r'^[A-Za-z0-9._+ -]+$', f): continue
+        if not _re.match(r'^[A-Za-z0-9._+ -]+$', f) or AC.search(f) or AC.search(d): continue
         if f.lower().endswith('.pyd') or (d.rstrip('/') != folder.rstrip('/') and f.lower().endswith('.dll') and '--plugins' in sys.argv): files.setdefault(f.lower(), os.path.join(d, f)); plug.append(f.lower())
 for f in sorted(plug):
     try:
@@ -38,7 +41,7 @@ for i, f in enumerate(order):
     s = open(f'{B}/src/{pfx}.s').read().replace(f'{B}/src/', ''); open(f'{B}/src/{pfx}.s', 'w').write(s)
 open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + ''.join(f'extern const w64_mod {r}_mod;\n' for r in regs) + 'const w64_mod *const app_mods[] = {' + ','.join(f'&{r}_mod' for r in regs) + ',0};\n')
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
-open(B + '/src/exe_main.c', 'w').write(('#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\n' % (_s, opt('--args'), '--jit' in sys.argv)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
+open(B + '/src/exe_main.c', 'w').write(('#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\nint w64_offline = %d;\n' % (_s, opt('--args'), '--jit' in sys.argv, offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
 if opt('--post'): shutil.copy(H + '/tests/d3d11/post.m', B + '/src/post.m')
@@ -46,6 +49,7 @@ sh = opt('--shaders'); res = B + '/Resources'; os.makedirs(res)
 if sh and any(f.endswith('.dxbc') for f in os.listdir(sh)): subprocess.run([sys.executable, '-I', H + '/tools/build_dx11lib.py', sh, res], check=True)
 sc = opt('--sc')   # Direct3D 12: requests saved by a learning run -> converted shaders
 if sc and os.path.isdir(sc):
+    subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gsmerge.py'), sc], check=True)
     subprocess.run([os.path.expanduser('~/Work/pe2mac-data/dxilconv/conv12'), sc, sc + '/out'], check=True); shutil.copytree(sc + '/out', res + '/sc')
 host = os.environ.get('DAISY_HOST', 'daisy-host'); R = f'pe2mac-run/app_{name}'
 script = f'''cd {R} && rm -f bin && clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20

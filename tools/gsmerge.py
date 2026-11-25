@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""gsmerge.py <learn dir>: a geometry shader that only copies its triangle (and names a layer or viewport) is folded into the vertex
+shader, once, at build. Every <merged>_<vs>_<gs>_<rs>.reqm becomes <merged>.dxc and a vs_<merged>_<rs>.req for conv12."""
+import glob, os, re, subprocess, sys, tempfile
+DXC = os.environ.get('DAISY_DXC', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/bin/dxc'))
+LIB = os.environ.get('DAISY_DXLIB', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/lib/libdxcompiler.dylib'))
+ASM = os.environ.get('DAISY_DXASM', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxasm'))
+def text(p): return subprocess.run([DXC, '-dumpbin', p], capture_output=True, text=True, errors='replace').stdout
+def md(t): return {int(m[1]): m[2] for m in re.finditer(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', t, re.M)}
+def refs(s): return [None if x.strip() == 'null' else int(x.strip()[1:]) for x in s.split(',')]
+def sig(t, which):
+    """[(metadata number, fields)] of the input (0) or output (1) signature"""
+    m = md(t); e = re.search(r'^!dx\.entryPoints = !\{!(\d+)', t, re.M); ent = re.findall(r'!(\d+)|null', m[int(e[1])].split('", ', 1)[1])
+    s = refs(m[int(ent[0])])[which]; return [(i, m[i]) for i in refs(m[s])] if s is not None else []
+F = re.compile(r'i32 (\d+), !"([^"]*)", i8 (\d+), i8 (\d+), !(\d+), i8 (\d+), i32 (\d+), i8 (\d+), i32 (-?\d+), i8 (-?\d+), (.*)$')
+def passthrough(g):
+    """{output element: input element} of a copying geometry shader, else a reason"""
+    body = g[g.index('define void'):]; body = body[:body.index('\n}')]; ld = {}; out = {}; cur = {}; vert = 0; m = {}; col = {}
+    for l in body.split('\n')[1:]:
+        l = l.split(' ; ')[0].strip()
+        if not l or l.startswith(';') or l == 'ret void' or l.endswith(':'): continue
+        x = re.match(r'(%\S+) = call \S+ @dx\.op\.loadInput\.\w+\(i32 4, i32 (\d+), i32 (\d+), i8 (\d+), i32 (\d+)\)', l)
+        if x: ld[x[1]] = tuple(int(x[k]) for k in range(2, 6)); continue
+        x = re.match(r'call void @dx\.op\.storeOutput\.\w+\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), \S+ (\S+)\)', l)
+        if x:
+            if x[4] not in ld: return 'an output is not an input'
+            cur[(int(x[1]), int(x[2]), int(x[3]))] = ld[x[4]]; continue
+        if re.match(r'call void @dx\.op\.emit(Then)?(CutStream|Stream|CutStream)\(', l) or 'dx.op.emitStream' in l or 'dx.op.emitThenCutStream' in l:
+            for (o, r, c), (i, r2, c2, v) in cur.items():
+                if (r, c) != (r2, c2): return 'an output mixes components'
+                if m.setdefault(o, i) != i: return 'an output comes from two inputs'
+                col.setdefault(o, set()).add(v == vert)
+            vert += 1; continue
+        if 'dx.op.cutStream' in l: continue
+        return 'it computes: ' + l[:70]
+    if vert != 3: return f'it emits {vert} vertices'
+    oe = {int(F.match(s)[1]): F.match(s) for _, s in sig(g, 1)}
+    for o, same in col.items():
+        # a layer or viewport may come from any corner; everything else must come from its own
+        if False in same and oe[o][4] not in ('4', '5'): return 'corners are reordered'
+    return m
+def merge(v, g):
+    m = passthrough(g)
+    if isinstance(m, str): return m
+    gi = {int(F.match(s)[1]): F.match(s) for _, s in sig(g, 0)}; go = {int(F.match(s)[1]): F.match(s) for _, s in sig(g, 1)}; gm = md(g); vm = md(v)
+    nxt = max(vm) + 1; extra = []; done = set()
+    for o, i in sorted(m.items()):
+        a = gi[i]; want = (a[2].lower(), gm[int(a[5])])
+        for n, s in sig(v, 1):
+            b = F.match(s)
+            if n in done or (b[2].lower(), vm[int(b[5])]) != want: continue
+            x = go[o]; extra.append(f'!{nxt} = !{{{gm[int(x[5])]}}}')
+            new = f'!{n} = !{{i32 {b[1]}, !"{x[2]}", i8 {b[3]}, i8 {x[4]}, !{nxt}, i8 {x[6]}, i32 {b[7]}, i8 {b[8]}, i32 {b[9]}, i8 {b[10]}, {b[11]}}}'
+            old = f'!{n} = !{{{s}}}'
+            if v.count(old) != 1: return 'signature line not unique'
+            v = v.replace(old, new); nxt += 1; done.add(n); break
+        else: return f'no vertex output {want}'
+    return (v.rstrip() + '\n' + '\n'.join(extra) + '\n',)
+def main(d):
+    ok = bad = 0
+    for p in sorted(glob.glob(d + '/*.reqm')):
+        mh, vh, gh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vs_{mh}_{rs}.req'
+        if os.path.exists(req): continue
+        if not os.path.exists(f'{d}/{mh}.dxc'):
+            r = merge(text(f'{d}/{vh}.dxc'), text(f'{d}/{gh}.dxc'))
+            if isinstance(r, str): print(f'geometry shader {gh}: not folded, {r}'); bad += 1; continue
+            with tempfile.TemporaryDirectory() as t:
+                open(t + '/a.ll', 'w').write(r[0]); q = subprocess.run([ASM, t + '/a.ll', f'{d}/{mh}.dxc', LIB], capture_output=True, text=True)
+            if q.returncode: print(f'geometry shader {gh}: assemble: {q.stdout[:200]}'); bad += 1; continue
+        open(req, 'w').close(); ok += 1
+    print(f'{ok} geometry shaders folded, {bad} not')
+if __name__ == '__main__': main(sys.argv[1])

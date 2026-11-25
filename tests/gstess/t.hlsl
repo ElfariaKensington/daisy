@@ -1,0 +1,16 @@
+cbuffer C:register(b0){float4x4 m;float2 sz;};
+StructuredBuffer<float4> tint:register(t0);
+struct V{float3 p:POSITION;float4 c:COLOR0;float s:SIZE;};
+struct O{float4 p:SV_Position;float4 c:COLOR0;float s:SIZE;};
+O vs(V i,uint id:SV_InstanceID){O o;o.p=mul(m,float4(i.p,1));o.p.x+=id*0.5;o.c=i.c;o.s=i.s;return o;}
+struct G{float4 p:SV_Position;float4 c:COLOR0;float2 uv:TEXCOORD0;};
+[maxvertexcount(6)] void gs(point O i[1],uint pid:SV_PrimitiveID,inout TriangleStream<G> st){G g;
+ for(uint k=0;k<4;k++){float2 q=float2(k&1,k>>1);g.p=i[0].p+float4((q*2-1)*sz*i[0].s,0,0);g.c=i[0].c*tint[pid&1];g.uv=q;st.Append(g);} st.RestartStrip();}
+float4 ps(G i):SV_Target{return i.c;}
+struct H{float4 p:CP;float4 c:COLOR0;};
+struct F{float e[3]:SV_TessFactor;float n:SV_InsideTessFactor;};
+F pc(InputPatch<O,3> i){F f;f.e[0]=f.e[1]=f.e[2]=sz.x;f.n=sz.y;return f;}
+[domain("tri")][partitioning("fractional_odd")][outputtopology("triangle_cw")][outputcontrolpoints(3)][patchconstantfunc("pc")]
+H hs(InputPatch<O,3> i,uint k:SV_OutputControlPointID){H h;h.p=i[k].p;h.c=i[k].c;return h;}
+struct D{float4 p:SV_Position;float4 c:COLOR0;};
+[domain("tri")] D ds(F f,float3 b:SV_DomainLocation,const OutputPatch<H,3> i){D d;d.p=i[0].p*b.x+i[1].p*b.y+i[2].p*b.z;d.p.xy*=1+0.3*(b.x*b.y+b.y*b.z+b.z*b.x);d.c=i[0].c*b.x+i[1].c*b.y+i[2].c*b.z;return d;}

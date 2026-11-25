@@ -193,6 +193,11 @@ static int vwfmt(uint16_t *o, uint64_t n, const uint16_t *f, mva a) {   /* in a 
     if (n) o[i] = 0;
     free(out); return (uint64_t)r < n ? r : -1; }
 C(swprintf_s, int, uint16_t *o, uint64_t n, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
+#define UP(n, ...) W64(USER32, n, int, __VA_ARGS__)
+UP(wvsprintfA, char *o, const char *f, mva a) { return vfmt(o, 1024, f, a); }
+UP(wvsprintfW, uint16_t *o, const uint16_t *f, mva a) { return vwfmt(o, 1024, f, a); }
+UP(wsprintfA, char *o, const char *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vfmt(o, 1024, f, a); __builtin_ms_va_end(a); return r; }
+UP(wsprintfW, uint16_t *o, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, 1024, f, a); __builtin_ms_va_end(a); return r; }
 C(_vsnwprintf, int, uint16_t *o, uint64_t n, const uint16_t *f, mva a) { return vwfmt(o, n, f, a); }
 C(_snwprintf_s, int, uint16_t *o, uint64_t n, uint64_t c, const uint16_t *f, ...) { mva a; __builtin_ms_va_start(a, f); int r = vwfmt(o, n, f, a); __builtin_ms_va_end(a); return r; }
 static int vscan(const char *s, const char *f, mva a) { void *p[10]; for (int i = 0; i < 10; i++) p[i] = __builtin_va_arg(a, void *);

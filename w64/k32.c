@@ -41,7 +41,8 @@ K(CreateThread, uint64_t, void *sa, uint64_t stk, void *f, void *arg, uint32_t f
 uint32_t w64_wait1(void *, uint32_t); void w64_wake(void);
 K(WaitForSingleObject, uint32_t, void *o, uint32_t ms) { return w64_wait1(o, ms); }
 void w64_timer_close(void *);
-K(CloseHandle, int, uint64_t h) { w64_timer_close((void *)h); if (h >= 0x100 && h < 0x10000) return !close((int)h - 0x100); return 1; }
+void w64_unname(uint64_t);
+K(CloseHandle, int, uint64_t h) { if (h > 0x10000) w64_unname(h); w64_timer_close((void *)h); if (h >= 0x100 && h < 0x10000) return !close((int)h - 0x100); return 1; }
 /* condition variables live in the program's 8-byte slot as a pointer */
 static pthread_cond_t *cvp(void **v) { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; if (!__atomic_load_n(v, __ATOMIC_ACQUIRE)) { pthread_mutex_lock(&m); if (!*v) { pthread_cond_t *c = malloc(sizeof *c); pthread_cond_init(c, 0); __atomic_store_n(v, c, __ATOMIC_RELEASE); } pthread_mutex_unlock(&m); } return *v; }
 K(InitializeConditionVariable, void, void **v) { *v = 0; }
@@ -178,7 +179,15 @@ K(MapViewOfFileEx, void *, mapobj *o, uint32_t acc, uint32_t hi, uint32_t lo, ui
 K(UnmapViewOfFile, int, void *p) { int ok = 0; pthread_mutex_lock(&g_mvm); for (int i = 0; i < 1024; i++) if (g_mv[i].p == p) { munmap(p, g_mv[i].n); g_mv[i].p = 0; ok = 1; break; } pthread_mutex_unlock(&g_mvm); return ok; }
 K(FlushViewOfFile, int, void *p, uint64_t n) { return !msync(p, n, MS_SYNC); }
 /* events, semaphores, mutexes and waiting on any mix of them: one lock, one condition */
-typedef struct { int kind, manual, sig, max; pthread_t owner; int depth; } sobj; static pthread_mutex_t g_sm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sc = PTHREAD_COND_INITIALIZER;
+typedef struct { int kind, manual, sig, max; pthread_t owner; int depth; } sobj;
+/* named objects: one name is one object inside this program; the second creation says ERROR_ALREADY_EXISTS */
+static struct { char n[260]; int kind, refs; uint64_t h; } g_nm[256]; static pthread_mutex_t g_nmm = PTHREAD_MUTEX_INITIALIZER;
+static const char *nmkey(const void *n, int wide, char *b) { if (!n) return 0; int i = 0; if (wide) for (const uint16_t *s = n; s[i] && i < 259; i++) b[i] = (char)(s[i] > 126 ? '?' : s[i]); else for (const char *s = n; s[i] && i < 259; i++) b[i] = s[i]; b[i] = 0; if (!strncmp(b, "Local\\", 6)) return b + 6; if (!strncmp(b, "Global\\", 7)) return b + 7; return i ? b : 0; }
+static uint64_t named(int kind, const void *n, int wide, uint64_t (^make)(void)) { char b[260]; const char *k = nmkey(n, wide, b); if (!k) { uint64_t h = make ? make() : 0; err(h ? 0 : 2); return h; }
+    pthread_mutex_lock(&g_nmm); int fr = -1; uint64_t h = 0; for (int i = 0; i < 256; i++) { if (!g_nm[i].refs) { if (fr < 0) fr = i; continue; } if (strcmp(g_nm[i].n, k)) continue; if (g_nm[i].kind != kind) { pthread_mutex_unlock(&g_nmm); err(6); return 0; } g_nm[i].refs++; h = g_nm[i].h; pthread_mutex_unlock(&g_nmm); err(make ? 183 : 0); return h; }
+    if (make) { h = make(); if (fr >= 0 && h) { snprintf(g_nm[fr].n, 260, "%s", k); g_nm[fr].kind = kind; g_nm[fr].refs = 1; g_nm[fr].h = h; } err(0); } else err(2); pthread_mutex_unlock(&g_nmm); return h; }
+void w64_unname(uint64_t h) { pthread_mutex_lock(&g_nmm); for (int i = 0; i < 256; i++) if (g_nm[i].refs && g_nm[i].h == h) { g_nm[i].refs--; break; } pthread_mutex_unlock(&g_nmm); }
+static pthread_mutex_t g_sm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sc = PTHREAD_COND_INITIALIZER;
 #define EV 10
 static uint64_t mkev(int man, int init) { sobj *o = calloc(1, sizeof *o); o->kind = EV; o->manual = man; o->sig = init; err(0); return (uint64_t)o; }
 static int known(void *h) { uint64_t v = (uint64_t)h; return v > 0x10000 && v != ~0ull; }
@@ -193,17 +202,17 @@ void w64_wake(void) { pthread_mutex_lock(&g_sm); pthread_cond_broadcast(&g_sc); 
 uint32_t w64_wait1(void *h, uint32_t ms) { return waitn(1, &h, 0, ms); }
 K(WaitForMultipleObjects, uint32_t, uint32_t n, void **h, int all, uint32_t ms) { return waitn(n, h, all, ms); }
 K(WaitForSingleObjectEx, uint32_t, void *h, uint32_t ms, int al) { return waitn(1, &h, 0, ms); }
-K(CreateEventA, uint64_t, void *s, int m, int i, const void *n) { return mkev(m, i); }
-K(CreateEventW, uint64_t, void *s, int m, int i, const void *n) { return mkev(m, i); }
+K(CreateEventA, uint64_t, void *s, int m, int i, const void *n) { return named(1, n, 0, ^{ return mkev(m, i); }); }
+K(CreateEventW, uint64_t, void *s, int m, int i, const void *n) { return named(1, n, 1, ^{ return mkev(m, i); }); }
 K(SetEvent, int, sobj *o) { pthread_mutex_lock(&g_sm); o->sig = 1; pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); return 1; }
 K(ResetEvent, int, sobj *o) { pthread_mutex_lock(&g_sm); o->sig = 0; pthread_mutex_unlock(&g_sm); return 1; }
 static uint64_t mksem(int i, int m) { sobj *o = calloc(1, sizeof *o); o->kind = EV + 1; o->sig = i; o->max = m; err(0); return (uint64_t)o; }
-K(CreateSemaphoreA, uint64_t, void *s, int i, int m, const void *n) { return mksem(i, m); }
-K(CreateSemaphoreW, uint64_t, void *s, int i, int m, const void *n) { return mksem(i, m); }
+K(CreateSemaphoreA, uint64_t, void *s, int i, int m, const void *n) { return named(2, n, 0, ^{ return mksem(i, m); }); }
+K(CreateSemaphoreW, uint64_t, void *s, int i, int m, const void *n) { return named(2, n, 1, ^{ return mksem(i, m); }); }
 K(ReleaseSemaphore, int, sobj *o, int n, int32_t *p) { pthread_mutex_lock(&g_sm); int ok = o->sig + n <= o->max; if (p) *p = o->sig; if (ok) { o->sig += n; pthread_cond_broadcast(&g_sc); } pthread_mutex_unlock(&g_sm); if (!ok) err(298); return ok; }
 static uint64_t mkmtx(int own) { sobj *o = calloc(1, sizeof *o); o->kind = EV + 2; if (own) { o->owner = pthread_self(); o->depth = 1; } err(0); return (uint64_t)o; }
-K(CreateMutexA, uint64_t, void *s, int own, const void *n) { return mkmtx(own); }
-K(CreateMutexW, uint64_t, void *s, int own, const void *n) { return mkmtx(own); }
+K(CreateMutexA, uint64_t, void *s, int own, const void *n) { return named(3, n, 0, ^{ return mkmtx(own); }); }
+K(CreateMutexW, uint64_t, void *s, int own, const void *n) { return named(3, n, 1, ^{ return mkmtx(own); }); }
 K(ReleaseMutex, int, sobj *o) { pthread_mutex_lock(&g_sm); int ok = o->depth && pthread_equal(o->owner, pthread_self()); if (ok && !--o->depth) pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); if (!ok) err(288); return ok; }
 K(InitializeCriticalSectionEx, int, pthread_mutex_t **c, uint32_t n, uint32_t f) { return w_KERNEL32_InitializeCriticalSectionAndSpinCount(c, n); }
 K(TryEnterCriticalSection, int, pthread_mutex_t **c) { return !pthread_mutex_trylock(*c); }
@@ -393,8 +402,17 @@ K(WakeByAddressAll, void, void *a) { w64_wake(); }
 K(InitOnceExecuteOnce, int, void **o, WINAPI64 int (*f)(void *, void *, void **), void *p, void **c) { static pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER; pthread_mutex_lock(&m); int ok = 1; if (!*o) { void *x = 0; ok = f(o, p, &x); if (ok) *o = (void *)((uint64_t)x | 2); } if (c) *c = (void *)((uint64_t)*o & ~3ull); pthread_mutex_unlock(&m); return ok; }
 K(InitOnceBeginInitialize, int, void **o, uint32_t f, int *p, void **c) { *p = !*o; return 1; }
 K(InitOnceComplete, int, void **o, uint32_t f, void *c) { *o = (void *)2; return 1; }
-K(CreateEventExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return mkev(f & 1, f >> 1 & 1); }
-K(CreateSemaphoreExW, uint64_t, void *s, int i, int m, const void *n, uint32_t f, uint32_t a) { return mksem(i, m); }
+K(CreateEventExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return named(1, n, 1, ^{ return mkev(f & 1, f >> 1 & 1); }); }
+K(CreateEventExA, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return named(1, n, 0, ^{ return mkev(f & 1, f >> 1 & 1); }); }
+K(CreateMutexExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return named(3, n, 1, ^{ return mkmtx(f & 1); }); }
+K(CreateMutexExA, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return named(3, n, 0, ^{ return mkmtx(f & 1); }); }
+K(OpenEventA, uint64_t, uint32_t a, int i, const void *n) { return named(1, n, 0, 0); }
+K(OpenEventW, uint64_t, uint32_t a, int i, const void *n) { return named(1, n, 1, 0); }
+K(OpenSemaphoreA, uint64_t, uint32_t a, int i, const void *n) { return named(2, n, 0, 0); }
+K(OpenSemaphoreW, uint64_t, uint32_t a, int i, const void *n) { return named(2, n, 1, 0); }
+K(OpenMutexA, uint64_t, uint32_t a, int i, const void *n) { return named(3, n, 0, 0); }
+K(OpenMutexW, uint64_t, uint32_t a, int i, const void *n) { return named(3, n, 1, 0); }
+K(CreateSemaphoreExW, uint64_t, void *s, int i, int m, const void *n, uint32_t f, uint32_t a) { return named(2, n, 1, ^{ return mksem(i, m); }); }
 K(CreateWaitableTimerExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t a) { return mkev(f & 1, 0); }
 K(SignalObjectAndWait, uint32_t, sobj *a, void *b, uint32_t ms, int al) { w_KERNEL32_SetEvent(a); return waitn(1, &b, 0, ms); }
 K(GetThreadId, uint32_t, obj *o) { uint64_t t = 0; if (o->kind == 1) pthread_threadid_np(o->t, &t); return (uint32_t)t; }

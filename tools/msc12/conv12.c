@@ -17,6 +17,14 @@ int main(int c, char **v) {
         size_t n, m; snprintf(p, 1200, "%s/%s.dxc", v[1], sh); uint8_t *b = rd(p, &n); snprintf(p, 1200, "%s/%s.rts", v[1], rs); uint8_t *r = rd(p, &m); if (!b || !r) { printf("%s: no input\n", nm); bad++; continue; }
         IRError *er = 0; IRVersionedRootSignatureDescriptor *rd_ = IRVersionedRootSignatureDescriptorCreateFromBlob(r, m, &er);
         if (!rd_) { printf("%s: root signature %d\n", nm, er ? IRErrorGetCode(er) : -1); bad++; continue; }
+        IRRootParameter1 xp[96]; if (!strcmp(k, "vx")) { /* merged stages: the hidden buffers come after the game's own root parameters */
+            char t[1200]; snprintf(t, 1200, "%s/%s.pull", v[1], sh); size_t tn; uint8_t *tb = rd(t, &tn); int np = 0; if (tb) { char q[16] = {0}; memcpy(q, tb, tn < 15 ? tn : 15); np = atoi(q); free(tb); }
+            if (rd_->version == IRRootSignatureVersion_1_0) { IRRootSignatureDescriptor *q = &rd_->desc_1_0; IRRootParameter *xq = (IRRootParameter *)xp; if (np < 2 || q->NumParameters + np > 96) { printf("%s: hidden buffers %d\n", nm, np); bad++; continue; } memcpy(xq, q->pParameters, q->NumParameters * sizeof *xq);
+                for (int i = 0; i < np; i++) { IRRootParameter *z = &xq[q->NumParameters + i]; memset(z, 0, sizeof *z); z->ParameterType = IRRootParameterTypeSRV; z->Descriptor.ShaderRegister = i; z->Descriptor.RegisterSpace = 2000; z->ShaderVisibility = IRShaderVisibilityAll; }
+                q->pParameters = xq; q->NumParameters += np; } else {
+            IRRootSignatureDescriptor1 *q = &rd_->desc_1_1; if (np < 2 || q->NumParameters + np > 96) { printf("%s: hidden buffers %d\n", nm, np); bad++; continue; } memcpy(xp, q->pParameters, q->NumParameters * sizeof *xp);
+            for (int i = 0; i < np; i++) { IRRootParameter1 *z = &xp[q->NumParameters + i]; memset(z, 0, sizeof *z); z->ParameterType = IRRootParameterTypeSRV; z->Descriptor.ShaderRegister = i; z->Descriptor.RegisterSpace = 2000; z->ShaderVisibility = IRShaderVisibilityAll; }
+            q->pParameters = xp; q->NumParameters += np; } }
         IRRootSignature *root = IRRootSignatureCreateFromDescriptor(rd_, &er); if (!root) { printf("%s: root create %d\n", nm, er ? IRErrorGetCode(er) : -1); bad++; continue; }
         IRCompiler *co = IRCompilerCreate(); IRCompilerSetGlobalRootSignature(co, root); IRCompilerSetMinimumDeploymentTarget(co, IROperatingSystem_macOS, "14.0.0"); IRCompilerSetMinimumGPUFamily(co, IRGPUFamilyMetal3);
         IRCompilerSetValidationFlags(co, IRCompilerValidationFlagNone); IRCompilerIgnoreRootSignature(co, true); IRCompilerSetCompatibilityFlags(co, (getenv("DAISY_BOUNDS") ? IRCompatibilityFlagBoundsCheck : 0) | IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagPositionInvariance);

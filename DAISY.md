@@ -177,3 +177,9 @@ Networking is real sockets but untested against a remote host. Fake answers foun
 OPEN review findings (the user: skip for now): g_err stream lifetime, TLS slot 0 for threads made before the program loads,
 function-table lock, DLL file names in generated assembly.
 TODO: D3D9 64-bit, D3D12, Vulkan, .NET, 16-bit, XAudio2, gamepads, dialogs, more 32-bit programs.
+
+## Geometry shaders and tessellation (Direct3D 12)
+`tools/stagemerge.py` joins vertex + geometry, or vertex + hull + domain, into one vertex shader at build; it reads its own vertices.
+Test: `tests/gstess` (Windows program; want geometry 768, tessellation 564 pixels, same on M1 and RTX 5060).
+Limits: tessellation uses a fixed grid of 16 per edge with edges snapped to whole factors (no smooth fractional steps, no isolines); quad patches assemble
+but are untested; not handled: tessellation + geometry together, indirect draws into these, strips with adjacency, stream output, Direct3D 11.

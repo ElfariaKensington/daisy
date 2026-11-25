@@ -2,6 +2,7 @@
 """gsmerge.py <learn dir>: a geometry shader that only copies its triangle (and names a layer or viewport) is folded into the vertex
 shader, once, at build. Every <merged>_<vs>_<gs>_<rs>.reqm becomes <merged>.dxc and a vs_<merged>_<rs>.req for conv12."""
 import glob, os, re, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import stagemerge
 DXC = os.environ.get('DAISY_DXC', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/bin/dxc'))
 LIB = os.environ.get('DAISY_DXLIB', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/lib/libdxcompiler.dylib'))
 ASM = os.environ.get('DAISY_DXASM', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxasm'))
@@ -68,5 +69,20 @@ def main(d):
                 open(t + '/a.ll', 'w').write(r[0]); q = subprocess.run([ASM, t + '/a.ll', f'{d}/{mh}.dxc', LIB], capture_output=True, text=True)
             if q.returncode: print(f'geometry shader {gh}: assemble: {q.stdout[:200]}'); bad += 1; continue
         open(req, 'w').close(); ok += 1
-    print(f'{ok} geometry shaders folded, {bad} not')
+    for p in sorted(glob.glob(d + '/*.reqx')):
+        # the general case: geometry or tessellation stages become part of one vertex shader (stagemerge.py)
+        mh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vx_{mh}_{rs}.req'
+        L = open(p).read().split('\n'); vh, gh, hh, dh, cps = L[0].split()
+        if os.path.exists(req) or (gh != '-' and os.path.exists(f'{d}/vs_{int(vh, 16) * 31 % 2**64 ^ int(gh, 16):016x}_{rs}.req')): continue
+        lay = [(a[0], *map(int, a[1:])) for a in (x.split() for x in L[1:]) if len(a) == 7]; T = lambda h: None if h == '-' else text(f'{d}/{h}.dxc')
+        try: r = stagemerge.merge(T(vh), lay, gs=T(gh), hs=T(hh), ds=T(dh), cps=int(cps))
+        except Exception as e: r = f'{type(e).__name__} {e}'
+        if isinstance(r, str): print(f'merged stages {mh}: {r}'); bad += 1; continue
+        with tempfile.TemporaryDirectory() as t:
+            open(t + '/a.ll', 'w').write(r[0]); q = subprocess.run([ASM, t + '/a.ll', f'{d}/{mh}.dxc', LIB, 'inline'], capture_output=True, text=True)
+        if q.returncode: print(f'merged stages {mh}: assemble: {q.stdout[:200]}'); bad += 1; continue
+        n = r[1]; s = ' '.join(map(str, [2 + len(n['slots']), n['nv'], n['vpp'], n['out'], *n['slots']])); os.makedirs(d + '/out', exist_ok=True)
+        for f in (f'{d}/{mh}.pull', f'{d}/out/vx_{mh}_{rs}.pull'): open(f, 'w').write(s + '\n')
+        open(req, 'w').close(); ok += 1
+    print(f'{ok} geometry/tessellation stages merged, {bad} not')
 if __name__ == '__main__': main(sys.argv[1])

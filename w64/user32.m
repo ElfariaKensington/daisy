@@ -138,7 +138,8 @@ U(GetKeyboardLayoutList, int, int n, void **o) { if (n > 0) o[0] = (void *)0x040
 #define YES1(n) U(n, uint64_t, void) { return 1; }
  NON(SetClipboardViewer) NON(ChangeClipboardChain)                NON(IsHungAppWindow) NON(IsTouchWindow) NON(RegisterTouchWindow) NON(UnregisterTouchWindow) NON(GetTouchInputInfo) NON(CloseTouchInputHandle) NON(RegisterPowerSettingNotification) NON(UnregisterPowerSettingNotification)  NON(GetCursorInfo)   NON(FindWindowA)   NON(ToAscii) 
      YES1(ChangeWindowMessageFilterEx) YES1(CreateCursor)
-U(SystemParametersInfoA, int, uint32_t a, uint32_t b, void *p, uint32_t f) { return 0; }
+void *w64_native_fn(const char *, const char *);
+U(SystemParametersInfoA, int, uint32_t a, uint32_t b, void *p, uint32_t f) { WINAPI64 int (*g)(uint32_t, uint32_t, void *, uint32_t) = (void *)w64_native_fn("USER32.dll", "SystemParametersInfoW"); return g && a != 0x29 && a != 0x73 && a != 0x1f ? g(a, b, p, f) : 0; }
 U(RegisterDeviceNotificationW, void *, void *w, void *f, uint32_t n) { return (void *)1; }
 U(UnregisterDeviceNotification, int, void *h) { return 1; }
 U(GetWindowThreadProcessId, uint32_t, w64win *w, uint32_t *p) { if (p) *p = getpid(); return w ? w->tid : 0; }
@@ -174,7 +175,6 @@ U(SetWindowPlacement, int, w64win *w, const uint8_t *p) { int32_t sc, q[4]; memc
 U(SetRect, int, int32_t *r, int a, int b, int c, int d) { r[0] = a; r[1] = b; r[2] = c; r[3] = d; return 1; }
 U(SetRectEmpty, int, int32_t *r) { memset(r, 0, 16); return 1; }
 U(IsRectEmpty, int, const int32_t *r) { return r[2] <= r[0] || r[3] <= r[1]; }
-U(wsprintfA, int, char *o, const char *f, ...) { *o = 0; return 0; }
 U(SetProcessDPIAware, int, void) { return 1; }
 U(GetDpiForWindow, uint32_t, void *w) { return 96; }
 U(GetDpiForSystem, uint32_t, void) { return 96; }

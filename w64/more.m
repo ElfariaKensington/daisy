@@ -32,9 +32,9 @@ K(GetDriveTypeA, uint32_t, const char *n) { return 3; }
 K(QueryDosDeviceW, uint32_t, void *a, void *b, uint32_t n) { err(2); return 0; }
 K(MoveFileExA, int, const char *a, const char *b, uint32_t f) { uint16_t x[1024], y[1024]; int i; for (i = 0; a[i] && i < 1023; i++) x[i] = (uint8_t)a[i]; x[i] = 0; for (i = 0; b && b[i] && i < 1023; i++) y[i] = (uint8_t)b[i]; y[i] = 0; return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(x, b ? y : 0, f); }
 K(MoveFileWithProgressW, int, void *a, void *b, void *cb, void *d, uint32_t f) { return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(a, b, f); }
-K(CreateToolhelp32Snapshot, void *, uint32_t f, uint32_t p) { err(5); return (void *)-1; }
+K(CreateToolhelp32Snapshot, void *, uint32_t f, uint32_t p) { return calloc(1, 16); }
 K(GetDynamicTimeZoneInformation, uint32_t, int32_t *o) { memset(o, 0, 432); o[0] = -(int32_t)([NSTimeZone localTimeZone].secondsFromGMT / 60); return 0; }
-NO(KERNEL32, Process32First, 18, 0) NO(KERNEL32, Process32Next, 18, 0) NO(KERNEL32, Module32First, 18, 0) NO(KERNEL32, Module32Next, 18, 0)
+NO(KERNEL32, Module32First, 18, 0) NO(KERNEL32, Module32Next, 18, 0)
 NO(KERNEL32, OpenEventW, 2, 0) NO(KERNEL32, OpenFileMappingW, 2, 0) NO(KERNEL32, FindFirstStreamW, 38, ~0ull) NO(KERNEL32, FindNextStreamW, 38, 0) NO(KERNEL32, GetOverlappedResult, 6, 0)
 NO(KERNEL32, WaitNamedPipeA, 2, 0) NO(KERNEL32, WaitNamedPipeW, 2, 0) NO(KERNEL32, CreateSymbolicLinkW, 1314, 0) NO(KERNEL32, CancelIo, 6, 0) NO(KERNEL32, GetCommState, 6, 0) NO(KERNEL32, SetCommState, 6, 0)
 /* security: the Mac decides; there are no Windows privileges to raise */

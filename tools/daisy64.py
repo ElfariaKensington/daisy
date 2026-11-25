@@ -44,9 +44,12 @@ shutil.copytree(H + '/w64', B + '/src/w64')
 if opt('--post'): shutil.copy(H + '/tests/d3d11/post.m', B + '/src/post.m')
 sh = opt('--shaders'); res = B + '/Resources'; os.makedirs(res)
 if sh and any(f.endswith('.dxbc') for f in os.listdir(sh)): subprocess.run([sys.executable, '-I', H + '/tools/build_dx11lib.py', sh, res], check=True)
+sc = opt('--sc')   # Direct3D 12: requests saved by a learning run -> converted shaders
+if sc and os.path.isdir(sc):
+    subprocess.run([os.path.expanduser('~/Work/pe2mac-data/dxilconv/conv12'), sc, sc + '/out'], check=True); shutil.copytree(sc + '/out', res + '/sc')
 host = os.environ.get('DAISY_HOST', 'daisy-host'); R = f'pe2mac-run/app_{name}'
 script = f'''cd {R} && rm -f bin && clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
-A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp Resources/* $A/Contents/Resources/ 2>/dev/null
+A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp -R Resources/* $A/Contents/Resources/ 2>/dev/null
 printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><false/></dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
 subprocess.run(['ssh', host, f'rm -rf {R}/src {R}/Resources; mkdir -p {R}/data'], check=True); subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', f'{host}:{R}/'], check=True)
 top = opt('--top') or folder; sub = os.path.relpath(folder, top); sub = '' if sub == '.' else sub

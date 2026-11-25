@@ -178,7 +178,7 @@ C(strstr, char *, const char *a, const char *b) { return strstr(a, b); }
 C(strpbrk, char *, const char *a, const char *b) { return strpbrk(a, b); }
 C(strspn, uint64_t, const char *a, const char *b) { return strspn(a, b); }
 C(strcspn, uint64_t, const char *a, const char *b) { return strcspn(a, b); }
-C(_beginthreadex, uint64_t, void *sa, uint32_t stk, WINAPI64 uint32_t (*f)(void *), void *arg, uint32_t fl, uint32_t *id) { uint64_t w64_thread(void *, void *, uint32_t *, uint64_t); return w64_thread((void *)f, arg, id, stk); }
+C(_beginthreadex, uint64_t, void *sa, uint32_t stk, WINAPI64 uint32_t (*f)(void *), void *arg, uint32_t fl, uint32_t *id) { uint64_t w64_thread_fl(void *, void *, uint32_t *, uint64_t, uint32_t); return w64_thread_fl((void *)f, arg, id, stk, fl); }
 /* second group: what Microsoft's shader compiler and typical MSVC programs add */
 #include <xlocale.h>
 #include <wchar.h>
@@ -272,8 +272,8 @@ C(_wchdir, int, const uint16_t *p) { return chdir(wpath(p)); }
 C(_wchmod, int, const uint16_t *p, int m) { return 0; }
 C(_wstat64, int, const uint16_t *p, uint8_t *o) { struct stat s; if (stat(wpath(p), &s)) return -1; st(o, &s); return 0; }
 C(_wutime64, int, const uint16_t *p, const int64_t *t) { return 0; }
-C(_wgetcwd, uint16_t *, uint16_t *b, int n) { static const char d[] = "C:\\daisy"; if (!b) b = malloc(64); for (int i = 0; i < (int)sizeof d; i++) b[i] = d[i]; return b; }
-C(_wfullpath, uint16_t *, uint16_t *o, const uint16_t *p, uint64_t n) { uint64_t l = 0; while (p[l]) l++; if (!o) { n = l + 12; o = malloc(n * 2); } if (l + 12 > n) return 0; uint64_t k = 0; if (!(p[0] && p[1] == ':')) for (const char *q = "C:\\daisy\\"; *q; q++) o[k++] = *q; memcpy(o + k, p, l * 2 + 2); return o; }
+C(_wgetcwd, uint16_t *, uint16_t *b, int n) { WINAPI64 uint32_t (*f)(uint32_t, uint16_t *); void *w64_native_fn(const char *, const char *); f = w64_native_fn("KERNEL32.dll", "GetCurrentDirectoryW"); uint16_t t[1100]; int k = f(1100, t) + 1; if (!b) b = malloc((n > k ? n : k) * 2); else if (n < k) return 0; memcpy(b, t, k * 2); return b; }
+C(_wfullpath, uint16_t *, uint16_t *o, const uint16_t *p, uint64_t n) { int w64_fullpath(const char *, char *, int), w64_wide(const uint16_t *, char *, int); WINAPI64 int (*mb)(uint32_t, uint32_t, const char *, int, uint16_t *, int); void *w64_native_fn(const char *, const char *); mb = w64_native_fn("KERNEL32.dll", "MultiByteToWideChar"); char b[1024], t[1100]; if (!w64_wide(p, b, 1024)) return 0; w64_fullpath(b, t, 1100); int k = mb(65001, 0, t, -1, 0, 0); if (!o) { n = k; o = malloc(n * 2); } if ((uint64_t)k > n) return 0; mb(65001, 0, t, -1, o, k); return o; }
 C(frexp, double, double x, int *e) { return frexp(x, e); }
 C(ldexp, double, double x, int e) { return ldexp(x, e); }
 C(rand, int, void) { static __thread uint32_t s = 1; s = s * 214013 + 2531011; return s >> 16 & 0x7fff; }
@@ -408,14 +408,14 @@ C(_lseek, int32_t, int d, int32_t o, int w) { return (int32_t)lseek(d, o, w); }
 C(_dup, int, int d) { return dup(d); }
 C(_dup2, int, int a, int b) { return dup2(a, b) < 0 ? -1 : 0; }
 C(_kbhit, int, void) { return 0; }
-C(_getcwd, char *, char *b, int n) { if (!b) b = malloc(n > 16 ? n : 16); strcpy(b, "C:\\daisy"); return b; }
+C(_getcwd, char *, char *b, int n) { const char *w64_cwdwin(void), *c = w64_cwdwin(); int k = strlen(c) + 1; if (!b) b = malloc(n > k ? n : k); else if (n < k) return 0; strcpy(b, c); return b; }
 C(_chdir, int, const char *p) { return chdir(path(p)); }
 C(_access, int, const char *p, int m) { return access(path(p), m & 6 ? m & 6 : F_OK); }
 C(_waccess, int, const uint16_t *p, int m) { return access(wpath(p), m & 6 ? m & 6 : F_OK); }
 C(_lock_file, void, void *f) { flockfile(F(f)); }
 C(_unlock_file, void, void *f) { funlockfile(F(f)); }
 C(_get_stream_buffer_pointers, int, void *f, void *a, void *b, void *c) { static char *z1, *z2; static int n; *(void **)a = &z1; *(void **)b = &z2; *(void **)c = &n; return 0; }
-C(_fullpath, char *, char *o, const char *p, uint64_t n) { if (!o) { n = strlen(p) + 16; o = malloc(n); } snprintf(o, n, p[0] && p[1] == ':' ? "%s" : "C:\\daisy\\%s", p); for (char *q = o; *q; q++) if (*q == '/') *q = '\\'; return o; }
+C(_fullpath, char *, char *o, const char *p, uint64_t n) { int w64_fullpath(const char *, char *, int); char t[1100]; w64_fullpath(p, t, 1100); if (!o) { n = strlen(t) + 1; o = malloc(n); } snprintf(o, n, "%s", t); return o; }
 C(_wunlink, int, const uint16_t *p) { return unlink(wpath(p)); }
 C(_wremove, int, const uint16_t *p) { return remove(wpath(p)); }
 C(_wrmdir, int, const uint16_t *p) { return rmdir(wpath(p)); }

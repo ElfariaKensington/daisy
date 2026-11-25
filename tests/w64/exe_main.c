@@ -13,6 +13,10 @@ static void *prog(void *x) { w64_init(); int i = 0; while (app_mods[i + 1]) i++;
 int main(int argc, char **argv) {
     /* a bundled app finds the program's files in the data folder next to it */
     char p[2048]; uint32_t n = sizeof p; char *a; if (!getenv("W64_ROOT") && !_NSGetExecutablePath(p, &n) && (a = strstr(p, ".app/Contents/MacOS/"))) { *a = 0; char *s = strrchr(p, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", p, 1); } }
+    
+#ifdef EXE_SUB
+    if (EXE_SUB[0]) setenv("W64_SUB", EXE_SUB, 0); if (EXE_JIT) setenv("W64_JIT", "1", 0); if (EXE_ARGS[0]) setenv("W64_ARGS", EXE_ARGS, 0);
+#endif
     static char *av[64]; const char *x = getenv("W64_ARGS"); if (x) { char *c = strdup(x), *t; int k = 1; av[0] = argv[0]; for (t = strtok(c, ","); t && k < 63; t = strtok(0, ",")) av[k++] = t; argc = k; argv = av; }
     /* the program gets a thread of its own; the Mac main thread serves windows */
     if (w64_main_loop) { g_ac = argc; g_av = argv; pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 << 20); if (pthread_create(&t, &at, prog, 0)) return 1; w64_main_loop(); }

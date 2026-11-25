@@ -55,7 +55,12 @@ static WINAPI64 uint32_t c_release(obj *o) {
     for (int i = 0; i < 16; i++) if (C.vb[i] == o) C.vb[i] = 0; for (int i = 0; i < 8; i++) { if (C.rtv[i] == o) C.rtv[i] = 0; if (C.uav[i] == o) C.uav[i] = 0; }
     obj **one[] = {&C.il, &C.ib, &C.dsv, &C.blend, &C.ds, &C.rs}; for (int i = 0; i < 6; i++) if (*one[i] == o) *one[i] = 0;
     free(o); return 0; }
+/* ID3D10Multithread: every call is already serialised by the runtime's own lock */
+static WINAPI64 int mt_lock(void *t) { return 1; }
+static WINAPI64 uint32_t mt_qi(void *t, const void *i, void **o) { *o = t; return 0; }
+static void *mt_vt[] = {mt_qi, mt_lock, mt_lock, mt_lock, mt_lock, mt_lock, mt_lock}; static void *g_mt = mt_vt;
 static WINAPI64 uint32_t c_qi(obj *o, const uint8_t *iid, obj **out) {
+    if (*(uint32_t *)iid == 0x9b7e4e00) { *out = (obj *)&g_mt; return 0; }
     for (size_t i = 0; i < sizeof iids / sizeof *iids; i++) if (!memcmp(iids[i].g, iid, 16)) {
         char pad[256]; snprintf(pad, 256, " IUnknown %s %s ", o->iface, o->also ? o->also : ""); char w[80]; snprintf(w, 80, " %s ", iids[i].name);
         if (strstr(pad, w)) { c_addref(o); *out = o; return 0; }
@@ -125,8 +130,10 @@ static id<MTLTexture> tview(obj *r, uint32_t fmt, MTLTextureType ty, uint32_t m,
     if (r->bind & 0x40 && (fmt == 47 || fmt == 22)) pf = MTLPixelFormatX32_Stencil8;
     if (pf == r->tex.pixelFormat && ty == r->tex.textureType && !m && nm == r->mips && !s && ns == r->arr) return [r->tex retain];
     return [r->tex newTextureViewWithPixelFormat:pf textureType:ty levels:NSMakeRange(m, nm) slices:NSMakeRange(s, ns)]; }
+/* what a view made without a description describes: the whole resource */
+static void defdesc(obj *o, obj *r, uint32_t f, int srv) { o->desc[0] = f; if (r->kind == K_BUF) { o->desc[1] = 1; o->desc[3] = r->size / (r->stride ? r->stride : 4); return; } int ms = r->samples > 1, ar = r->arr > 1; uint32_t ds = r->dim; if (srv) { o->desc[1] = r->dim == 3 ? 8 : r->misc & 4 ? (r->arr > 6 ? 10 : 9) : r->dim == 1 ? 2 + ar : ms ? 6 + ar : 4 + ar; o->desc[2] = 0; o->desc[3] = r->mips; o->desc[5] = r->misc & 4 ? r->arr / 6 : r->arr; } else { o->desc[1] = r->dim == 3 ? 8 : r->dim == 1 ? 2 + ar : ms ? 6 + ar : 4 + ar; o->desc[4] = r->dim == 3 ? r->d : r->arr; } }
 M(ID3D11Device, CreateShaderResourceView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
-    if (!out) return 1; obj *o = view(K_SRV, "ID3D11ShaderResourceView", r); uint32_t dim = d ? d[1] : 0, f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 24); else { o->desc[0] = f; }
+    if (!out) return 1; obj *o = view(K_SRV, "ID3D11ShaderResourceView", r); uint32_t dim = d ? d[1] : 0, f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 24); else defdesc(o, r, f, 1);
     if (r->kind == K_BUF) { o->first = d ? d[2] : 0; o->num = d ? d[3] : r->size / (r->stride ? r->stride : 4); o->vdim = 1;
         if (f && !(r->misc & 0x60)) { fmtinfo q = fi(f, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead]; o->tex = [r->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; }
         *out = o; return 0; }
@@ -134,11 +141,11 @@ M(ID3D11Device, CreateShaderResourceView, uint32_t, obj *t, obj *r, const uint32
     if (d) { m = d[2]; nm = d[3]; switch (dim) { case 2: case 4: ty = MTLTextureType2D; ns = 1; break; case 3: case 5: ty = MTLTextureType2DArray; s = d[4]; ns = d[5]; break; case 6: m = 0; nm = 1; break; case 7: m = 0; nm = 1; s = d[2]; ns = d[3]; break; case 8: ty = MTLTextureType3D; ns = 1; break; case 9: ty = MTLTextureTypeCube; ns = 6; break; case 10: ty = MTLTextureTypeCubeArray; s = d[4]; ns = d[5] * 6; break; } }
     if (nm == ~0u) nm = r->mips - m; if (ns == ~0u) ns = r->arr - s; o->vmip = m; o->vdim = dim; o->tex = tview(r, f, ty, m, nm, s, ns); if (!o->tex) return E_FAIL; *out = o; return 0; }
 M(ID3D11Device, CreateUnorderedAccessView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
-    if (!out) return 1; obj *o = view(K_UAV, "ID3D11UnorderedAccessView", r); uint32_t f = d && d[0] ? d[0] : r->fmt; o->vfmt = f;
+    if (!out) return 1; obj *o = view(K_UAV, "ID3D11UnorderedAccessView", r); uint32_t f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, f, 0);
     if (r->kind == K_BUF) { o->first = d ? d[2] : 0; o->num = d ? d[3] : r->size / (r->stride ? r->stride : 4); if (f && !(r->misc & 0x60)) { fmtinfo q = fi(f, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite]; o->tex = [r->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; } *out = o; return 0; }
     uint32_t m = d ? d[2] : 0, s = 0, ns = r->arr; MTLTextureType ty = r->tex.textureType; if (d && d[1] == 4) { ty = MTLTextureType2D; ns = 1; } if (d && d[1] == 5) { ty = MTLTextureType2DArray; s = d[3]; ns = d[4]; } o->vmip = m; o->tex = tview(r, f, ty, m, 1, s, ns); *out = o; return o->tex ? 0 : E_FAIL; }
 M(ID3D11Device, CreateRenderTargetView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
-    if (!out) return 1; obj *o = view(K_RTV, "ID3D11RenderTargetView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = r->arr; if (d) memcpy(o->desc, d, 20);
+    if (!out) return 1; obj *o = view(K_RTV, "ID3D11RenderTargetView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = r->arr; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, o->vfmt, 0);
     if (d) { uint32_t dim = d[1]; if (dim == 4 || dim == 2) { o->vmip = d[2]; o->vcount = 1; } if (dim == 5 || dim == 3) { o->vmip = d[2]; o->vslice = d[3]; o->vcount = d[4]; } if (dim == 7) { o->vslice = d[2]; o->vcount = d[3]; } if (dim == 8) { o->vmip = d[2]; o->vslice = d[3]; o->vcount = d[4]; } }
     if (o->vcount == ~0u) o->vcount = r->arr - o->vslice; o->tex = tview(r, o->vfmt, r->tex.textureType, 0, r->mips, 0, r->arr); *out = o; return o->tex ? 0 : E_FAIL; }
 M(ID3D11Device, CreateDepthStencilView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
@@ -305,7 +312,10 @@ X(CopySubresourceRegion, void, obj *d, uint32_t ds, uint32_t x, uint32_t y, uint
 X(CopyResource, void, obj *d, obj *s) { uint32_t n = d->kind == K_BUF ? 1 : d->mips * d->arr; for (uint32_t i = 0; i < n; i++) copysub(d, i, 0, 0, 0, s, i, 0); }
 X(GenerateMips, void, obj *v) { if (v->tex && v->tex.mipmapLevelCount > 1) { id<MTLBlitCommandEncoder> e = blit(); [e generateMipmapsForTexture:v->tex]; [e endEncoding]; } }
 X(ResolveSubresource, void, obj *d, uint32_t ds, obj *s, uint32_t ss, uint32_t f) { end_enc(); MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; p.colorAttachments[0].texture = s->tex; p.colorAttachments[0].slice = ss; p.colorAttachments[0].loadAction = MTLLoadActionLoad; p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; p.colorAttachments[0].resolveTexture = d->tex; p.colorAttachments[0].resolveLevel = ds % d->mips; p.colorAttachments[0].resolveSlice = ds / d->mips; [[cb() renderCommandEncoderWithDescriptor:p] endEncoding]; }
-X(ClearUnorderedAccessViewUint, void, obj *v, const uint32_t *c) { if (v->res->kind == K_BUF) { id<MTLBuffer> s = [g_dev newBufferWithLength:v->res->size options:MTLResourceStorageModeShared]; for (uint32_t i = 0; i < v->res->size / 4; i++) ((uint32_t *)s.contents)[i] = c[0]; id<MTLBlitCommandEncoder> e = blit(); [e copyFromBuffer:s sourceOffset:0 toBuffer:v->res->buf destinationOffset:0 size:v->res->size & ~3u]; [e endEncoding]; [s release]; } else { static int n; if (n++ < 3) fprintf(stderr, "d3d11: clearing an image UAV not handled\n"); } }
+/* an image is cleared by a render pass that only clears; its texture must have been made drawable */
+static void clear_image(obj *v, const double *c) { end_enc(); if (!(v->res->tex.usage & MTLTextureUsageRenderTarget)) { static int n; if (n++ < 3) fprintf(stderr, "d3d11: clear of a not drawable image, format %u\n", v->vfmt); return; } uint32_t nk = v->res->dim == 3 ? (uint32_t)(v->res->d >> v->vmip ? v->res->d >> v->vmip : 1) : v->vcount ? v->vcount : 1; for (uint32_t k = 0; k < nk; k++) { MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; attach(p.colorAttachments[0], v); if (v->res->dim == 3) p.colorAttachments[0].depthPlane = k; else if (k) p.colorAttachments[0].slice = v->vslice + k; p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].clearColor = MTLClearColorMake(c[0], c[1], c[2], c[3]); [[cb() renderCommandEncoderWithDescriptor:p] endEncoding]; } }
+X(ClearUnorderedAccessViewUint, void, obj *v, const uint32_t *c) { if (v->res->kind == K_BUF) { id<MTLBuffer> s = [g_dev newBufferWithLength:v->res->size options:MTLResourceStorageModeShared]; for (uint32_t i = 0; i < v->res->size / 4; i++) ((uint32_t *)s.contents)[i] = c[0]; id<MTLBlitCommandEncoder> e = blit(); [e copyFromBuffer:s sourceOffset:0 toBuffer:v->res->buf destinationOffset:0 size:v->res->size & ~3u]; [e endEncoding]; [s release]; } else { double k[4]; for (int i = 0; i < 4; i++) k[i] = c[i]; clear_image(v, k); } }
+X(ClearUnorderedAccessViewFloat, void, obj *v, const float *c) { if (v->res->kind == K_BUF) w_ID3D11DeviceContext_ClearUnorderedAccessViewUint(self, v, (const uint32_t *)c); else { double k[4]; for (int i = 0; i < 4; i++) k[i] = c[i]; clear_image(v, k); } }
 X(Begin, void, obj *q) { q->nq = 0; if (q->qtype == 1 || q->qtype == 5) { C.q = q; qmark(); } }
 X(End, void, obj *q) { if (q->qtype == 1 || q->qtype == 5) { if (g_re) [g_re setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; C.q = 0; } [q->qcb release]; q->qcb = [cb() retain]; q->qval = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 X(GetData, uint32_t, obj *q, void *d, uint32_t n, uint32_t fl) { if (!q->qcb) return 0x887a0001u; if (q->qcb == g_cb && !(fl & 1)) flush(0); if (q->qcb.status < MTLCommandBufferStatusCompleted) return 1; if (!d || !n) return 0; uint64_t v = 0; if (q->qtype == 0) { *(uint32_t *)d = 1; return 0; } if (q->qtype == 1 || q->qtype == 5) { for (int i = 0; i < q->nq; i++) v += ((uint64_t *)g_vis.contents)[q->qoff[i] / 8]; if (q->qtype == 5) { *(uint32_t *)d = v != 0; return 0; } } if (q->qtype == 2) v = q->qval; memset(d, 0, n); if (q->qtype == 3) v = 1000000000; memcpy(d, &v, n < 8 ? n : 8); return 0; }
@@ -362,3 +372,43 @@ M(ID3D11DeviceContext1, DiscardView, void, obj *t, obj *v) {}
 M(ID3D11DeviceContext1, DiscardResource, void, obj *t, obj *v) {}
 M(ID3D11Device1, CreateBlendState1, uint32_t, obj *t, const uint32_t *d, obj **o) { uint32_t k[66] = {d[0], d[1]}; for (int i = 0; i < 8; i++) { const uint32_t *q = d + 2 + 10 * i; uint32_t v[8] = {q[0], q[2], q[3], q[4], q[5], q[6], q[7], q[9]}; memcpy(k + 2 + 8 * i, v, 32); } return mkstate(K_BLEND, "ID3D11BlendState", k, 264, o); }
 M(ID3D11Device1, CreateRasterizerState1, uint32_t, obj *t, const void *d, obj **o) { return mkstate(K_RS, "ID3D11RasterizerState", d, 40, o); }
+
+/* display modes and the small queries engines make at start */
+static const uint32_t g_modes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+static int nmodes(void) { NSSize z = [NSScreen mainScreen].frame.size; int n = 0; while (n < 5 && g_modes[n][0] <= z.width && g_modes[n][1] <= z.height) n++; return n ? n : 1; }
+static void mode1(uint32_t *o, int i, uint32_t f) { uint32_t v[7] = {g_modes[i][0], g_modes[i][1], 60, 1, f ? f : 28, 1, 0}; memcpy(o, v, 28); }
+M(IDXGIOutput, GetDisplayModeList, uint32_t, obj *t, uint32_t f, uint32_t fl, uint32_t *n, uint32_t *o) { int k = nmodes(); if (o) { uint32_t m = *n; for (uint32_t i = 0; i < m && i < (uint32_t)k; i++) mode1(o + 7 * i, i, f); if (m < (uint32_t)k) return 0x887a0003u; } *n = k; return 0; }
+M(IDXGIOutput, FindClosestMatchingMode, uint32_t, obj *t, const uint32_t *m, uint32_t *o, void *dev) { memcpy(o, m, 28); if (!o[0] || !o[1]) mode1(o, nmodes() - 1, m[4]); if (!o[4]) o[4] = 28; if (!o[2]) { o[2] = 60; o[3] = 1; } o[5] = 1; return 0; }
+M(IDXGIOutput, WaitForVBlank, uint32_t, obj *t) { usleep(16000); return 0; }
+W64ADDR(IDXGIOutput, TakeOwnership, c_zero) W64ADDR(IDXGIOutput, ReleaseOwnership, c_zero) W64ADDR(IDXGIOutput, SetGammaControl, c_zero) W64ADDR(IDXGIAdapter1, CheckInterfaceSupport_, c_zero)
+M(IDXGIOutput, GetGammaControlCapabilities, uint32_t, obj *t, uint8_t *o) { memset(o, 0, 4116); return 0; }
+M(IDXGIOutput, GetFrameStatistics, uint32_t, obj *t, void *o) { memset(o, 0, 32); return 0x887a000bu; }
+M(IDXGIAdapter1, CheckInterfaceSupport, uint32_t, obj *t, const void *g, uint64_t *v) { if (v) *v = 0x001f000f000d0000ull; return 0; }
+M(IDXGIFactory1, IsCurrent, int, obj *t) { return 1; }
+M(IDXGIFactory1, GetWindowAssociation, uint32_t, obj *t, void **h) { *h = 0; return 0; }
+M(IDXGIFactory1, CreateSoftwareAdapter, uint32_t, obj *t, void *m, obj **o) { *o = 0; return 0x887a0002u; }
+M(IDXGIFactory2, RegisterOcclusionStatusWindow, uint32_t, obj *t, void *w, uint32_t m, uint32_t *c) { *c = 1; return 0; }
+W64ADDR(IDXGIFactory2, UnregisterOcclusionStatus, c_zero) W64ADDR(IDXGIFactory2, UnregisterStereoStatus, c_zero)
+M(IDXGISwapChain, GetContainingOutput, uint32_t, obj *s, obj **o) { obj *f = fac(); c_release(f); *o = g_outp; c_addref(g_outp); return 0; }
+M(IDXGISwapChain, GetFrameStatistics, uint32_t, obj *s, void *o) { memset(o, 0, 32); return 0x887a000bu; }
+M(IDXGISwapChain, GetLastPresentCount, uint32_t, obj *s, uint32_t *n) { *n = 0; return 0; }
+M(IDXGISwapChain1, GetFullscreenDesc, uint32_t, obj *s, uint32_t *d) { uint32_t v[5] = {60, 1, 1, 0, 1}; memcpy(d, v, 20); return 0; }
+M(IDXGISwapChain1, IsTemporaryMonoSupported, int, obj *s) { return 0; }
+M(IDXGIDevice1, GetMaximumFrameLatency, uint32_t, obj *t, uint32_t *n) { *n = 3; return 0; }
+W64ADDR(IDXGIDevice1, SetGPUThreadPriority_, c_zero)
+M(IDXGIDevice1, GetGPUThreadPriority, uint32_t, obj *t, int *n) { *n = 0; return 0; }
+W64(dxgi, CreateDXGIFactory2, uint32_t, uint32_t fl, const void *iid, obj **o) { *o = fac(); return 0; }
+W64(dxgi, DXGIGetDebugInterface1, uint32_t, uint32_t fl, const void *iid, void **o) { *o = 0; return E_NOINTERFACE; }
+M(ID3D11Device, CreateClassLinkage, uint32_t, obj *t, void **o) { *o = 0; return E_FAIL; }
+M(ID3D11Device, CheckCounterInfo, void, obj *t, uint32_t *o) { memset(o, 0, 12); }
+M(ID3D11Device, CreateDeferredContext, uint32_t, obj *t, uint32_t f, obj **o) { fprintf(stderr, "d3d11: deferred context refused\n"); *o = 0; return E_INVALIDARG; }
+M(ID3D11Device1, GetImmediateContext1, void, obj *t, obj **o) { *o = g_ctx; c_addref(g_ctx); }
+M(ID3D11DeviceContext, GetResourceMinLOD, float, obj *t, obj *r) { return 0; }
+M(IDXGIOutput, GetDesc, uint32_t, obj *t, uint8_t *d) { memset(d, 0, 96); static const char nm[] = "\\\\.\\DISPLAY1"; for (int i = 0; nm[i]; i++) ((uint16_t *)d)[i] = nm[i]; NSSize z = [NSScreen mainScreen].frame.size; int32_t r[4] = {0, 0, z.width, z.height}; memcpy(d + 64, r, 16); uint32_t v[2] = {1, 1}; memcpy(d + 80, v, 8); uint64_t mon = 0x77; memcpy(d + 88, &mon, 8); return 0; }
+M(ID3D11ShaderResourceView, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->desc, 24); if (!d[0]) d[0] = v->vfmt; }
+M(ID3D11RenderTargetView, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->desc, 20); if (!d[0]) d[0] = v->vfmt; }
+M(ID3D11UnorderedAccessView, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->desc, 20); if (!d[0]) d[0] = v->vfmt; }
+M(ID3D11SamplerState, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->st, 52); }
+M(ID3D11BlendState, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->st, 264); }
+M(ID3D11RasterizerState, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->st, 40); }
+M(ID3D11DepthStencilState, GetDesc, void, obj *v, uint32_t *d) { memcpy(d, v->st, 52); }

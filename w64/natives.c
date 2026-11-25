@@ -47,4 +47,5 @@ W64(KERNEL32, VirtualQuery, uint64_t, const void *a, uint64_t *i, uint64_t n) {
     if (n < 48) return 0; mach_vm_address_t ad = (uint64_t)a & ~0xfffull; mach_vm_size_t sz = 0; vm_region_basic_info_data_64_t b; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o; mach_vm_address_t q = ad;
     if (mach_vm_region(mach_task_self(), &q, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&b, &c, &o) || q > ad) { i[0] = ad; i[1] = 0; ((uint32_t *)i)[4] = 0; i[3] = 0x10000; ((uint32_t *)i)[8] = 0x10000; ((uint32_t *)i)[9] = 1; ((uint32_t *)i)[10] = 0; return 48; }
     uint32_t pr = b.protection & 4 ? (b.protection & 2 ? 0x40 : 0x20) : b.protection & 2 ? 4 : b.protection & 1 ? 2 : 1; const w64_mod *w64_mod_at(uint64_t); const w64_mod *m = w64_mod_at(ad);
+    uint8_t *tb = w64_teb(); if (tb) { uint64_t hi = *(uint64_t *)(tb + 8), lo = *(uint64_t *)(tb + 16); if (ad >= lo && ad < hi) { if (q < lo) q = lo; sz = hi - q; } }
     i[0] = ad; i[1] = m ? m->base : q; ((uint32_t *)i)[4] = pr; i[3] = q + sz - ad; ((uint32_t *)i)[8] = 0x1000; ((uint32_t *)i)[9] = pr; ((uint32_t *)i)[10] = m ? 0x1000000 : 0x20000; return 48; }

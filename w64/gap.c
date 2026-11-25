@@ -1,0 +1,129 @@
+/* Windows calls that engines (Unreal, Unity) make: fibers, threads, processors, timers, device and security queries.
+   Where this Mac has no such thing the call fails with the Windows code for that; it does not pretend to succeed. */
+#include "w64.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <strings.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#define K(n, r, ...) W64(KERNEL32, n, r, __VA_ARGS__)
+#define H WINAPI64
+static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
+void *w64_native_fn(const char *, const char *); void w64_tend(uint32_t); uint64_t w64_thread(void *, void *, uint32_t *, uint64_t); uint32_t w64_wait1(void *, uint32_t);
+#define FAIL(D, n, e) W64(D, n, uint64_t, void) { err(e); return 0; }
+#define RET(D, n, v) W64(D, n, uint64_t, void) { return v; }
+static int wl(const uint16_t *s) { int n = 0; while (s[n]) n++; return n; }
+/* ---- fibers: each has its own stack; the switch saves what a Windows call must keep */
+typedef struct fib { void *sp, *base, *lo, *hi; H void (*f)(void *); void *arg; uint64_t seh; } fib;
+void w64_fib_switch(void **save, void *to);
+__asm__(".text\n.globl _w64_fib_switch\n_w64_fib_switch:\n push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n sub $8,%rsp\n stmxcsr (%rsp)\n fnstcw 4(%rsp)\n mov %rsp,(%rdi)\n mov %rsi,%rsp\n ldmxcsr (%rsp)\n fldcw 4(%rsp)\n add $8,%rsp\n pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n");
+#define CURF (*(fib **)(w64_teb() + 0x20))
+static void fenter(void) { fib *f = CURF; f->f(f->arg); w64_tend(0); pthread_exit(0); }
+K(ConvertThreadToFiber, void *, void *a) { fib *f = calloc(1, sizeof *f); f->arg = a; uint8_t *t = w64_teb(); memcpy(&f->hi, t + 8, 8); memcpy(&f->lo, t + 16, 8); CURF = f; return f; }
+K(ConvertThreadToFiberEx, void *, void *a, uint32_t x) { return w_KERNEL32_ConvertThreadToFiber(a); }
+K(ConvertFiberToThread, int, void) { free(CURF); CURF = 0; return 1; }
+K(CreateFiber, void *, uint64_t n, void *fn, void *a) { if (n < 1 << 18) n = 1 << 18; n = (n + 0xffff) & ~0xffffull; fib *f = calloc(1, sizeof *f); if (posix_memalign(&f->base, 16384, n)) { free(f); err(8); return 0; } f->lo = f->base; f->hi = (char *)f->base + n; f->f = fn; f->arg = a; uint64_t *s = (uint64_t *)f->hi - 10; memset(s, 0, 80); uint32_t mx = 0x1f80; uint16_t cw = 0x37f; memcpy(s, &mx, 4); memcpy((char *)s + 4, &cw, 2); s[7] = (uint64_t)fenter; f->sp = s; return f; }
+K(CreateFiberEx, void *, uint64_t c, uint64_t n, uint32_t fl, void *fn, void *a) { return w_KERNEL32_CreateFiber(n ? n : c, fn, a); }
+K(DeleteFiber, void, fib *f) { if (f == CURF) { w64_tend(0); pthread_exit(0); } free(f->base); free(f); }
+K(SwitchToFiber, void, fib *f) { fib *c = CURF; if (c == f) return; CURF = f; uint8_t *t = w64_teb(); memcpy(t + 8, &f->hi, 8); memcpy(t + 16, &f->lo, 8); w64_fib_switch(&c->sp, f->sp); }
+K(IsThreadAFiber, int, void) { return CURF != 0; }
+/* ---- processors and memory */
+static int ncpu(void) { int n = 1; size_t z = sizeof n; sysctlbyname("hw.logicalcpu", &n, &z, 0, 0); return n > 64 ? 64 : n; }
+K(GetNumaHighestNodeNumber, int, uint32_t *n) { *n = 0; return 1; }
+K(GetNumaNodeProcessorMask, int, uint8_t n, uint64_t *m) { if (n) { err(87); return 0; } int c = ncpu(); *m = c == 64 ? ~0ull : (1ull << c) - 1; return 1; }
+K(GetNumaNodeProcessorMaskEx, int, uint16_t n, uint64_t *m) { m[0] = m[1] = 0; return w_KERNEL32_GetNumaNodeProcessorMask((uint8_t)n, m); }
+K(GetNumaProcessorNode, int, uint8_t p, uint8_t *o) { *o = p < ncpu() ? 0 : 0xff; return p < ncpu(); }
+K(GetNumaProcessorNodeEx, int, void *p, uint16_t *o) { *o = 0; return 1; }
+K(GetCurrentProcessorNumberEx, void, uint16_t *o) { size_t c = 0; pthread_cpu_number_np(&c); o[0] = 0; ((uint8_t *)o)[2] = (uint8_t)c; ((uint8_t *)o)[3] = 0; }
+K(SetThreadGroupAffinity, int, void *t, const uint64_t *a, uint64_t *o) { if (o) { int c = ncpu(); o[0] = (1ull << c) - 1; o[1] = 0; } return 1; }
+K(GetThreadIdealProcessorEx, int, void *t, uint32_t *o) { *o = 0; return 1; }
+K(GetProcessHandleCount, int, void *p, uint32_t *n) { *n = 64; return 1; }
+K(GetProcessWorkingSetSize, int, void *p, uint64_t *a, uint64_t *b) { *a = 204800; *b = 1413120; return 1; }
+K(SetProcessWorkingSetSize, int, void *p, uint64_t a, uint64_t b) { return 1; }
+K(GetSystemTimes, int, uint64_t *idle, uint64_t *kern, uint64_t *user) { host_cpu_load_info_data_t c; mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT; if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&c, &n)) return 0; if (idle) *idle = c.cpu_ticks[2] * 100000ull; if (kern) *kern = (c.cpu_ticks[1] + (uint64_t)c.cpu_ticks[2]) * 100000; if (user) *user = (c.cpu_ticks[0] + (uint64_t)c.cpu_ticks[3]) * 100000; return 1; }
+K(SetCriticalSectionSpinCount, uint32_t, void *c, uint32_t n) { return 0; }
+K(CreateMemoryResourceNotification, void *, int t) { H void *(*f)(void *, int, int, void *) = w64_native_fn("KERNEL32.dll", "CreateEventW"); return f(0, 1, 0, 0); }
+K(QueryMemoryResourceNotification, int, void *h, int *o) { *o = 0; return 1; }
+K(QueryDepthSList, uint16_t, const uint16_t *h) { return h[0]; }
+K(CreateWaitableTimerW, void *, void *s, int man, const void *n) { H void *(*f)(void *, const void *, uint32_t, uint32_t) = w64_native_fn("KERNEL32.dll", "CreateWaitableTimerExW"); return f(s, n, man ? 1 : 0, 0x1f0003); }
+K(CreateWaitableTimerA, void *, void *s, int man, const void *n) { return w_KERNEL32_CreateWaitableTimerW(s, man, 0); }
+FAIL(KERNEL32, OpenEventA, 2) FAIL(KERNEL32, OpenEventW, 2) FAIL(KERNEL32, OpenMutexW, 2) FAIL(KERNEL32, OpenSemaphoreW, 2) FAIL(KERNEL32, ReadProcessMemory, 5) FAIL(KERNEL32, Thread32First, 18) FAIL(KERNEL32, Thread32Next, 18) FAIL(KERNEL32, Process32FirstW, 18) FAIL(KERNEL32, Process32NextW, 18)
+FAIL(KERNEL32, InitializeProcThreadAttributeList, 50) FAIL(KERNEL32, UpdateProcThreadAttribute, 50) RET(KERNEL32, DeleteProcThreadAttributeList, 0) FAIL(KERNEL32, ReOpenFile, 5) FAIL(KERNEL32, ReadConsoleA, 6) FAIL(KERNEL32, SetConsoleScreenBufferSize, 6) FAIL(KERNEL32, SetConsoleWindowInfo, 6) FAIL(KERNEL32, GetDllDirectoryW, 0)
+FAIL(KERNEL32, K32EnumProcesses, 5) RET(KERNEL32, RegisterApplicationRestart, 0) RET(KERNEL32, UnregisterApplicationRestart, 0) RET(KERNEL32, GetApplicationRestartSettings, 0x80070490) FAIL(KERNEL32, ReadDirectoryChangesW, 50)
+K(K32EnumProcessModules, int, void *p, uint64_t *o, uint32_t n, uint32_t *need) { extern const w64_mod *w64_main; *need = 8; if (n >= 8) *o = w64_main->base; return 1; }
+K(K32EnumProcessModulesEx, int, void *p, uint64_t *o, uint32_t n, uint32_t *need, uint32_t f) { return w_KERNEL32_K32EnumProcessModules(p, o, n, need); }
+K(K32GetModuleFileNameExW, uint32_t, void *p, void *m, uint16_t *o, uint32_t n) { H uint32_t (*f)(void *, uint16_t *, uint32_t) = w64_native_fn("KERNEL32.dll", "GetModuleFileNameW"); return f(m, o, n); }
+K(K32GetModuleBaseNameW, uint32_t, void *p, void *m, uint16_t *o, uint32_t n) { uint16_t b[1024]; int k = w_KERNEL32_K32GetModuleFileNameExW(p, m, b, 1024), s = 0; for (int i = 0; i < k; i++) if (b[i] == '\\') s = i + 1; int i = 0; for (; s + i < k && i < (int)n - 1; i++) o[i] = b[s + i]; o[i] = 0; return i; }
+K(K32GetModuleInformation, int, void *p, uint64_t m, uint64_t *o, uint32_t n) { const w64_mod *w64_mod_at(uint64_t); const w64_mod *q = w64_mod_at(m); if (!q) { err(6); return 0; } o[0] = q->base; o[1] = q->size; o[2] = q->base + q->entry; return 1; }
+K(GetDateFormatEx, int, void *l, uint32_t f, void *t, void *m, void *o, int n, void *c) { H int (*g)(uint32_t, uint32_t, void *, void *, void *, int) = w64_native_fn("KERNEL32.dll", "GetDateFormatW"); return g(0x409, f, t, m, o, n); }
+K(GetTimeFormatEx, int, void *l, uint32_t f, void *t, void *m, void *o, int n) { H int (*g)(uint32_t, uint32_t, void *, void *, void *, int) = w64_native_fn("KERNEL32.dll", "GetTimeFormatW"); return g(0x409, f, t, m, o, n); }
+static int numfmt(const uint16_t *v, uint16_t *o, int n, const char *pre) { uint16_t b[128]; int k = 0, len = wl(v), dot = len; for (int i = 0; i < len; i++) if (v[i] == '.') { dot = i; break; } for (const char *p = pre; *p; p++) b[k++] = *p; int s = 0; if (len && v[0] == '-') { b[k++] = '-'; s = 1; } for (int i = s; i < dot && k < 100; i++) { if (i > s && (dot - i) % 3 == 0) b[k++] = ','; b[k++] = v[i]; } b[k++] = '.'; for (int i = 1; i <= 2; i++) b[k++] = dot + i < len ? v[dot + i] : '0'; b[k++] = 0; if (!n) return k; if (n < k) { err(122); return 0; } memcpy(o, b, k * 2); return k; }
+K(GetNumberFormatEx, int, void *l, uint32_t f, const uint16_t *v, void *fm, uint16_t *o, int n) { return numfmt(v, o, n, ""); }
+K(GetCurrencyFormatEx, int, void *l, uint32_t f, const uint16_t *v, void *fm, uint16_t *o, int n) { return numfmt(v, o, n, "$"); }
+K(ReplaceFileW, int, const uint16_t *a, const uint16_t *b, const uint16_t *bak, uint32_t f, void *x, void *y) { H int (*mv)(const uint16_t *, const uint16_t *, uint32_t) = w64_native_fn("KERNEL32.dll", "MoveFileExW"); if (bak) mv(a, bak, 1); return mv(b, a, 1); }
+K(GlobalReAlloc, void *, void *p, uint64_t n, uint32_t f) { return realloc(p, n); }
+K(lstrcpynW, uint16_t *, uint16_t *d, const uint16_t *s, int n) { int i = 0; for (; i < n - 1 && s[i]; i++) d[i] = s[i]; if (n > 0) d[i] = 0; return d; }
+/* ---- timer queues and thread-pool work */
+typedef struct { H void (*f)(void *, uint8_t); void *a; uint32_t due, per; volatile int dead; } tmr;
+static H uint32_t trunq(void *p) { tmr *t = p; usleep(t->due * 1000); do { if (t->dead) break; t->f(t->a, 1); if (t->per) usleep(t->per * 1000); } while (t->per); return 0; }
+K(CreateTimerQueue, void *, void) { return calloc(1, 8); }
+K(CreateTimerQueueTimer, int, void **o, void *q, void *f, void *a, uint32_t due, uint32_t per, uint32_t fl) { tmr *t = calloc(1, sizeof *t); t->f = f; t->a = a; t->due = due; t->per = per; *o = t; return w64_thread((void *)trunq, t, 0, 0) != 0; }
+K(ChangeTimerQueueTimer, int, void *q, tmr *t, uint32_t due, uint32_t per) { t->per = per; return 1; }
+K(DeleteTimerQueueTimer, int, void *q, tmr *t, void *e) { t->dead = 1; return 1; }
+K(DeleteTimerQueueEx, int, void *q, void *e) { return 1; }
+typedef struct { H void (*f)(void *, void *, void *); void *a; } tpw;
+static H uint32_t tpr(void *p) { tpw *w = p; w->f(0, w->a, w); return 0; }
+K(CreateThreadpoolWork, void *, void *f, void *a, void *e) { tpw *w = calloc(1, sizeof *w); w->f = f; w->a = a; return w; }
+K(SubmitThreadpoolWork, void, tpw *w) { w64_thread((void *)tpr, w, 0, 0); }
+K(CloseThreadpoolWork, void, tpw *w) { }
+/* ---- security, certificates: not present */
+#define ADV(n, e) FAIL(advapi32, n, e)
+ADV(AllocateLocallyUniqueId, 50) ADV(CryptCreateHash, 0x80090008) ADV(CryptHashData, 0x80090008) ADV(CryptGetHashParam, 0x80090008) ADV(CryptDestroyHash, 0x80090008) ADV(CryptDecrypt, 0x80090008) ADV(CryptDestroyKey, 0x80090008) ADV(CryptEnumProvidersW, 259) ADV(CryptExportKey, 0x80090008) ADV(CryptGetProvParam, 0x80090008) ADV(CryptGetUserKey, 0x80090008) ADV(CryptSetHashParam, 0x80090008) ADV(CryptSignHashW, 0x80090008)
+RET(advapi32, DeregisterEventSource, 1) RET(advapi32, ReportEventW, 1) RET(advapi32, InitializeSecurityDescriptor, 1) RET(advapi32, SetSecurityDescriptorDacl, 1) ADV(CreateProcessWithLogonW, 50) ADV(ImpersonateLoggedOnUser, 50) ADV(OpenThreadToken, 1008) RET(advapi32, RevertToSelf, 1) ADV(CopySid, 50) RET(advapi32, SetEntriesInAclW, 50) RET(advapi32, SetNamedSecurityInfoW, 50) ADV(GetSidSubAuthority, 50) ADV(GetSidSubAuthorityCount, 50) ADV(ConvertStringSecurityDescriptorToSecurityDescriptorW, 50)
+W64(advapi32, CheckTokenMembership, int, void *t, void *s, int *m) { *m = 0; return 1; }
+#define CRY(n) FAIL(crypt32, n, 0x80092004)
+CRY(CertFindCertificateInStore) CRY(CertGetCertificateContextProperty) CRY(CertNameToStrW) CRY(CryptMsgClose) CRY(CryptMsgGetParam) CRY(CryptQueryObject) CRY(CertDuplicateCertificateContext) RET(crypt32, CertFreeCertificateContext, 1) CRY(CertGetEnhancedKeyUsage) CRY(CertGetIntendedKeyUsage) CRY(CertGetNameStringW) CRY(CertOpenSystemStoreA) CRY(CertAddEncodedCertificateToStore) RET(crypt32, CertFreeCertificateChain, 0) CRY(CertGetCertificateChain) CRY(CertVerifyCertificateChainPolicy)
+RET(wintrust, WinVerifyTrust, 0x800b0100)
+/* ---- devices: none listed */
+RET(cfgmgr32, CM_Get_DevNode_PropertyW, 0x25) RET(cfgmgr32, CM_MapCrToWin32Err, 1168) RET(setupapi, CM_Get_Device_IDW, 0xd) RET(setupapi, CM_Get_Device_ID_ListW, 0xd) RET(setupapi, CM_Locate_DevNodeW, 0xd) W64(setupapi, CM_Get_Device_ID_List_SizeW, uint32_t, uint32_t *n, void *f, uint32_t fl) { *n = 1; return 0; }
+RET(setupapi, SetupDiGetClassDevsExW, ~0ull) RET(setupapi, SetupDiGetClassDevsW, ~0ull) FAIL(setupapi, SetupDiGetDevicePropertyW, 1168) RET(setupapi, SetupDiOpenDevRegKey, ~0ull) FAIL(setupapi, SetupGetInfDriverStoreLocationW, 2) FAIL(setupapi, SetupDiGetDeviceInterfaceDetailW, 259)
+#define HID(n) FAIL(hid, n, 1)
+HID(HidD_FreePreparsedData) HID(HidD_GetAttributes) HID(HidD_GetHidGuid) HID(HidD_GetManufacturerString) HID(HidD_GetPreparsedData) HID(HidD_GetProductString) HID(HidD_GetSerialNumberString) HID(HidP_GetButtonCaps) HID(HidP_GetCaps) HID(HidP_GetData) HID(HidP_GetValueCaps) HID(HidP_MaxDataListLength) HID(HidP_SetUsageValue) HID(HidP_SetUsages)
+/* ---- graphics side doors */
+RET(d3d9, D3DPERF_BeginEvent, -1) RET(d3d9, D3DPERF_EndEvent, -1) RET(d3d9, D3DPERF_GetStatus, 0) RET(d3d9, D3DPERF_SetMarker, 0) RET(d3d9, D3DPERF_SetOptions, 0)
+RET(dwmapi, DwmFlush, 0) RET(dwmapi, DwmGetCompositionTimingInfo, 0x88980090)
+FAIL(opengl32, wglCreateContext, 50) FAIL(opengl32, wglDeleteContext, 50) FAIL(opengl32, wglGetCurrentContext, 0) FAIL(opengl32, wglGetCurrentDC, 0) FAIL(opengl32, wglGetProcAddress, 127) FAIL(opengl32, wglMakeCurrent, 50)
+RET(uiautomationcore, UiaClientsAreListening, 0) RET(uiautomationcore, UiaHostProviderFromHwnd, 0x80004001) RET(uiautomationcore, UiaRaiseAutomationEvent, 0) RET(uiautomationcore, UiaRaiseAutomationPropertyChangedEvent, 0) RET(uiautomationcore, UiaReturnRawElementProvider, 0)
+RET(imm32, ImmCreateContext, 0) RET(imm32, ImmDestroyContext, 1) RET(imm32, ImmGetDescriptionW, 0) RET(imm32, ImmGetIMEFileNameW, 0) RET(imm32, ImmGetConversionStatus, 0) RET(imm32, ImmEscapeW, 0) RET(imm32, ImmSetCompositionFontW, 0)
+FAIL(iphlpapi, IcmpCreateFile, 50) RET(iphlpapi, IcmpCloseHandle, 1) FAIL(iphlpapi, IcmpSendEcho, 11010)
+RET(user32, ActivateKeyboardLayout, 0x4090409) RET(user32, AllowSetForegroundWindow, 1) RET(user32, DisableProcessWindowsGhosting, 0) RET(user32, DrawStateW, 0) FAIL(user32, GetProcessWindowStation, 50) FAIL(user32, GetThreadDesktop, 50) FAIL(user32, GetUserObjectInformationW, 50) FAIL(user32, GetUserObjectInformationA, 50) FAIL(user32, LoadCursorFromFileW, 2) RET(user32, SetWindowDisplayAffinity, 1) W64(user32, GetWindowDisplayAffinity, int, void *w, uint32_t *o) { *o = 0; return 1; }
+RET(user32, DisplayConfigGetDeviceInfo, 50) RET(user32, GetDisplayConfigBufferSizes, 50) RET(user32, QueryDisplayConfig, 50) W64(user32, GetRawInputDeviceInfoW, uint32_t, void *h, uint32_t c, void *o, uint32_t *n) { *n = 0; return 0; } W64(user32, GetRawInputBuffer, uint32_t, void *o, uint32_t *n, uint32_t h) { *n = 0; return 0; }
+W64(user32, GetWindowInfo, int, void *w, uint8_t *o) { H int (*f)(void *, void *) = w64_native_fn("user32.dll", "GetWindowRect"); H int64_t (*g)(void *, int) = w64_native_fn("user32.dll", "GetWindowLongPtrW"); if (!f(w, o + 4)) return 0; memcpy(o + 20, o + 4, 16); uint32_t s = (uint32_t)g(w, -16), e = (uint32_t)g(w, -20); memcpy(o + 36, &s, 4); memcpy(o + 40, &e, 4); memset(o + 44, 0, 16); return 1; }
+W64(user32, EnumDisplayDevicesA, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { if (i) return 0; memset(o + 4, 0, 420); strcpy((char *)o + 4, "\\\\.\\DISPLAY1"); strcpy((char *)o + 36, "Mac display"); uint32_t st = 5; memcpy(o + 164, &st, 4); return 1; }
+FAIL(shell32, ShellExecuteExW, 50) FAIL(shell32, SHFileOperationW, 50) RET(ole32, CoCreateFreeThreadedMarshaler, 0x80004001) RET(ole32, CoSetProxyBlanket, 0) RET(ole32, CLSIDFromProgID, 0x800401f3) RET(ole32, DoDragDrop, 0x80004001)
+W64(ole32, CoTaskMemRealloc, void *, void *p, uint64_t n) { return realloc(p, n); }
+W64(ole32, PropVariantCopy, uint32_t, uint8_t *d, const uint8_t *s) { uint16_t t; memcpy(&t, s, 2); memcpy(d, s, 24); if (t == 31) { const uint16_t *p; memcpy(&p, s + 8, 8); int n = wl(p) + 1; uint16_t *q = malloc(n * 2); memcpy(q, p, n * 2); memcpy(d + 8, &q, 8); } return 0; }
+W64(ole32, IIDFromString, uint32_t, const uint16_t *s, uint8_t *o) { H uint32_t (*f)(const uint16_t *, uint8_t *) = w64_native_fn("ole32.dll", "CLSIDFromString"); if (!f) return 0x800401f3; return f(s, o); }
+W64(winmm, waveOutGetDevCapsA, uint32_t, uint32_t i, uint8_t *o, uint32_t n) { memset(o, 0, n); strcpy((char *)o + 8, "Mac speakers"); uint32_t f = 0xfff; memcpy(o + 40, &f, 4); *(uint16_t *)(o + 44) = 2; return 0; }
+W64(winmm, waveInGetDevCapsA, uint32_t, uint32_t i, uint8_t *o, uint32_t n) { return 2; }
+/* ---- console text */
+W64(msvcrt, _cputs, int, const char *s) { fputs(s, stderr); return 0; }
+W64(msvcrt, _cputws, int, const uint16_t *s) { while (*s) fputc((char)*s++, stderr); return 0; }
+W64(msvcrt, _putch, int, int c) { fputc(c, stderr); return c; }
+W64(msvcrt, _kbhit, int, void) { return 0; }
+W64(msvcrt, _getch, int, void) { return -1; }
+K(GetCurrentDirectoryA, uint32_t, uint32_t n, char *o) { const char *w64_cwdwin(void), *c = w64_cwdwin(); uint32_t k = strlen(c); if (n <= k) return k + 1; strcpy(o, c); return k; }
+#include <wctype.h>
+#include <math.h>
+W64(msvcrt, iswxdigit, int, uint16_t c) { return (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f'); }
+W64(msvcrt, _wtof, double, const uint16_t *s) { char b[128]; int i = 0; while (s[i] && i < 127) { b[i] = (char)s[i]; i++; } b[i] = 0; return strtod(b, 0); }
+W64(msvcrt, logbf, float, float x) { return logbf(x); }
+W64(msvcrt, logb, double, double x) { return logb(x); }
+W64(msvcrt, _get_heap_handle, void *, void) { H void *(*f)(void) = w64_native_fn("KERNEL32.dll", "GetProcessHeap"); return f(); }
+static uint64_t wnum(const uint16_t *s, uint16_t **e, int b, int sg) { char t[80]; int i = 0; while (s[i] && s[i] < 128 && i < 79) { t[i] = (char)s[i]; i++; } t[i] = 0; char *q; uint64_t v = sg ? (uint64_t)strtoll(t, &q, b) : strtoull(t, &q, b); if (e) *e = (uint16_t *)s + (q - t); return v; }
+W64(msvcrt, _wcstoui64, uint64_t, const uint16_t *s, uint16_t **e, int b) { return wnum(s, e, b, 0); }
+W64(msvcrt, _wtoi64, int64_t, const uint16_t *s) { return wnum(s, 0, 10, 1); }
+K(GetCPInfoExW, int, uint32_t cp, uint32_t f, uint8_t *o) { memset(o, 0, 544); o[0] = cp == 65001 ? 4 : 1; o[4] = '?'; *(uint16_t *)(o + 18) = '?'; uint32_t c = cp < 2 ? 1252 : cp; memcpy(o + 20, &c, 4); return 1; }

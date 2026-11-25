@@ -22,7 +22,18 @@ void w64_fault_entry(void);
 const w64_mod *w64_mod_at(uint64_t a);
 
 static struct { const void *t; uint32_t n; uint64_t base; } g_ft[64]; static int g_nft;   /* tables a program registers itself */
+static struct { uint64_t lo, hi, base; WINAPI64 const rtf *(*f)(uint64_t, void *); void *ctx; const rtf *t; uint32_t n; } g_dyn[256]; static int g_ndyn; static pthread_mutex_t g_dynm = PTHREAD_MUTEX_INITIALIZER; int w64_is_code(uint64_t);
+static const rtf *dyn(uint64_t pc, uint64_t *base) { for (int i = 0; i < g_ndyn; i++) if (pc >= g_dyn[i].lo && pc < g_dyn[i].hi) { *base = g_dyn[i].base; if (g_dyn[i].f) return g_dyn[i].f(pc, g_dyn[i].ctx); for (uint32_t k = 0; k < g_dyn[i].n; k++) if (pc - *base >= g_dyn[i].t[k].b && pc - *base < g_dyn[i].t[k].e) return &g_dyn[i].t[k]; } return 0; }
+static int dynadd(uint64_t lo, uint64_t hi, void *f, void *ctx, const void *t, uint32_t n) { pthread_mutex_lock(&g_dynm); int i = 0; while (i < g_ndyn && g_dyn[i].hi) i++; if (i < 256) { g_dyn[i].base = lo; g_dyn[i].f = f; g_dyn[i].ctx = ctx; g_dyn[i].t = t; g_dyn[i].n = n; g_dyn[i].lo = lo; g_dyn[i].hi = hi; if (i == g_ndyn) g_ndyn++; } pthread_mutex_unlock(&g_dynm); return i; }
+W64(KERNEL32, RtlInstallFunctionTableCallback, uint8_t, uint64_t id, uint64_t base, uint32_t len, void *f, void *ctx, void *dll) { return dynadd(base, base + len, f, ctx, 0, 0) < 256; }
+W64(KERNEL32, RtlAddGrowableFunctionTable, uint32_t, void **h, const void *t, uint32_t n, uint32_t mx, uint64_t lo, uint64_t hi) { int i = dynadd(lo, hi, 0, 0, t, n); *h = (void *)(uint64_t)(i + 1); return i < 256 ? 0 : 0xc0000017u; }
+W64(KERNEL32, RtlGrowFunctionTable, void, uint64_t h, uint32_t n) { if (h && h <= 256) g_dyn[h - 1].n = n; }
+W64(KERNEL32, RtlDeleteGrowableFunctionTable, void, uint64_t h) { if (h && h <= 256) g_dyn[h - 1].hi = 0; }
+static struct { uint64_t f; } g_veh[16]; static int g_nveh;
+W64(KERNEL32, AddVectoredExceptionHandler, void *, uint32_t first, uint64_t f) { if (g_nveh == 16) return 0; if (first) { memmove(g_veh + 1, g_veh, sizeof *g_veh * g_nveh); g_veh[0].f = f; } else g_veh[g_nveh].f = f; g_nveh++; return (void *)f; }
+W64(KERNEL32, RemoveVectoredExceptionHandler, uint32_t, uint64_t f) { for (int i = 0; i < g_nveh; i++) if (g_veh[i].f == f) { memmove(g_veh + i, g_veh + i + 1, sizeof *g_veh * (--g_nveh - i)); return 1; } return 0; }
 static const rtf *lookup(uint64_t pc, uint64_t *base) {
+    if (g_ndyn) { const rtf *d = dyn(pc, base); if (d) return d; }
     for (int i = 0; i < g_nft; i++) for (uint32_t k = 0; k < g_ft[i].n; k++) { const rtf *f = (const rtf *)g_ft[i].t + k; if (pc - g_ft[i].base >= ((uint32_t *)f)[0] && pc - g_ft[i].base < ((uint32_t *)f)[1]) { *base = g_ft[i].base; return f; } }
     const w64_mod *m = w64_mod_at(pc); if (!m) { *base = 0; return 0; }
     *base = m->base; uint32_t r = pc - m->base;
@@ -90,6 +101,8 @@ static void unhandled(rec_t *r, ctx_t *c) {
     fputc('\n', stderr); fflush(0); _exit(71);
 }
 __attribute__((noreturn)) void w64_dispatch(ctx_t *orig, rec_t *r) {
+    if (getenv("W64_EXC")) { const w64_mod *em = w64_mod_at(r->addr); fprintf(stderr, "w64: exception %#x at %#llx (%s+%#llx) %#llx %#llx rsp %#llx\n", r->code, r->addr, em ? em->name : "?", em ? r->addr - em->base : 0, r->n ? r->info[0] : 0, r->n > 1 ? r->info[1] : 0, RSP(orig)); if (!em && w64_is_code(r->addr)) { for (int i = -64; i < 24; i++) fprintf(stderr, "%s%02x", i ? "" : "| ", ((uint8_t *)r->addr)[i]); fprintf(stderr, "\n"); for (int i = 0; i < 16; i++) fprintf(stderr, " %llx", ((uint64_t *)(orig->b + 0x78))[i]); fprintf(stderr, "\n"); { FILE *sf = fopen("/tmp/stk.bin", "wb"); uint64_t sl = RSP(orig) - 0x2000; fwrite(&sl, 8, 1, sf); fwrite((void *)sl, 1, 0x2400, sf); fclose(sf); sf = fopen("/tmp/obj.bin", "wb"); fwrite(*(void **)((uint64_t *)(orig->b + 0x78))[7], 1, 0x400, sf); fclose(sf); } { FILE *cf = fopen("/tmp/code.bin", "wb"); uint64_t st = getenv("W64_CODE") ? strtoull(getenv("W64_CODE"), 0, 16) : (r->addr & ~0xfffull) - 0x8000; fwrite(&st, 8, 1, cf); fwrite((void *)st, 1, 0x10000, cf); fclose(cf); } uint64_t bp = ((uint64_t *)(orig->b + 0x78))[5]; for (int k = 0; k < 4 && bp > 0x10000; k++) { uint64_t ra = ((uint64_t *)bp)[1]; fprintf(stderr, "frame rbp %llx ret %llx: ", bp, ra); if (w64_is_code(ra)) for (int i = -150; i < 4; i++) fprintf(stderr, "%02x", ((uint8_t *)ra)[i]); fprintf(stderr, "\n"); bp = *(uint64_t *)bp; } } }
+    if (g_nveh) { ctx_t vc = *orig; void *ep[2] = {r, orig}; for (int v = 0; v < g_nveh; v++) if (((WINAPI64 int (*)(void *))g_veh[v].f)(ep) == -1) w64_restore(orig); }
     ctx_t c = *orig; disp_t d = {0}; uint64_t h;
     while (step(1, &c, &d, &h)) {
         if (!h) continue;
@@ -134,7 +147,7 @@ __attribute__((noreturn)) void w64_unwind_ex(ctx_t *c0, uint64_t target, uint64_
 static struct sigaction g_old[32];
 static void on_signal(int s, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; struct __darwin_x86_thread_state64 *t = &uc->uc_mcontext->__ss;
-    if (!w64_teb() || !w64_mod_at(t->__rip)) { signal(s, SIG_DFL); return; }
+    if (!w64_teb() || (!w64_mod_at(t->__rip) && !w64_is_code(t->__rip))) { signal(s, SIG_DFL); return; }
     uint64_t sp = (t->__rsp - 0x100 - 0x700) & ~15ull; ctx_t *c = (ctx_t *)sp; rec_t *r = (rec_t *)(sp + 0x500);
     memset(c, 0, 0x700);
     uint64_t v[16] = {t->__rax, t->__rcx, t->__rdx, t->__rbx, t->__rsp, t->__rbp, t->__rsi, t->__rdi, t->__r8, t->__r9, t->__r10, t->__r11, t->__r12, t->__r13, t->__r14, t->__r15};

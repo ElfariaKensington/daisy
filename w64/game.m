@@ -89,7 +89,9 @@ static H uint32_t vs_set(com *c, uint32_t i, float v) { OF(c, vol)->v = v; retur
 static H uint32_t vs_get(com *c, uint32_t i, float *v) { *v = OF(c, vol)->v; return 0; }
 static H uint32_t vs_all(com *c, uint32_t n, const float *v) { if (n) OF(c, vol)->v = v[0]; return 0; }
 static H uint32_t vs_gall(com *c, uint32_t n, float *v) { while (n--) v[n] = OF(c, vol)->v; return 0; }
-static void *ac_vt[] = {UNK, F(ac_init), F(ac_size), F(ac_lat), F(ac_pad), F(ac_supp), F(ac_mix), F(ac_per), F(ac_start), F(ac_stop), F(ac_reset), F(ac_ev), F(ac_svc), F(ac_offl), F(s_ok), F(ac_lim), F(ac_eng), F(ac_cur), F(ac_ishared)},
+static H uint32_t ac_rel(acl *a) { int r = __sync_sub_and_fetch(&a->c.ref, 1); if (!r) { a->run = 0; a->ev = 0; if (a->q) AudioQueueDispose(a->q, true); } return r; }
+static H uint32_t ac_qi(acl *a, const uint32_t *i, void **o) { if (i[0] != 0 && i[0] != 0x1cb9ad4c && i[0] != 0x726778cd && i[0] != 0x7ed4ee07) { *o = 0; return 0x80004002u; } *o = a; a->c.ref++; return 0; }
+static void *ac_vt[] = {F(ac_qi), F(c_add), F(ac_rel), F(ac_init), F(ac_size), F(ac_lat), F(ac_pad), F(ac_supp), F(ac_mix), F(ac_per), F(ac_start), F(ac_stop), F(ac_reset), F(ac_ev), F(ac_svc), F(ac_offl), F(s_ok), F(ac_lim), F(ac_eng), F(ac_cur), F(ac_ishared)},
     *ar_vt[] = {UNK, F(ar_get), F(ar_rel)}, *ck_vt[] = {UNK, F(ck_freq), F(ck_pos), F(ck_ch)}, *sv_vt[] = {UNK, F(sv_set), F(sv_get), F(sv_mute), F(sv_gmute)}, *vs_vt[] = {UNK, F(vs_n), F(vs_set), F(vs_get), F(vs_all), F(vs_gall)};
 static H uint32_t ps_n(com *c, uint32_t *n) { *n = 1; return 0; }
 static H uint32_t ps_val(com *c, const uint32_t *k, uint8_t *v) { memset(v, 0, 24); if (k[0] == 0xa45c254e) { static const char s[] = "Mac speakers"; uint16_t *t = cotask(64); int i = 0; do t[i] = s[i]; while (s[i++]); *(uint16_t *)v = 31; memcpy(v + 8, &t, 8); } else if (k[0] == 0xf19f064d) { *(uint16_t *)v = 65; uint32_t n = 40; memcpy(v + 8, &n, 4); void *m = mixfmt(); memcpy(v + 16, &m, 8); } return 0; }

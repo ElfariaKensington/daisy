@@ -13,6 +13,7 @@ import struct, sys, os
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import X86_OP_REG, X86_OP_MEM, X86_REG_GS, X86_REG_INVALID
 
+GSVER = 3
 class PE64:
     def __init__(s, path):
         s.b = b = open(path, 'rb').read(); s.path = path
@@ -51,15 +52,25 @@ class PE64:
         if ch & 0x40 and ch & 0x80000000 and nm.lower().startswith(('.rodata', '.data', '.rdata')) and not va <= s.entry < va + vs and s.functions() and not any(va <= f[0] < va + vs for f in s.functions()): return False
         return True
     def gs_sites(s):
+        """cached by the file's own hash and this code's version"""
+        import hashlib, pickle
+        c = os.path.expanduser('~/Work/pe2mac-data/cache'); os.makedirs(c, exist_ok=True); k = f'{c}/{hashlib.sha256(s.b).hexdigest()[:32]}.{GSVER}'
+        if os.path.exists(k): g, b, s.tables, s.indirect = pickle.load(open(k, 'rb')); return g, b
+        g, b = s.gs_find(); pickle.dump((g, b, getattr(s, 'tables', 0), getattr(s, 'indirect', 0)), open(k + '.t', 'wb')); os.replace(k + '.t', k); return g, b
+    def gs_find(s):
         """Every gs: instruction. Listed functions (.pdata) are decoded and any form must be handled. Between them lie leaf
         functions but also data tables, so there only the exact encoding of mov reg, gs:[thread-block offset] counts."""
         md = Cs(CS_ARCH_X86, CS_MODE_64); md.detail = True; md.skipdata = True
+        lite = Cs(CS_ARCH_X86, CS_MODE_64); lite.skipdata = True
         good, bad = {}, {}; fs = s.functions(); infn = bytearray(len(s.img))
         for a, e in fs:
             infn[a:e] = b'\1' * (e - a)
             if b'\x65' not in s.img[a:e]: continue
-            for i in md.disasm(bytes(s.img[a:e]), a):
-                if i.id == 0: continue
+            code = bytes(s.img[a:e])
+            for ad, sz, mn_, ops in lite.disasm_lite(code, a):
+                if 'gs:' not in ops: continue
+                i = next(md.disasm(code[ad-a:ad-a+sz], ad, 1), None)
+                if i is None or i.id == 0: continue
                 o = i.operands; m = [x for x in o if x.type == X86_OP_MEM and x.mem.segment == X86_REG_GS]
                 if not m: continue
                 if i.mnemonic in ('mov', 'movabs') and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size in (4, 8) and \
@@ -68,6 +79,9 @@ class PE64:
                 elif i.mnemonic == 'mov' and len(o) == 2 and o[0].type == X86_OP_REG and o[0].size == 8 and m[0].mem.base != X86_REG_INVALID and \
                      m[0].mem.index == X86_REG_INVALID and i.size >= 5 and 'sp' not in i.reg_name(m[0].mem.base) and 'ip' not in i.reg_name(m[0].mem.base) and abs(m[0].mem.disp) < 0x10000:
                     good[i.address] = (i.size, i.reg_name(o[0].reg), 8, (i.reg_name(m[0].mem.base), m[0].mem.disp))
+                elif i.mnemonic == 'mov' and len(o) == 2 and o[0].type == X86_OP_MEM and o[1].type == X86_OP_REG and o[1].size in (4, 8) and i.size >= 8 and \
+                     m[0].mem.base == X86_REG_INVALID and m[0].mem.index == X86_REG_INVALID and 0 <= m[0].mem.disp < 0x2000:
+                    good[i.address] = (i.size, i.reg_name(o[1].reg), o[1].size, ('store', m[0].mem.disp))
                 elif i.mnemonic[:3] != 'mov' and m[0].mem.base != X86_REG_INVALID: s.tables = getattr(s, 'tables', 0) + 1   # no compiler emits these on the thread block: data
                 else: bad[i.address] = f'{i.mnemonic} {i.op_str}'
             # jump tables inside a function decode as nonsense: keep a refusal only when the function's own branches reach it
@@ -110,7 +124,16 @@ def thunk_based(reg, base, disp, at, slot, back):
     c += bytes([0x48 | (d >> 3) << 2 | (d >> 3) << 1, 0x8b, (d & 7) << 3 | 4, (d & 7) << 3 | s, 0x58 | s])
     return bytes(c + b'\xe9' + struct.pack('<i', back - (at + len(c) + 5)))
 
+def thunk_store(reg, size, disp, at, slot, back):
+    """mov gs:[disp], reg"""
+    d = (R64 if size == 8 else R32).index(reg); s = 0 if d != 0 else 1
+    if d == 4: raise SystemExit('gs store of the stack pointer')
+    c = bytearray([0x50 | s, 0x48, 0x8b, s << 3 | 5]) + struct.pack('<i', slot - (at + 8)) + bytes([0x65, 0x48, 0x8b, s << 3 | s])
+    c += bytes([0x40 | (8 if size == 8 else 0) | (d >> 3) << 2, 0x89, 0x80 | (d & 7) << 3 | s]) + struct.pack('<i', disp) + bytes([0x58 | s])
+    return bytes(c + b'\xe9' + struct.pack('<i', back - (at + len(c) + 5)))
+
 def thunk(reg, size, disp, at, slot, back):
+    if isinstance(disp, tuple) and disp[0] == 'store': return thunk_store(reg, size, disp[1], at, slot, back)
     if isinstance(disp, tuple): return thunk_based(reg, disp[0], disp[1], at, slot, back)
     n = (R64 if size == 8 else R32).index(reg); hi, lo = n >> 3, n & 7
     c = bytearray()
@@ -129,7 +152,9 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
     base = base or p.base; delta = base - p.base; nrel = 0
     if delta:
         r, n = p.dirs[5]; end = r + n
-        if not n and any(p.iscode(x) for x in p.secs): raise SystemExit(f'{path}: no relocations, cannot move')
+        o_ = struct.unpack_from('<I', p.b, 60)[0]
+        # an empty table is fine when the file does not say its relocations were taken out: it has no fixed addresses
+        if not n and struct.unpack_from('<H', p.b, o_ + 22)[0] & 1 and any(p.iscode(x) for x in p.secs): raise SystemExit(f'{path}: no relocations, cannot move')
         if not n: end = r
         while r < end:
             pg, sz = struct.unpack_from('<II', p.img, r)

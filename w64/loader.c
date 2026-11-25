@@ -81,7 +81,7 @@ __asm__(".text\n.globl _w64_chk_in\n_w64_chk_in:\n"   /* r10 = name, r11 = funct
 extern uint8_t w64_chk_in[], w64_chk_out[];
 typedef struct { const char *n; uint64_t r[8], ret, sp; } chk; static __thread chk *g_ck; static __thread int g_ckn;
 __attribute__((used)) WINAPI64 void w64_chk_enter(const char *n, uint64_t *r) { if (!g_ck) g_ck = calloc(4096, sizeof *g_ck); uint64_t *ret = r + 17; uint64_t orig = *ret; while (g_ckn && g_ck[g_ckn - 1].sp <= (uint64_t)ret) { if (g_ck[g_ckn - 1].sp == (uint64_t)ret && orig == (uint64_t)w64_chk_out) orig = g_ck[g_ckn - 1].ret; g_ckn--; } if (g_ckn >= 4095) return; chk *c = &g_ck[g_ckn++]; c->n = n; memcpy(c->r, r, 64); c->ret = orig; c->sp = (uint64_t)ret; *ret = (uint64_t)w64_chk_out; }
-__attribute__((used)) WINAPI64 uint64_t w64_chk_leave(uint64_t *r) { chk *c = &g_ck[--g_ckn]; while (c->sp < (uint64_t)(r + 9) && g_ckn) c = &g_ck[--g_ckn]; static const char *const nm[] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"}; for (int i = 0; i < 8; i++) if (r[i] != c->r[i]) fprintf(stderr, "w64: %s did not keep %s: %#llx -> %#llx\n", c->n, nm[i], c->r[i], r[i]); return c->ret; }
+__attribute__((used)) WINAPI64 uint64_t w64_chk_leave(uint64_t *r) { chk *c = &g_ck[--g_ckn]; while (c->sp < (uint64_t)(r + 9) && g_ckn) c = &g_ck[--g_ckn]; static const char *const nm[] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"}; if (getenv("W64_RETS")) fprintf(stderr, "ret %s = %llx\n", c->n, r[8]); for (int i = 0; i < 8; i++) if (r[i] != c->r[i]) fprintf(stderr, "w64: %s did not keep %s: %#llx -> %#llx\n", c->n, nm[i], c->r[i], r[i]); return c->ret; }
 static uint8_t *ckstub(uint8_t *s, const char *name, void *f) { void *in = w64_chk_in; uint8_t *c = s; memcpy(c, "\x48\x83\xec\x08\x41\x53\x41\x52\x49\xba", 10); c += 10; memcpy(c, &name, 8); c += 8; memcpy(c, "\x49\xbb", 2); memcpy(c + 2, &f, 8); c += 10; memcpy(c, "\x4c\x89\x5c\x24\x10\xff\x25\0\0\0\0", 11); memcpy(c + 11, &in, 8); return s; }
 static void *checked(const char *name, void *f) { static uint8_t *p, *end; if (p + 64 > end) { p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0); end = p + (1 << 20); } p += 64; return ckstub(p - 64, name, f); }
 static void *traced(const char *name, void *f) { static uint8_t *p, *end; if (p + 160 > end) { p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0); end = p + (1 << 20); } uint8_t *s = p, *c = p; 
@@ -105,7 +105,7 @@ int w64_load(const w64_mod *m) {
             for (int i = 0; !f && !from && i < g_nmods; i++) if (!strncasecmp(g_mods[i]->name, "vcruntime", 9)) f = w64_export(g_mods[i], fn);
             if (!f && !from && !strcmp(fn, "__CxxFrameHandler")) for (int i = 0; !f && i < g_nmods; i++) f = w64_export(g_mods[i], "__CxxFrameHandler3");
             if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
-            if (f && g_calls) { char *w; asprintf(&w, "%s!%s", dll, fn); f = traced(w, f); } static int rg = -1; if (rg < 0) rg = getenv("W64_REGS") != 0; if (f && rg && !strstr(fn, "Rtl") && !strstr(fn, "RaiseEx") && !strstr(fn, "jmp") && !strstr(fn, "@") && !strstr(fn, "Frame") && !strstr(fn, "_C_spec") && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "msvcp", 5) && (w64_mod_at((uint64_t)f) == 0) && *(uint8_t *)f != 0) { if (!strstr(fn, "_iob") && !strstr(fn, "_acmdln") && !strstr(fn, "_environ")) f = checked(strdup(fn), f); }
+            if (f && g_calls && !from) { char *w; asprintf(&w, "%s!%s", dll, fn); f = traced(w, f); } static int rg = -1; if (rg < 0) rg = getenv("W64_REGS") != 0; if (f && rg && !strstr(fn, "Rtl") && !strstr(fn, "RaiseEx") && !strstr(fn, "jmp") && !strstr(fn, "@") && !strstr(fn, "Frame") && !strstr(fn, "_C_spec") && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "msvcp", 5) && (w64_mod_at((uint64_t)f) == 0) && *(uint8_t *)f != 0) { if (!strstr(fn, "_iob") && !strstr(fn, "_acmdln") && !strstr(fn, "_environ")) f = checked(strdup(fn), f); }
             *iat = (uint64_t)f;
         }
     }
@@ -136,7 +136,7 @@ void *w64_module(const char *name) {
     return 0;
 }
 void *w64_proc(void *h, const char *fn) {
-    if (!h || (uint64_t)fn < 0x10000) return 0;
+    char ob[16]; if (!h) return 0; if ((uint64_t)fn < 0x10000) { for (int i = 0; i < g_nmods; i++) if ((void *)g_mods[i]->base == h) { const w64_mod *m = g_mods[i]; uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), *d = AT(m, nt[(24 + 112) / 4], uint32_t); uint32_t k = (uint32_t)(uint64_t)fn - d[4]; if (!nt[(24 + 112) / 4] || k >= d[5]) return 0; uint32_t r = AT(m, d[7], uint32_t)[k]; return r ? AT(m, r, void) : 0; } snprintf(ob, 16, "#%d", (int)(uint64_t)fn); fn = ob; }
     for (int i = 0; i < g_nmods; i++) if ((void *)g_mods[i]->base == h) return w64_export(g_mods[i], fn);
     return find_native(h, fn);
 }

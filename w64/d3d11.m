@@ -28,7 +28,7 @@ struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void 
 static id<MTLDevice> g_dev; static id<MTLCommandQueue> g_q; static id<MTLCommandBuffer> g_cb, g_last; static id<MTLRenderCommandEncoder> g_re; static id<MTLLibrary> g_lib; static NSDictionary *g_bind;
 static obj *g_device, *g_ctx; static NSMutableDictionary *g_pso; static id<MTLBuffer> g_vis; static uint32_t g_visn; static id<MTLSamplerState> g_defsamp;
 typedef struct { obj *sh, *cb[14], *srv[128], *samp[16]; uint32_t cbo[14]; } stage;
-static struct { stage s[3]; obj *vb[16], *il, *ib, *rtv[8], *dsv, *uav[8], *blend, *ds, *rs, *q; uint32_t vbs[16], vbo[16], ibf, ibo, topo, sref, nvp, nsc; float bf[4]; float vp[16][6]; int32_t sc[16][4]; uint32_t smask; } C = {.smask = ~0u};
+static struct { stage s[3]; obj *vb[16], *il, *ib, *rtv[8], *dsv, *uav[8], *ouav[8], *blend, *ds, *rs, *q; uint32_t vbs[16], vbo[16], ibf, ibo, topo, sref, nvp, nsc; float bf[4]; float vp[16][6]; int32_t sc[16][4]; uint32_t smask; } C = {.smask = ~0u};
 enum { VS, PS, CS };
 /* a method may be written under the interface itself or an older version of it (ID3D11Device1 -> ID3D11Device) */
 void *w64_native_fn(const char *dll, const char *name);
@@ -52,7 +52,7 @@ static WINAPI64 uint32_t c_release(obj *o) {
     [o->buf release]; [o->tex release]; [o->stg release]; [o->dss release]; [o->ss release]; [o->fn release]; [o->cps release]; [o->qcb release]; free(o->shadow);
     if (o->res) c_release(o->res);
     for (int s = 0; s < 3; s++) { stage *g = &C.s[s]; if (g->sh == o) g->sh = 0; for (int i = 0; i < 14; i++) if (g->cb[i] == o) g->cb[i] = 0; for (int i = 0; i < 128; i++) if (g->srv[i] == o) g->srv[i] = 0; for (int i = 0; i < 16; i++) if (g->samp[i] == o) g->samp[i] = 0; }
-    for (int i = 0; i < 16; i++) if (C.vb[i] == o) C.vb[i] = 0; for (int i = 0; i < 8; i++) { if (C.rtv[i] == o) C.rtv[i] = 0; if (C.uav[i] == o) C.uav[i] = 0; }
+    for (int i = 0; i < 16; i++) if (C.vb[i] == o) C.vb[i] = 0; for (int i = 0; i < 8; i++) { if (C.rtv[i] == o) C.rtv[i] = 0; if (C.uav[i] == o) C.uav[i] = 0; if (C.ouav[i] == o) C.ouav[i] = 0; }
     obj **one[] = {&C.il, &C.ib, &C.dsv, &C.blend, &C.ds, &C.rs}; for (int i = 0; i < 6; i++) if (*one[i] == o) *one[i] = 0;
     free(o); return 0; }
 /* ID3D10Multithread: every call is already serialised by the runtime's own lock */
@@ -115,7 +115,7 @@ static uint32_t mktex(int dim, uint32_t w, uint32_t h, uint32_t dep, uint32_t mi
     o->w = w; o->h = h; o->d = dep; o->mips = mips; o->arr = arr; o->fmt = fmt; o->samples = samp ? samp : 1; o->dim = dim; o->usage = usage; o->bind = bind; o->cpu = cpu; o->misc = misc;
     if (usage == 3 || usage == 2) { uint32_t n = 0; for (uint32_t a = 0; a < arr; a++) for (uint32_t m = 0; m < mips; m++) { uint32_t r, rs; pitch(o, m, &r, &rs); r = (r + 255) & ~255u; o->stgpitch[m] = r; if (a * mips + m < 512) o->stgoff[a * mips + m] = n; n += r * rs * (dim == 3 ? mipd(dep, m) : 1); } o->stg = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared]; }
     if (usage == 3) { if (init) for (uint32_t s = 0; s < arr * mips; s++) { uint32_t r, rs; pitch(o, s % mips, &r, &rs); for (uint32_t y = 0; y < rs; y++) memcpy((uint8_t *)o->stg.contents + o->stgoff[s] + y * o->stgpitch[s % mips], (uint8_t *)init[2*s] + y * (uint32_t)init[2*s+1], r); } *out = o; return 0; }
-    MTLTextureDescriptor *t = [MTLTextureDescriptor new]; t.pixelFormat = f.pf; t.width = w; t.height = h; t.mipmapLevelCount = mips; t.storageMode = MTLStorageModePrivate; t.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | (bind & 0x60 ? MTLTextureUsageRenderTarget : 0) | (bind & 0x80 ? MTLTextureUsageShaderWrite : 0);
+    MTLTextureDescriptor *t = [MTLTextureDescriptor new]; t.pixelFormat = f.pf; t.width = w; t.height = h; t.mipmapLevelCount = mips; t.storageMode = MTLStorageModePrivate; t.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | (bind & 0x60 ? MTLTextureUsageRenderTarget : 0) | (bind & 0x80 ? MTLTextureUsageShaderWrite : 0); if ((bind & 0x80) && (f.pf == MTLPixelFormatR32Uint || f.pf == MTLPixelFormatR32Sint)) { if (@available(macOS 14.0, *)) t.usage |= MTLTextureUsageShaderAtomic; }
     if (misc & 1 && f.blk == 1) t.usage |= MTLTextureUsageRenderTarget;
     if (dim == 3) { t.textureType = MTLTextureType3D; t.depth = dep; } else if (misc & 4) { t.textureType = arr > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube; t.arrayLength = arr > 6 ? arr / 6 : 1; } else if (samp > 1) { t.textureType = arr > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample; t.sampleCount = samp; t.arrayLength = arr; } else if (arr > 1) { t.textureType = MTLTextureType2DArray; t.arrayLength = arr; } else t.textureType = MTLTextureType2D;
     o->tex = [g_dev newTextureWithDescriptor:t]; [t release]; if (!o->tex) return E_FAIL;
@@ -227,10 +227,11 @@ X(RSSetState, void, obj *s) { C.rs = s; }
 X(RSSetViewports, void, uint32_t n, const float *v) { C.nvp = n > 16 ? 16 : n; if (v) memcpy(C.vp, v, C.nvp * 24); }
 X(RSSetScissorRects, void, uint32_t n, const int32_t *v) { C.nsc = n > 16 ? 16 : n; if (v) memcpy(C.sc, v, C.nsc * 16); }
 X(RSGetViewports, void, uint32_t *n, float *v) { uint32_t k = C.nvp; if (v) memcpy(v, C.vp, (k < *n ? k : *n) * 24); *n = k; }
-X(OMSetRenderTargets, void, uint32_t n, obj *const *r, obj *d) { end_enc(); for (int i = 0; i < 8; i++) C.rtv[i] = r && i < (int)n ? r[i] : 0; C.dsv = d; }
+X(OMSetRenderTargets, void, uint32_t n, obj *const *r, obj *d) { end_enc(); for (int i = 0; i < 8; i++) C.rtv[i] = r && i < (int)n ? r[i] : 0; C.dsv = d; memset(C.ouav, 0, sizeof C.ouav); }
 X(OMGetRenderTargets, void, uint32_t n, obj **r, obj **d) { for (uint32_t i = 0; r && i < n; i++) { r[i] = i < 8 ? C.rtv[i] : 0; if (r[i]) c_addref(r[i]); } if (d) { *d = C.dsv; if (*d) c_addref(*d); } }
 X(OMSetBlendState, void, obj *b, const float *f, uint32_t m) { C.blend = b; for (int i = 0; i < 4; i++) C.bf[i] = f ? f[i] : 1; C.smask = m; }
 X(OMSetDepthStencilState, void, obj *d, uint32_t r) { C.ds = d; C.sref = r; }
+X(OMSetRenderTargetsAndUnorderedAccessViews, void, uint32_t n, obj *const *r, obj *d, uint32_t us, uint32_t un, obj *const *u, const uint32_t *cnt) { if (n != ~0u) { end_enc(); for (int i = 0; i < 8; i++) C.rtv[i] = r && i < (int)n ? r[i] : 0; C.dsv = d; } if (un != ~0u) { for (int i = 0; i < 8; i++) C.ouav[i] = 0; for (uint32_t i = 0; i < un && us + i < 8; i++) C.ouav[us + i] = u ? u[i] : 0; } }
 X(CSSetUnorderedAccessViews, void, uint32_t f, uint32_t n, obj *const *u, const uint32_t *c) { for (uint32_t i = 0; i < n && f + i < 8; i++) C.uav[f + i] = u ? u[i] : 0; }
 X(Flush, void, int x) { flush(0); }
 M(ID3D11DeviceContext, ClearState, void, obj *t) { end_enc(); memset(&C, 0, sizeof C); C.smask = ~0u; g_gs = g_hs = g_ds = 0; }
@@ -266,7 +267,7 @@ static void bindstage(int s, id enc) {
 #define STX(t, ix) do { if (s == VS) [enc setVertexTexture:t atIndex:ix]; else if (s == PS) [enc setFragmentTexture:t atIndex:ix]; else [enc setTexture:t atIndex:ix]; } while (0)
     for (NSArray *a in b[@"cb"]) { obj *o = g->cb[[a[0] intValue]]; static id<MTLBuffer> zero; if (!zero) zero = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; SB(o ? o->buf : zero, 0, [a[1] intValue]); }
     for (NSArray *a in b[@"srv"]) { obj *o = g->srv[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
-    for (NSArray *a in b[@"uav"]) { obj *o = C.uav[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
+    for (NSArray *a in b[@"uav"]) { obj *o = (s == CS ? C.uav : C.ouav)[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
     for (NSArray *a in b[@"samp"]) { obj *o = g->samp[[a[0] intValue]]; id<MTLSamplerState> ss = o ? o->ss : g_defsamp; int ix = [a[1] intValue]; if (s == VS) [enc setVertexSamplerState:ss atIndex:ix]; else if (s == PS) [enc setFragmentSamplerState:ss atIndex:ix]; else [enc setSamplerState:ss atIndex:ix]; }
     int li = [b[@"lens"] intValue]; if (li >= 0) { if (s == VS) [enc setVertexBytes:lens length:sizeof lens atIndex:li]; else if (s == PS) [enc setFragmentBytes:lens length:sizeof lens atIndex:li]; else [enc setBytes:lens length:sizeof lens atIndex:li]; } }
 static int predraw(void) {
@@ -334,8 +335,9 @@ W64(dxgi, CreateDXGIFactory, uint32_t, const void *iid, obj **o) { *o = fac(); r
 W64(dxgi, CreateDXGIFactory1, uint32_t, const void *iid, obj **o) { *o = fac(); return 0; }
 static WINAPI64 uint32_t f_enum(obj *t, uint32_t i, obj **o) { if (i) { *o = 0; return 0x887a0002u; } *o = g_ada; c_addref(g_ada); return 0; }
 W64ADDR(IDXGIFactory1, EnumAdapters, f_enum) W64ADDR(IDXGIFactory1, EnumAdapters1, f_enum) W64ADDR(IDXGIFactory1, MakeWindowAssociation, c_zero)
-static WINAPI64 uint32_t a_desc(obj *t, uint8_t *d) { memset(d, 0, 312); NSString *n = g_dev.name; for (NSUInteger i = 0; i < n.length && i < 127; i++) ((uint16_t *)d)[i] = [n characterAtIndex:i]; uint32_t v[2] = {0x10de, 0x2d05}; memcpy(d + 256, v, 8); uint64_t m = g_dev.recommendedMaxWorkingSetSize; memcpy(d + 272, &m, 8); return 0; }
-W64ADDR(IDXGIAdapter1, GetDesc, a_desc) W64ADDR(IDXGIAdapter1, GetDesc1, a_desc)
+static WINAPI64 uint32_t a_desc1(obj *t, uint8_t *d) { WINAPI64 uint32_t a_desc(obj *, uint8_t *); memset(d + 304, 0, 8); return a_desc(t, d); }
+WINAPI64 uint32_t a_desc(obj *t, uint8_t *d) { memset(d, 0, 304); NSString *n = g_dev.name; for (NSUInteger i = 0; i < n.length && i < 127; i++) ((uint16_t *)d)[i] = [n characterAtIndex:i]; uint32_t v[2] = {0x10de, 0x2d05}; memcpy(d + 256, v, 8); uint64_t m = g_dev.recommendedMaxWorkingSetSize; memcpy(d + 272, &m, 8); return 0; }
+W64ADDR(IDXGIAdapter1, GetDesc, a_desc) W64ADDR(IDXGIAdapter1, GetDesc1, a_desc1)
 M(IDXGIAdapter1, EnumOutputs, uint32_t, obj *t, uint32_t i, obj **o) { if (i) { *o = 0; return 0x887a0002u; } *o = g_outp; c_addref(g_outp); return 0; }
 static WINAPI64 uint32_t d_adapter(obj *t, obj **o) { obj *f = fac(); c_release(f); *o = g_ada; c_addref(g_ada); return 0; }
 static WINAPI64 uint32_t d_parent(obj *t, const void *iid, obj **o) { *o = fac(); return 0; }

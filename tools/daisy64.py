@@ -22,7 +22,7 @@ def visit(f):
             except Exception as e: print('not built', x, e)
 import re as _re
 plug = []   # add-in libraries below the program's folder are built in too
-for d, _, fs in os.walk(folder):
+for d, _, fs in os.walk((opt('--top') or folder) if '--plugins' in sys.argv else folder):
     for f in fs:
         if not _re.match(r'^[A-Za-z0-9._+ -]+$', f): continue
         if f.lower().endswith('.pyd') or (d.rstrip('/') != folder.rstrip('/') and f.lower().endswith('.dll') and '--plugins' in sys.argv): files.setdefault(f.lower(), os.path.join(d, f)); plug.append(f.lower())

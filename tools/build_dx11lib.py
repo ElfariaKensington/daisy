@@ -12,7 +12,7 @@ for f in sorted(glob.glob(src + '/*.dxbc')):
     try:
         k = dxbc.Shader(b).kind; n = f'{k}_{fnv(b):016x}'; t, bind = dxbc.rewrite(b, n); open(f'{tmp}/{n}.metal', 'w').write(t); B[n] = bind; jobs.append(n)
     except dxbc.Bad as e: bad.append((os.path.basename(f), str(e)))
-def one(n): return n, subprocess.run(['xcrun', 'metal', '-target', 'air64-apple-macos13.0', '-fno-fast-math', '-w', '-c', f'{tmp}/{n}.metal', '-o', f'{tmp}/{n}.air'], capture_output=True, text=True)
+def one(n): return n, subprocess.run(['xcrun', 'metal', '-target', 'air64-apple-macos14.0', '-fno-fast-math', '-w', '-c', f'{tmp}/{n}.metal', '-o', f'{tmp}/{n}.air'], capture_output=True, text=True)
 with ThreadPoolExecutor(4) as ex:
     for n, r in ex.map(one, jobs):
         if r.returncode: bad.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:])); del B[n]

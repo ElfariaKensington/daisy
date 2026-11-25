@@ -128,7 +128,7 @@ W64ADDR(msvcrt, _commode, &g_cm)
 C(__set_app_type, void, int t) {}
 C(__setusermatherr, void, void *f) {}
 C(_amsg_exit, void, int n) { fprintf(stderr, "w64: runtime error %d\n", n); exit(255); }
-static WINAPI64 void (*g_ax[64])(void); static int g_nax;
+static WINAPI64 void (*g_ax[16384])(void); static int g_nax;
 static void run_ax(void) { while (g_nax) g_ax[--g_nax](); }
 C(atexit, int, WINAPI64 void (*f)(void)) { if (g_nax == 64) return -1; g_ax[g_nax++] = f; return 0; }
 C(_cexit, void, void) { run_ax(); fflush(0); }
@@ -240,8 +240,8 @@ C(_controlfp, uint32_t, uint32_t v, uint32_t m) { if ((m & 0x300) && (v & 0x300)
 C(modf, double, double x, double *i) { return modf(x, i); }
 S1(cosh, double, double) S1(sinh, double, double) S1(tanh, double, double) S1(floorf, float, float) S1(ceilf, float, float)
 C(powf, float, float a, float b) { return powf(a, b); }
-C(_onexit, void *, WINAPI64 int (*f)(void)) { if (g_nax < 64) g_ax[g_nax++] = (void *)f; return (void *)f; }
-C(__dllonexit, void *, void *f, void *a, void *b) { if (g_nax < 64) g_ax[g_nax++] = f; return f; }
+C(_onexit, void *, WINAPI64 int (*f)(void)) { if (g_nax < 16384) g_ax[g_nax++] = (void *)f; return (void *)f; }
+C(__dllonexit, void *, void *f, void *a, void *b) { if (g_nax < 16384) g_ax[g_nax++] = f; return f; }
 C(_purecall, int, void) { fprintf(stderr, "w64: pure virtual call\n"); abort(); }
 static WINAPI64 void *op_new(uint64_t n) { void *p = malloc(n ? n : 1); if (!p) abort(); return p; }
 static WINAPI64 void op_del(void *p) { free(p); }
@@ -319,9 +319,9 @@ W64(libgcc_s_seh_1, __emutls_get_address, void *, uint64_t *c) { static pthread_
 /* ---- the newer C runtime (ucrt) */
 C(_set_app_type, void, int t) {}
 C(_initterm_e, int, WINAPI64 int (**a)(void), WINAPI64 int (**e)(void)) { for (; a < e; a++) if (*a) { int r = (*a)(); if (r) return r; } return 0; }
-static void *g_atx[512]; static int g_natx; static pthread_mutex_t g_atm = PTHREAD_MUTEX_INITIALIZER;
+static void *g_atx[1 << 18]; static int g_natx; static pthread_mutex_t g_atm = PTHREAD_MUTEX_INITIALIZER;
 static void run_atx(void) { for (;;) { pthread_mutex_lock(&g_atm); void *f = g_natx ? g_atx[--g_natx] : 0; pthread_mutex_unlock(&g_atm); if (!f) break; ((WINAPI64 void (*)(void))f)(); } }
-static int addatx(void *f) { pthread_mutex_lock(&g_atm); int ok = g_natx < 512; if (ok) g_atx[g_natx++] = f; pthread_mutex_unlock(&g_atm); return ok ? 0 : -1; }
+static int addatx(void *f) { pthread_mutex_lock(&g_atm); int ok = g_natx < 1 << 18; if (ok) g_atx[g_natx++] = f; pthread_mutex_unlock(&g_atm); return ok ? 0 : -1; }
 C(_crt_atexit, int, void *f) { return addatx(f); }
 C(_crt_at_quick_exit, int, void *f) { return 0; }
 C(_initialize_onexit_table, int, void **t) { t[0] = t[1] = t[2] = 0; return 0; }

@@ -49,7 +49,6 @@ K(CreateMemoryResourceNotification, void *, int t) { H void *(*f)(void *, int, i
 K(QueryMemoryResourceNotification, int, void *h, int *o) { *o = 0; return 1; }
 K(QueryDepthSList, uint16_t, const uint16_t *h) { return h[0]; }
 K(CreateWaitableTimerW, void *, void *s, int man, const void *n) { H void *(*f)(void *, const void *, uint32_t, uint32_t) = w64_native_fn("KERNEL32.dll", "CreateWaitableTimerExW"); return f(s, n, man ? 1 : 0, 0x1f0003); }
-K(CreateWaitableTimerA, void *, void *s, int man, const void *n) { return w_KERNEL32_CreateWaitableTimerW(s, man, 0); }
 FAIL(KERNEL32, OpenEventA, 2) FAIL(KERNEL32, OpenEventW, 2) FAIL(KERNEL32, OpenMutexW, 2) FAIL(KERNEL32, OpenSemaphoreW, 2) FAIL(KERNEL32, ReadProcessMemory, 5) FAIL(KERNEL32, Thread32First, 18) FAIL(KERNEL32, Thread32Next, 18) FAIL(KERNEL32, Process32FirstW, 18) FAIL(KERNEL32, Process32NextW, 18)
 FAIL(KERNEL32, InitializeProcThreadAttributeList, 50) FAIL(KERNEL32, UpdateProcThreadAttribute, 50) RET(KERNEL32, DeleteProcThreadAttributeList, 0) FAIL(KERNEL32, ReOpenFile, 5) FAIL(KERNEL32, ReadConsoleA, 6) FAIL(KERNEL32, SetConsoleScreenBufferSize, 6) FAIL(KERNEL32, SetConsoleWindowInfo, 6) FAIL(KERNEL32, GetDllDirectoryW, 0)
 FAIL(KERNEL32, K32EnumProcesses, 5) RET(KERNEL32, RegisterApplicationRestart, 0) RET(KERNEL32, UnregisterApplicationRestart, 0) RET(KERNEL32, GetApplicationRestartSettings, 0x80070490) FAIL(KERNEL32, ReadDirectoryChangesW, 50)
@@ -127,3 +126,10 @@ static uint64_t wnum(const uint16_t *s, uint16_t **e, int b, int sg) { char t[80
 W64(msvcrt, _wcstoui64, uint64_t, const uint16_t *s, uint16_t **e, int b) { return wnum(s, e, b, 0); }
 W64(msvcrt, _wtoi64, int64_t, const uint16_t *s) { return wnum(s, 0, 10, 1); }
 K(GetCPInfoExW, int, uint32_t cp, uint32_t f, uint8_t *o) { memset(o, 0, 544); o[0] = cp == 65001 ? 4 : 1; o[4] = '?'; *(uint16_t *)(o + 18) = '?'; uint32_t c = cp < 2 ? 1252 : cp; memcpy(o + 20, &c, 4); return 1; }
+W64(msvcrt, _mbspbrk, char *, const char *s, const char *a) { return strpbrk(s, a); }
+/* ---- symbols and crash dumps: none on this Mac */
+#define DBH(n) FAIL(dbghelp, n, 50)
+DBH(SymGetModuleInfoW64) DBH(SymGetModuleInfo64) DBH(SymGetOptions) DBH(SymSetSearchPathW) DBH(SymCleanup) DBH(SymUnloadModule64) DBH(SymLoadModuleExW) DBH(ImageNtHeader) DBH(MiniDumpWriteDump)
+static H uint32_t qisearch(void *o, const int *t, const uint32_t *iid, void **out) { *out = 0; for (; ; t += 4) { const uint32_t *g; memcpy(&g, t, 8); if (!g) return 0x80004002u; if (!memcmp(g, iid, 16)) { *out = (char *)o + t[2]; void **vt = *(void ***)*out; ((H uint32_t (*)(void *))vt[1])(*out); return 0; } } }
+__attribute__((used, section("__DATA,w64nat"))) static const w64_native r_qis = {"shlwapi.dll", "#219", (void *)qisearch}; __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_qis2 = {"shlwapi.dll", "QISearch", (void *)qisearch};
+W64(d3d12, D3D12SerializeRootSignature, uint32_t, void *a, uint32_t v, void **o, void **e) { *o = 0; return 0x80004001u; }

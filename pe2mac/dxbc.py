@@ -213,15 +213,19 @@ class Gen:
         if nm in ('nop', 'sync') and nm == 'nop': return
         if nm == 'if': g.w(f'if ({g.cond(x)}) {{'); g.ind += 1
         elif nm == 'else': g.ind -= 1; g.w('} else {'); g.ind += 1
-        elif nm in ('endif', 'endloop', 'endswitch'): g.ind -= 1; g.w('}')
+        elif nm == 'endswitch':
+            if g.sw.pop(): g.w('}')
+            g.ind -= 1; g.w('}')
+        elif nm in ('endif', 'endloop'): g.ind -= 1; g.w('}')
         elif nm == 'loop': g.w('while (true) {'); g.ind += 1
         elif nm == 'break': g.w('break;')
         elif nm == 'breakc': g.w(f'if ({g.cond(x)}) break;')
         elif nm == 'continue': g.w('continue;')
         elif nm == 'continuec': g.w(f'if ({g.cond(x)}) continue;')
-        elif nm == 'switch': g.w(f'switch ({g.src(o[0], [0], "uint")}) {{'); g.ind += 1
-        elif nm == 'case': g.w(f'case {o[0].val[0]:#x}u:')
-        elif nm == 'default': g.w('default:')
+        elif nm == 'switch': g.w(f'switch ({g.src(o[0], [0], "uint")}) {{'); g.ind += 1; g.sw = getattr(g, 'sw', []); g.sw.append(0)
+        elif nm in ('case', 'default'):   # each case has its own braces: Metal does not allow jumps past a variable
+            if g.sw[-1]: g.w('}')
+            g.sw[-1] = 1; g.w((f'case {o[0].val[0]:#x}u:' if nm == 'case' else 'default:') + ' {')
         elif nm == 'ret': g.w('{ ' + epi + ' }')
         elif nm == 'retc': g.w(f'if ({g.cond(x)}) {{ {epi} }}')
         elif nm == 'discard': g.w(f'if ({g.cond(x)}) discard_fragment();')
@@ -275,9 +279,13 @@ class Gen:
                 e = f'{t["n"]}.read({q}, {g.src(o[3], [0], "uint") if nm == "ld_ms" else g.src(o[1], [3], "uint")})'
             g.texres(o[0], o[2], e, t)
         elif nm == 'ld_uav_typed':
-            t = g.uav[o[2].idx[0][0]]; g.texres(o[0], o[2], f'{t["n"]}.read({g.uavc(o[1], t)})', t)
+            t = g.uav[o[2].idx[0][0]]
+            if t.get('typed'): g.texres(o[0], o[2], f'{t["T"]}4({t["n"]}[{g.src(o[1], [0], "uint")}], 0, 0, 1)', t)
+            else: g.texres(o[0], o[2], f'{t["n"]}.read({g.uavc(o[1], t)})', t)
         elif nm == 'store_uav_typed':
-            t = g.uav[o[0].idx[0][0]]; g.w(f'{t["n"]}.write({g.src(o[2], [0, 1, 2, 3], t["T"])}, {g.uavc(o[1], t)});')
+            t = g.uav[o[0].idx[0][0]]
+            if t.get('typed'): g.w(f'{t["n"]}[{g.src(o[1], [0], "uint")}] = {g.src(o[2], [0], "uint")};')
+            else: g.w(f'{t["n"]}.write({g.src(o[2], [0, 1, 2, 3], t["T"])}, {g.uavc(o[1], t)});')
         elif nm in ('ld_raw', 'ld_structured'):
             st = nm == 'ld_structured'; ro = o[3 if st else 2]; r = g.rawptr(ro); k = g.tmp; g.tmp += 1
             g.w(f'uint a{k} = {g.word(r, g.src(o[1], [0], "uint"), g.src(o[2], [0], "uint") if st else None)};')
@@ -289,8 +297,16 @@ class Gen:
         elif 'atomic_' in nm:
             imm = nm.startswith('imm_'); q = o[1:] if imm else o; r = g.rawptr(q[0]); op = nm.split('atomic_')[1]
             if op in ('alloc', 'consume'): raise Bad('append/consume counters')
-            if 'T' in r and 'stride' not in r: raise Bad('atomics on typed images')
-            a = g.word(r, g.src(q[1], [0], 'uint'), g.src(q[1], [1], 'uint') if r.get('stride') else None); sp = 'threadgroup' if q[0].type == TGSM else 'device'
+            if 'T' in r and 'stride' not in r:
+                if op == 'cmp_store': raise Bad('compare-store on an image')
+                f = {'iadd': 'fetch_add', 'and': 'fetch_and', 'or': 'fetch_or', 'xor': 'fetch_xor', 'umax': 'fetch_max', 'umin': 'fetch_min', 'imax': 'fetch_max', 'imin': 'fetch_min', 'exch': 'exchange'}.get(op); T = r['T']
+                if T == 'float': raise Bad('atomics on float images')
+                cc = g.uavc(q[1], r); g.w('{')
+                if f: g.w(f'  {T} q = {r["n"]}.atomic_{f}({cc}, {T}4({g.src(q[2], [0], T)})).x;')
+                else: g.w(f'  {T}4 e_ = {T}4({g.src(q[2], [0], T)}); {T} c_ = e_.x; while (!{r["n"]}.atomic_compare_exchange_weak({cc}, &e_, {T}4({g.src(q[3], [0], T)})) && e_.x == c_) {{}} {T} q = e_.x;')
+                if imm: g.put(o[0], 'q' if T == 'uint' else 'as_type<uint>(q)', 'uint')
+                g.w('}'); return
+            a = g.src(q[1], [0], 'uint') if r.get('typed') else g.word(r, g.src(q[1], [0], 'uint'), g.src(q[1], [1], 'uint') if r.get('stride') else None); sp = 'threadgroup' if q[0].type == TGSM else 'device'
             f = {'iadd': 'add', 'and': 'and', 'or': 'or', 'xor': 'xor', 'umax': 'max', 'umin': 'min', 'imax': 'max', 'imin': 'min'}.get(op); T = 'int' if op in ('imax', 'imin') else 'uint'
             pt = f'({sp} atomic_{T}*)&{r["n"]}[{a}]'; g.w('{')
             if f: g.w(f'  {T} q = atomic_fetch_{f}_explicit({pt}, {g.src(q[2], [0], T)}, memory_order_relaxed);')
@@ -349,6 +365,9 @@ class Gen:
             elif nm == 'dcl_uav_typed':
                 k = x.ops[0].idx[0][0]; dim = x.tok >> 11 & 31; T = rt(x.rest[0]); ti = len([q for q in g.bind['srv'] + g.bind['uav'] if q[2] == 'tex']); n = f'u{k}'
                 rd = any(y.name in ('ld_uav_typed',) and y.ops[2].idx[0][0] == k for y in s.ins); acc = 'access::read_write' if rd else 'access::write'
+                at = [y for y in s.ins if 'atomic_' in y.name and any(z.type == UAV and z.idx[0][0] == k for z in y.ops[:2])]
+                if at and dim == 1: b = g.buf(); args.append(f'device uint *{n} [[buffer({b})]]'); g.uav[k] = dict(n=n, stride=4, slot=b, typed=1, T=T); g.bind['uav'].append([k, b, 'buf', 4, 'uint', True]); continue
+                if at: acc = 'access::read_write'; rd = True
                 args.append(f'{"texture_buffer" if dim == 1 else TEX[dim][0]}<{T}, {acc}> {n} [[texture({ti})]]'); g.uav[k] = dict(n=n, dim=dim, T=T); g.bind['uav'].append([k, ti, 'tex', dim, T, rd])
             elif nm in ('dcl_uav_raw', 'dcl_uav_structured'):
                 k = x.ops[0].idx[0][0]; b = g.buf(); st = x.rest[0] if nm.endswith('structured') else 0; args.append(f'device uint *u{k} [[buffer({b})]]'); g.uav[k] = dict(n=f'u{k}', stride=st, slot=b); g.bind['uav'].append([k, b, 'buf', st, 'uint', True])

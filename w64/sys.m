@@ -57,8 +57,8 @@ W64(ole32, CLSIDFromString, uint32_t, void *s, uint8_t *g) { memset(g, 0, 16); r
 W64(version, GetFileVersionInfoSizeA, uint32_t, void *n, void *h) { return 0; }
 W64(setupapi, SetupDiGetClassDevsA, void *, void *g, void *e, void *w, uint32_t f) { return (void *)-1; }
 W64(setupapi, SetupDiDestroyDeviceInfoList, int, void *h) { return 1; }
-W64(setupapi, SetupDiEnumDeviceInterfaces, int, void *a, void *b, void *c, uint32_t i, void *d) { return 0; }
-W64(setupapi, SetupDiEnumDeviceInfo, int, void *a, uint32_t i, void *d) { return 0; }
+W64(setupapi, SetupDiEnumDeviceInterfaces, int, void *a, void *b, void *c, uint32_t i, void *d) { *(uint32_t *)(w64_teb() + 0x68) = 259; return 0; }
+W64(setupapi, SetupDiEnumDeviceInfo, int, void *a, uint32_t i, void *d) { *(uint32_t *)(w64_teb() + 0x68) = 259; return 0; }
 W64(discord_game_sdk, DiscordCreate, int, int v, void *p, void **o) { *o = 0; return 4; }
 #define IM(n, r, ...) W64(imm32, n, r, __VA_ARGS__)
 IM(ImmGetContext, void *, void *w) { return 0; }

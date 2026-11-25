@@ -21,7 +21,9 @@ uint64_t w64_call_handler(uint64_t fn, const void *a, uint64_t b, void *c, void 
 void w64_fault_entry(void);
 const w64_mod *w64_mod_at(uint64_t a);
 
+static struct { const void *t; uint32_t n; uint64_t base; } g_ft[64]; static int g_nft;   /* tables a program registers itself */
 static const rtf *lookup(uint64_t pc, uint64_t *base) {
+    for (int i = 0; i < g_nft; i++) for (uint32_t k = 0; k < g_ft[i].n; k++) { const rtf *f = (const rtf *)g_ft[i].t + k; if (pc - g_ft[i].base >= ((uint32_t *)f)[0] && pc - g_ft[i].base < ((uint32_t *)f)[1]) { *base = g_ft[i].base; return f; } }
     const w64_mod *m = w64_mod_at(pc); if (!m) { *base = 0; return 0; }
     *base = m->base; uint32_t r = pc - m->base;
     const uint32_t *nt = (void *)(m->base + *(uint32_t *)(m->base + 0x3c)), rva = nt[(24 + 112 + 24) / 4], n = nt[(24 + 112 + 28) / 4] / 12;
@@ -83,6 +85,8 @@ static void unhandled(rec_t *r, ctx_t *c) {
     const w64_mod *m = w64_mod_at(r->addr);
     fprintf(stderr, "w64: UNHANDLED exception %#x at %#llx (%s+%#llx)", r->code, r->addr, m ? m->name : "?", m ? r->addr - m->base : 0);
     for (uint32_t i = 0; i < r->n && i < 4; i++) fprintf(stderr, " %#llx", r->info[i]);
+    if (r->code == 0xc06d007e || r->code == 0xc06d007f) { uint64_t *d = (uint64_t *)r->info[0]; fprintf(stderr, " delay-loaded %s", (char *)d[3]); if (d[4] & 0xffffffff) fprintf(stderr, " %s", (char *)d[5]); }
+    fputs("\nw64: stack", stderr); ctx_t t = *c; disp_t dd = {0}; uint64_t hh; for (int i = 0; i < 14 && step(1, &t, &dd, &hh); i++) { const w64_mod *q = w64_mod_at(RIP(&t)); if (!q) break; fprintf(stderr, " %s+%#llx", q->name, RIP(&t) - q->base); }
     fputc('\n', stderr); fflush(0); _exit(71);
 }
 __attribute__((noreturn)) void w64_dispatch(ctx_t *orig, rec_t *r) {
@@ -182,3 +186,5 @@ static uint64_t c_handler(rec_t *r, uint64_t frame, ctx_t *c, disp_t *d, ctx_t *
     return 1;
 }
 W64(KERNEL32, __C_specific_handler, uint64_t, rec_t *r, uint64_t frame, ctx_t *c, disp_t *d) { return c_handler(r, frame, c, d, c); }
+W64(KERNEL32, RtlAddFunctionTable, uint8_t, const void *t, uint32_t n, uint64_t base) { if (g_nft == 64) return 0; g_ft[g_nft].t = t; g_ft[g_nft].n = n; g_ft[g_nft].base = base; g_nft++; return 1; }
+W64(KERNEL32, RtlDeleteFunctionTable, uint8_t, const void *t) { for (int i = 0; i < g_nft; i++) if (g_ft[i].t == t) { g_ft[i] = g_ft[--g_nft]; return 1; } return 0; }

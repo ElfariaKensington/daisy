@@ -23,7 +23,11 @@ static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 /* handles: 0x100+fd = file; pointers below are objects */
 typedef struct { int kind; pthread_t t; int done; uint32_t code; pthread_mutex_t m; pthread_cond_t c; void *f, *arg; int fd; uint64_t size; } obj;
 void w64_wake(void);
-static void *trun(void *p) { obj *o = p; w64_thread_attach(); uint32_t r = ((WINAPI64 uint32_t (*)(void *))o->f)(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
+static __thread obj *g_self;
+void w64_tend(uint32_t r) { obj *o = g_self; if (!o) return; pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); }
+K(ExitThread, void, uint32_t r) { w64_tend(r); pthread_exit(0); }
+K(FreeLibraryAndExitThread, void, void *h, uint32_t r) { w64_tend(r); pthread_exit(0); }
+static void *trun(void *p) { obj *o = p; g_self = o; w64_thread_attach(); uint32_t r = ((WINAPI64 uint32_t (*)(void *))o->f)(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
 uint64_t w64_thread(void *f, void *arg, uint32_t *id, uint64_t stk) {
     obj *o = calloc(1, sizeof *o); o->kind = 1; o->f = f; o->arg = arg; pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, stk < (1 << 20) ? 1 << 20 : (stk + 0xffff) & ~0xffffull); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);

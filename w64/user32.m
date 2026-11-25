@@ -91,8 +91,8 @@ U(MoveWindow, int, w64win *w, int x, int y, int cx, int cy, int r) { return w_us
 U(AdjustWindowRect, int, int32_t *r, uint32_t s, int m) { return 1; }
 U(AdjustWindowRectEx, int, int32_t *r, uint32_t s, int m, uint32_t e) { return 1; }
 static int64_t *slot(w64win *w, int i) { return &w->data[i == -21 ? 0 : i == -6 ? 1 : i >= 0 && i < 40 ? 2 + i / 8 : 7]; }
-static int64_t gwl(w64win *w, int i) { return i == -4 ? (int64_t)w->proc : i == -16 ? w->style : i == -20 ? w->ex : *slot(w, i); }
-static int64_t swl(w64win *w, int i, int64_t v) { int64_t o = gwl(w, i); if (i == -4) w->proc = (wndproc)v; else if (i == -16) w->style = (uint32_t)v; else if (i == -20) w->ex = (uint32_t)v; else *slot(w, i) = v; return o; }
+static int64_t gwl(w64win *w, int i) { if (!w) return 0; return i == -4 ? (int64_t)w->proc : i == -16 ? w->style : i == -20 ? w->ex : *slot(w, i); }
+static int64_t swl(w64win *w, int i, int64_t v) { if (!w) return 0; int64_t o = gwl(w, i); if (i == -4) w->proc = (wndproc)v; else if (i == -16) w->style = (uint32_t)v; else if (i == -20) w->ex = (uint32_t)v; else *slot(w, i) = v; return o; }
 U(GetWindowLongPtrA, int64_t, w64win *w, int i) { return gwl(w, i); }
 U(GetWindowLongPtrW, int64_t, w64win *w, int i) { return gwl(w, i); }
 U(SetWindowLongPtrA, int64_t, w64win *w, int i, int64_t v) { return swl(w, i, v); }

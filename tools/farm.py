@@ -28,5 +28,5 @@ for e in L:
             if not new: break
         else:
             open(f'{H}/build/farm_cmd.sh', 'w').write(f'cd pe2mac-run/app_{n}/data; export W64_ROOT=$PWD W64_SOFT={os.environ.get("W64_SOFT", "")}\n'.replace('W64_SOFT=\n', '\n') + '\n'.join(c.replace('@', '../bin') for c in e['cmds']) + '\n'); o = sh('ssh daisy-host bash -s', 120, open(f'{H}/build/farm_cmd.sh', 'rb').read())
-            ok = all(re.search(x, o) for x in e['expect']); m = re.search(r'MISSING (\S+) called', o); res = 'PASS' if ok and not m else 'FAIL'; why = ('missing ' + ' '.join(sorted(set(x.split('!')[1] for x in re.findall(r'MISSING (\S+) called', o)))) + ' ' if m else '') + ('' if ok else ' | '.join(l for l in o.split('\n') if l and not l.startswith('w64: ') or 'UNHANDLED' in l)[-220:])
+            ok = all(re.search(x, o) for x in e['expect']); m = re.search(r'MISSING (\S+) called', o); ok = ok and 'UNHANDLED' not in o; res = 'PASS' if ok and not m else 'FAIL'; why = ('missing ' + ' '.join(sorted(set(x.split('!')[1] for x in re.findall(r'MISSING (\S+) called', o)))) + ' ' if m else '') + ('' if ok else ' | '.join(l for l in o.split('\n') if l and not l.startswith('w64: ') or 'UNHANDLED' in l)[-220:])
     print(f'{n}\t{res}\t{why}', flush=True)

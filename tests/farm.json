@@ -102,7 +102,7 @@
  {
   "name": "nx",
   "dir": "nx",
-  "exe": "nx.exe",
+  "exe": "nx.exe", "copy": ["rnd/**/SDL2.dll"],
   "gui": 1,
   "secs": 20
  },
@@ -116,7 +116,7 @@
  {
   "name": "openttd",
   "dir": "openttd",
-  "exe": "openttd.exe",
+  "exe": "openttd.exe", "env": ["W64_ARGS=-v,win32"],
   "gui": 1,
   "copy": [],
   "secs": 20
@@ -131,7 +131,7 @@
  {
   "name": "supertux",
   "dir": "supertux",
-  "exe": "supertux2.exe", "env": ["W64_ARGS=--renderer,sdl"],
+  "exe": "supertux2.exe", "copy": ["supertux/SuperTux-portable/data"], "env": ["W64_ARGS=--renderer,sdl"],
   "gui": 1,
   "secs": 25
  }

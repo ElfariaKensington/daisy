@@ -58,8 +58,9 @@ static int vfmt(char *out, size_t cap, const char *f, mva ap) {
     return (int)n;
 }
 static uint8_t g_iob[3][48];
-static FILE *F(void *p) { if (p == g_iob[0]) return stdin; if (p == g_iob[1]) return stdout; if (p == g_iob[2]) return stderr; return p; }
-static void *Fo(FILE *f) { return f == stdin ? (void *)g_iob[0] : f == stdout ? g_iob[1] : f == stderr ? g_iob[2] : (void *)f; }
+static FILE *g_err(void) { static FILE *e; if (!e) { e = fdopen(dup(2), "w"); setvbuf(e, 0, _IONBF, 0); } return e; }   /* the program may redirect its own */
+static FILE *F(void *p) { if (p == g_iob[0]) return stdin; if (p == g_iob[1]) return stdout; if (p == g_iob[2]) return g_err(); return p; }
+static void *Fo(FILE *f) { return f == stdin ? (void *)g_iob[0] : f == stdout ? g_iob[1] : f == stderr || f == g_err() ? g_iob[2] : (void *)f; }
 static int vfpr(void *f, const char *fmt, mva ap) { mva b; __builtin_ms_va_copy(b, ap); int n = vfmt(0, 0, fmt, b); char *s = malloc(n + 1); vfmt(s, n + 1, fmt, ap); fwrite(s, 1, n, F(f)); free(s); return n; }
 #define C(nm, ret, ...) W64(msvcrt, nm, ret, __VA_ARGS__)
 C(__iob_func, void *, void) { return g_iob; }
@@ -140,7 +141,8 @@ C(signal, void *, int s, void *h) { return 0; }
 C(_XcptFilter, int, uint32_t c, void *p) { return 0; }
 C(qsort, void, void *b, uint64_t n, uint64_t w, WINAPI64 int (*f)(const void *, const void *)) {
     qsort_b(b, n, w, ^int(const void *x, const void *y) { return f(x, y); }); }
-C(localeconv, void *, void) { return localeconv(); }
+static struct { const char *p[10]; char c[8]; const uint16_t *w[8]; } g_lc;
+W64(msvcrt, localeconv, void *, void) { static const uint16_t dot[] = {'.', 0}, no[] = {0}; if (!g_lc.p[0]) { for (int i = 1; i < 10; i++) g_lc.p[i] = ""; memset(g_lc.c, 127, 8); for (int i = 0; i < 8; i++) g_lc.w[i] = i ? no : dot; g_lc.p[0] = "."; } return &g_lc; }
 C(setlocale, char *, int c, const char *l) { static char r[] = "C"; return !l || !*l || !strcmp(l, "C") ? r : 0; }
 C(___lc_codepage_func, uint32_t, void) { return 65001; }
 C(___mb_cur_max_func, int, void) { return 1; }
@@ -258,7 +260,8 @@ static WINAPI64 void lci(void) {} static void *g_lci = (void *)lci; W64ADDR(msvc
 C(_aligned_malloc, void *, uint64_t n, uint64_t a) { void *p = 0; return posix_memalign(&p, a < 8 ? 8 : a, n ? n : 1) ? 0 : p; }
 C(_aligned_free, void, void *p) { free(p); }
 C(_assert, void, const char *m, const char *f, uint32_t l) { fprintf(stderr, "w64: assert %s %s:%u\n", m, f, l); abort(); }
-C(_endthreadex, void, uint32_t c) { pthread_exit((void *)(uint64_t)c); }
+void w64_tend(uint32_t);
+C(_endthreadex, void, uint32_t c) { w64_tend(c); pthread_exit((void *)(uint64_t)c); }
 C(_snprintf, int, char *o, uint64_t n, const char *s, ...) { mva a; __builtin_ms_va_start(a, s); int r = vfmt(o, n, s, a); __builtin_ms_va_end(a); return (uint64_t)r <= n ? r : -1; }
 C(_strtoi64, int64_t, const char *s, char **e, int b) { return strtoll(s, e, b); }
 C(_telli64, int64_t, int d) { return lseek(d, 0, SEEK_CUR); }

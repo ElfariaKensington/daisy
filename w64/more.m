@@ -13,7 +13,6 @@ static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 #define NO(d, n, code, val) W64(d, n, uint64_t, void) { err(code); return val; }
 /* kernel32 */
 typedef struct { int kind; pthread_t t; int done; uint32_t code; } thr;
-K(GetExitCodeThread, int, thr *o, uint32_t *c) { *c = o && o->kind == 1 && o->done ? o->code : 259; return 1; }
 K(GetExitCodeProcess, int, void *p, uint32_t *c) { *c = 259; return 1; }
 K(GetProcessId, uint32_t, void *p) { return getpid(); }
 K(IsDBCSLeadByte, int, uint8_t c) { return 0; }
@@ -48,7 +47,8 @@ NO(setupapi, SetupDiGetDeviceRegistryPropertyA, 13, 0) NO(setupapi, SetupDiGetDe
 NO(version, GetFileVersionInfoA, 1812, 0) NO(version, VerQueryValueA, 1812, 0) NO(dbghelp, StackWalk64, 0, 0) NO(dbghelp, SymFromAddr, 487, 0) NO(dbghelp, SymFunctionTableAccess64, 0, 0) NO(dbghelp, SymGetLineFromAddr64, 487, 0) NO(dbghelp, SymGetModuleBase64, 0, 0) NO(avrt, AvSetMmThreadCharacteristicsW, 1552, 0) NO(avrt, AvRevertMmThreadCharacteristics, 6, 0)
 NO(shell32, DragFinish, 0, 0) NO(shell32, DragQueryFileW, 0, 0) NO(shell32, SHAddToRecentDocs, 0, 0)
 /* palettes: a 32-bit screen has none */
-NO(gdi32, CreatePalette, 0, 0) NO(gdi32, RealizePalette, 0, 0) NO(gdi32, SelectPalette, 0, 0) NO(gdi32, EnumFontFamiliesExW, 0, 0) NO(gdi32, GetFontData, 0, 0xffffffff) NO(gdi32, GetGlyphOutlineW, 0, 0xffffffff) NO(gdi32, GetOutlineTextMetricsW, 0, 0) NO(gdi32, SetMapMode, 0, 1) NO(gdi32, DescribePixelFormat, 2000, 0) NO(gdi32, GetPixelFormat, 0, 0) NO(gdi32, SetPixelFormat, 2000, 0)
+W64(gdi32, CreatePalette, void *, const void *l) { return calloc(1, 4096); }   /* kind 0: a handle that draws nothing */
+NO(gdi32, RealizePalette, 0, 0) NO(gdi32, SelectPalette, 0, 1) NO(gdi32, EnumFontFamiliesExW, 0, 0) NO(gdi32, GetFontData, 0, 0xffffffff) NO(gdi32, GetGlyphOutlineW, 0, 0xffffffff) NO(gdi32, GetOutlineTextMetricsW, 0, 0) NO(gdi32, SetMapMode, 0, 1) NO(gdi32, DescribePixelFormat, 2000, 0) NO(gdi32, GetPixelFormat, 0, 0) NO(gdi32, SetPixelFormat, 2000, 0)
 /* oleaut32 strings: byte length sits before the text */
 static uint16_t *bs(const void *s, uint32_t n) { uint8_t *p = malloc(n + 8 + 6); if (!p) return 0; *(uint32_t *)(p + 4) = n; if (s) memcpy(p + 8, s, n); else memset(p + 8, 0, n); memset(p + 8 + n, 0, 6); return (uint16_t *)(p + 8); }
 static uint32_t wl(const uint16_t *s) { uint32_t n = 0; while (s[n]) n++; return n; }
@@ -78,6 +78,7 @@ W64(user32, EndDialog, int, void *w, int64_t r) { return 0; }
 W64(user32, SetDlgItemTextW, int, void *w, int i, void *t) { return 0; }
 W64(user32, SendDlgItemMessageW, int64_t, void *w, int i, uint32_t m, uint64_t a, int64_t b) { return 0; }
 W64(user32, ChangeDisplaySettingsW, int, void *m, uint32_t f) { return 0; }
+NO(user32, SetClassLongPtrW, 0, 0) NO(user32, SetClassLongPtrA, 0, 0)
 /* C library */
 W64(msvcrt, _j0, double, double x) { return j0(x); }
 W64(msvcrt, _j1, double, double x) { return j1(x); }
@@ -87,3 +88,23 @@ W64(msvcrt, _y1, double, double x) { return y1(x); }
 W64(msvcrt, _yn, double, int n, double x) { return yn(n, x); }
 static WINAPI64 void ti_dtor(void *t) {} static WINAPI64 void cxx_term(void) { fprintf(stderr, "w64: terminate\n"); abort(); }
 __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_ti = {"msvcrt.dll", "??1type_info@@UEAA@XZ", (void *)ti_dtor}, r_tm = {"msvcrt.dll", "?terminate@@YAXXZ", (void *)cxx_term};
+W64(userenv, GetUserProfileDirectoryW, int, void *t, uint16_t *o, uint32_t *n) { static const char p[] = "C:\\daisy"; if (!o || *n < sizeof p) { *n = sizeof p; err(122); return 0; } for (unsigned i = 0; i < sizeof p; i++) o[i] = p[i]; *n = sizeof p; return 1; }
+NO(winhttp, WinHttpOpen, 12029, 0)
+static uint32_t ntio(const char *fn, void *h, uint64_t *iosb, void *b, uint32_t n) { uint32_t k = 0; int r = ((WINAPI64 int (*)(void *, void *, uint32_t, uint32_t *, void *))w64_native_fn("KERNEL32.dll", fn))(h, b, n, &k, 0); uint32_t st = r ? (*fn == 'R' && n && !k ? 0xc0000011u : 0) : 0xc0000008u; if (iosb) { iosb[0] = st; iosb[1] = k; } return st; }
+K(NtReadFile, uint32_t, void *h, void *e, void *a, void *c, uint64_t *io, void *b, uint32_t n, void *off, void *key) { return ntio("ReadFile", h, io, b, n); }
+K(NtWriteFile, uint32_t, void *h, void *e, void *a, void *c, uint64_t *io, void *b, uint32_t n, void *off, void *key) { return ntio("WriteFile", h, io, b, n); }
+NO(winhttp, WinHttpCloseHandle, 12029, 0)
+NO(winhttp, WinHttpConnect, 12029, 0)
+NO(winhttp, WinHttpCrackUrl, 12029, 0)
+NO(winhttp, WinHttpOpenRequest, 12029, 0)
+NO(winhttp, WinHttpQueryDataAvailable, 12029, 0)
+NO(winhttp, WinHttpQueryHeaders, 12029, 0)
+NO(winhttp, WinHttpReadData, 12029, 0)
+NO(winhttp, WinHttpReceiveResponse, 12029, 0)
+NO(winhttp, WinHttpSendRequest, 12029, 0)
+NO(winhttp, WinHttpSetStatusCallback, 12029, ~0ull)
+NO(winhttp, WinHttpWriteData, 12029, 0)
+NO(winhttp, WinHttpSetOption, 12029, 0)
+NO(winhttp, WinHttpAddRequestHeaders, 12029, 0)
+NO(winhttp, WinHttpSetTimeouts, 12029, 0)
+NO(KERNEL32, TerminateThread, 5, 0) NO(KERNEL32, SuspendThread, 5, 0xffffffff)

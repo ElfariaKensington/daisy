@@ -14,6 +14,12 @@ def visit(f):
         if d in files and d not in skip and not d.startswith(NATIVE): visit(d)
     if any('__CxxFrameHandler' in (n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()) and 'vcruntime140.dll' in files: visit('vcruntime140.dll')
     order.append(f)
+    b = open(files[f], 'rb').read().lower()   # libraries loaded by name while running are built in too
+    for x in sorted(os.listdir(folder)):
+        x = x.lower()
+        if x.endswith('.dll') and x not in skip and not x.startswith(NATIVE) and (x.encode() in b or x.encode('utf-16le') in b):
+            try: visit(x)
+            except Exception as e: print('not built', x, e)
 visit(exe.lower()); base = 0x200000000; regs = []
 for i, f in enumerate(order):
     pe64.inspect(files[f]); p = pe64.PE64(files[f]); pfx = 'm%d' % i; b = None

@@ -10,12 +10,13 @@
 #include <unistd.h>
 
 static pthread_key_t g_key;
-static uint32_t g_tls_count;
+static uint32_t g_tls_count = 1;   /* slot 0 belongs to the program itself: its code may assume that */
 static struct { const uint8_t *start; uint64_t len, zero; } g_tls[64];
 static const w64_mod *g_mods[64]; static int g_nmods;
 #define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
 uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
 
+static uint8_t w64_peb[0x1000];
 void w64_thread_attach(void) {
     if (w64_teb()) return;
     uint8_t *t = calloc(1, 0x2000), *sp = pthread_get_stackaddr_np(pthread_self());
@@ -24,6 +25,8 @@ void w64_thread_attach(void) {
     *(uint64_t *)(t + 0x30) = (uint64_t)t;
     uint64_t tid; pthread_threadid_np(0, &tid);
     *(uint64_t *)(t + 0x40) = getpid(); *(uint64_t *)(t + 0x48) = tid;
+    /* process block: image base, start-up parameters; no debugger, no heap flags */
+    static uint8_t par[0x600]; uint8_t *peb = w64_peb; *(void **)(peb + 0x20) = par; par[8] = 1; extern const w64_mod *w64_main; if (w64_main) *(uint64_t *)(peb + 0x10) = w64_main->base; *(void **)(t + 0x60) = peb;
     void **arr = calloc(64, 8); *(void ***)(t + 0x58) = arr;
     for (uint32_t i = 0; i < g_tls_count; i++) { arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len); }
     pthread_setspecific(g_key, t); w64_seh_thread();
@@ -79,7 +82,7 @@ int w64_load(const w64_mod *m) {
     }
     uint64_t *td = tls ? AT(m, tls, uint64_t) : 0;
     if (td && g_tls_count < 64) {
-        uint32_t i = g_tls_count++; g_tls[i].start = (void *)td[0]; g_tls[i].len = td[1] - td[0]; g_tls[i].zero = (uint32_t)td[4];
+        extern const w64_mod *w64_main; uint32_t i = m == w64_main ? 0 : g_tls_count++; g_tls[i].start = (void *)td[0]; g_tls[i].len = td[1] - td[0]; g_tls[i].zero = (uint32_t)td[4];
         *(uint32_t *)td[2] = i;
         void **arr = *(void ***)(w64_teb() + 0x58); arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len);
         for (uint64_t *cb = (uint64_t *)td[3]; cb && *cb; cb++) ((WINAPI64 void (*)(void *, uint32_t, void *))*cb)((void *)m->base, 1, 0);
@@ -108,6 +111,6 @@ void *w64_proc(void *h, const char *fn) {
 }
 const w64_mod *w64_mod_at(uint64_t a) { for (int i = 0; i < g_nmods; i++) if (a - g_mods[i]->base < g_mods[i]->size) return g_mods[i]; return 0; }
 int w64_argc; char **w64_argv; const w64_mod *w64_main;
-int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
+int w64_run(const w64_mod *m, int argc, char **argv) { w64_argc = argc; w64_argv = argv; w64_main = m; *(uint64_t *)(w64_peb + 0x10) = m->base; if (getenv("W64_ROOT") && chdir(getenv("W64_ROOT"))) perror("W64_ROOT"); if (w64_load(m)) return 1; return ((WINAPI64 int (*)(void))(m->base + m->entry))(); }
 void *w64_proc_or_missing(const char *dll, const char *name) { void *f = find_native(dll, name); if (f) return f; char *w; asprintf(&w, "%s!%s", dll, name); return missing_stub(w); }
 void *w64_native_fn(const char *dll, const char *name) { return find_native(dll, name); }

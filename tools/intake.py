@@ -3,10 +3,7 @@
 Prints one JSON line: {folder, exe, bits, top, engine}. Folders may be a Steam download (steamapps/common/<game>)."""
 import sys, os, subprocess, json, glob, struct, shutil
 src, out = sys.argv[1], sys.argv[2]; SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
-AC = ('easyanticheat', 'battleye', 'start_protected_game', 'beclient', 'equ8', 'nprotect', 'xigncode', 'vanguard', 'faceit', 'punkbuster', 'ricochet', 'mhyprot')
-def anticheat(d):
-    """anti-cheat shipped with the game: the game's own program is used, the anti-cheat is left out, and the app is built without a network"""
-    return sorted({k for q, ds, fs in os.walk(d) for n in ds + fs for k in AC if k in n.lower()})
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import anticheat
 def unpack(f, d, depth=0):
     os.makedirs(d, exist_ok=True); head = open(f, 'rb').read(4 << 20)
     if b'Inno Setup' in open(f, 'rb').read():
@@ -41,4 +38,4 @@ if not e: sys.exit('no Windows program found')
 _, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''
 if f.replace('\\', '/').endswith('Binaries/Win64'): top = os.path.dirname(os.path.dirname(os.path.dirname(f))); eng = 'Unreal'
 elif os.path.exists(f + '/UnityPlayer.dll'): eng = 'Unity IL2CPP' if os.path.exists(f + '/GameAssembly.dll') else 'Unity Mono (makes code while running: not supported)'
-print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng, anticheat=anticheat(top), offline=bool(anticheat(top)))))
+print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))

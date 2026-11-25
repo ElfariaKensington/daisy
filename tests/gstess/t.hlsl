@@ -25,3 +25,7 @@ d.p.xy*=dk.x;
 #endif
 return d;}
 float4 ps2(O i):SV_Target{return i.c;}
+// a mesh shader: three threads write one corner each of a triangle over 1536 of the 4096 pixels, colored from the root SRV
+struct MV{float4 p:SV_Position;float4 c:COLOR0;};
+[outputtopology("triangle")][numthreads(3,1,1)] void ms(uint t:SV_GroupThreadID,out vertices MV v[3],out indices uint3 x[1]){SetMeshOutputCounts(3,1);float2 q[3]={float2(-1,-1),float2(-1,3),float2(0,-1)};v[t].p=float4(q[t],0,1);v[t].c=tint[1];if(t==0)x[0]=uint3(0,1,2);}
+float4 ps3(MV i):SV_Target{return i.c;}

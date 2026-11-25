@@ -47,7 +47,7 @@ static void *find_native(const char *dll, const char *fn) {
     const char *want = crt ? "msvcrt.dll" : !strncasecmp(dll, "api-ms-win-", 11) || !strcasecmp(dll, "ntdll.dll") || !strcasecmp(dll, "kernelbase.dll") ? "KERNEL32.dll" : dll;
     const char *w64_ws_ord(int); if (fn[0] == '#' && (!strcasecmp(want, "ws2_32.dll") || !strcasecmp(want, "wsock32.dll"))) { const char *q = w64_ws_ord(atoi(fn + 1)); if (q) fn = q; }
     const char *w64_ole_ord(int); if (fn[0] == '#' && !strcasecmp(want, "oleaut32.dll")) { const char *q = w64_ole_ord(atoi(fn + 1)); if (q) fn = q; }
-    if (!strcasecmp(want, "shfolder.dll")) want = "shell32.dll";
+    if (!strcasecmp(want, "shfolder.dll")) want = "shell32.dll"; if (!strcasecmp(want, "security.dll")) want = "secur32.dll";
     char dash[96]; snprintf(dash, 96, "%s", want); for (char *q = dash; *q; q++) if (*q == '-') *q = '_'; want = dash;
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
     if (!strcasecmp(want, "ws2_32.dll")) return find_native("wsock32.dll", fn);
@@ -103,6 +103,7 @@ void *w64_module(const char *name) {
     for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, b)) return (void *)g_mods[i]->base;
     unsigned long n; const w64_native *r = (void *)getsectiondata((void *)_dyld_get_image_header(0), "__DATA", "w64nat", &n);
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
+    if (!strcasecmp(b, "security.dll")) return (void *)"secur32.dll"; if (!strcasecmp(b, "shfolder.dll")) return (void *)"shell32.dll";
     if (!strncasecmp(b, "api-ms-win-crt", 14) || !strcasecmp(b, "ucrtbase.dll")) return (void *)"msvcrt.dll";
     if (!strncasecmp(b, "api-ms-win-core", 15) || !strcasecmp(b, "ntdll.dll") || !strcasecmp(b, "kernelbase.dll")) return (void *)"KERNEL32.dll";
     if (getenv("W64_SOFT")) fprintf(stderr, "w64: no DLL %s\n", b);

@@ -111,7 +111,7 @@ K(LocalFree, void *, void *p) { free(p); return 0; }
 static struct { uint64_t a, n; } g_va[4096]; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
 static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PROT_EXEC; default: return -1; } }
 K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
-    int pr = prot(p); if (pr < 0) { fprintf(stderr, "w64: VirtualAlloc writable+executable (run-time code) not supported\n"); err(87); return 0; }
+    int pr = prot(p); if (pr < 0) { static int once; if (!once++) fprintf(stderr, "w64: memory for run-time code refused; the program must use its built-in path\n"); err(5); return 0; }
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     n = ((a & 4095) + n + 4095) & ~4095ull; a &= ~4095ull; pthread_mutex_lock(&g_vam); void *r = 0;
     for (int i = 0; a && i < 4096; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if ((t & 0x1000) && mprotect((void *)a, n, pr) == 0) r = (void *)a; pthread_mutex_unlock(&g_vam); return r; }

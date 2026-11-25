@@ -163,3 +163,30 @@ B(BCryptHashData, bch *x, void *p, uint32_t n, uint32_t f) { if (x->hmac) CCHmac
 B(BCryptFinishHash, bch *x, uint8_t *o, uint32_t n, uint32_t f) { if (n < (uint32_t)x->len) return 0xc0000023u; if (x->hmac) CCHmacFinal(&x->h, o); else switch (x->alg) { case 1: CC_MD5_Final(o, &x->u.m); break; case 2: CC_SHA1_Final(o, &x->u.s1); break; case 3: CC_SHA256_Final(o, &x->u.s2); break; case 4: CC_SHA384_Final(o, &x->u.s5); break; case 5: CC_SHA512_Final(o, &x->u.s5); } return 0; }
 B(BCryptDestroyHash, bch *x) { free(x); return 0; }
 B(BCryptSetProperty, void *h, void *p, void *v, uint32_t n, uint32_t f) { return 0xc00000bbu; }
+/* ---- desktop pieces: no theme engine, no printers, no sessions */
+NO(uxtheme, IsThemeActive, 0, 0) NO(uxtheme, OpenThemeData, 0, 0) NO(uxtheme, SetWindowTheme, 0, 0) NO(uxtheme, SetWindowThemeAttribute, 0, 0) NO(uxtheme, GetThemeSysFont, 0, 0x80004005) NO(uxtheme, GetThemeColor, 0, 0x80004005) NO(uxtheme, IsAppThemed, 0, 0)
+NO(dwmapi, DwmDefWindowProc, 0, 0) NO(dwmapi, DwmEnableBlurBehindWindow, 0, 0x80004005) NO(dwmapi, DwmExtendFrameIntoClientArea, 0, 0x80004005) NO(dwmapi, DwmGetWindowAttribute, 0, 0x80004005) NO(dwmapi, DwmSetWindowAttribute, 0, 0x80004005)
+W64(dwmapi, DwmIsCompositionEnabled, uint32_t, int *o) { *o = 1; return 0; }
+NO(advapi32, DuplicateToken, 5, 0) NO(advapi32, GetNamedSecurityInfoW, 0, 5) NO(advapi32, GetEffectiveRightsFromAclW, 0, 5) NO(advapi32, BuildTrusteeWithSidW, 0, 0) NO(advapi32, AccessCheck, 5, 0) NO(advapi32, FreeSid, 0, 0) NO(advapi32, GetLengthSid, 0, 0)
+NO(imm32, ImmAssociateContextEx, 0, 1) NO(imm32, ImmGetDefaultIMEWnd, 0, 0) NO(imm32, ImmGetOpenStatus, 0, 0) NO(imm32, ImmGetVirtualKey, 0, 0)
+NO(ole32, OleSetClipboard, 0, 0) NO(ole32, OleGetClipboard, 0, 0x80004005) NO(ole32, OleFlushClipboard, 0, 0) NO(ole32, OleIsCurrentClipboard, 0, 1) NO(ole32, ReleaseStgMedium, 0, 0) NO(ole32, CoLockObjectExternal, 0, 0)
+W64(ole32, CoCreateGuid, uint32_t, uint8_t *u) { arc4random_buf(u, 16); u[7] = (u[7] & 15) | 0x40; u[8] = (u[8] & 63) | 0x80; return 0; }
+W64(ole32, StringFromGUID2, int, const uint8_t *g, uint16_t *o, int n) { char b[48]; uint32_t a; uint16_t c, d; memcpy(&a, g, 4); memcpy(&c, g + 4, 2); memcpy(&d, g + 6, 2); int k = snprintf(b, 48, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", a, c, d, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]); if (n < k + 1) return 0; n2w(b, o, n); return k + 1; }
+NO(shell32, SHGetFileInfoW, 0, 0) NO(shell32, SHGetStockIconInfo, 0, 0x80004005) NO(shell32, SHCreateItemFromParsingName, 0, 0x80070002) NO(shell32, SHGetMalloc, 0, 0x80004005) NO(shell32, SHGetPathFromIDListW, 0, 0) NO(shell32, SHGetKnownFolderIDList, 0, 0x80070002)
+NO(wtsapi32, WTSQuerySessionInformationW, 0, 0) NO(KERNEL32, GetGeoInfoW, 0, 0) NO(KERNEL32, GetUserGeoID, 0, 244) NO(KERNEL32, FindFirstChangeNotificationW, 50, ~0ull) NO(KERNEL32, GetVolumePathNamesForVolumeNameW, 18, 0) NO(KERNEL32, GetVolumeNameForVolumeMountPointW, 18, 0) NO(KERNEL32, CheckRemoteDebuggerPresent, 0, 0) NO(KERNEL32, WTSGetActiveConsoleSessionId, 0, 1) NO(KERNEL32, GetProductInfo, 0, 0) NO(KERNEL32, SetSearchPathMode, 0, 1) NO(KERNEL32, RegisterWaitForSingleObject, 50, 0) NO(KERNEL32, UnregisterWaitEx, 0, 1) NO(KERNEL32, DisconnectNamedPipe, 0, 0)
+W64(KERNEL32, NtQueryTimerResolution, uint32_t, uint32_t *a, uint32_t *b, uint32_t *c) { *a = 156250; *b = 5000; *c = 10000; return 0; }
+NO(gdi32, GetBkMode, 0, 1) NO(gdi32, SetGraphicsMode, 0, 1) NO(gdi32, SetWorldTransform, 0, 1) NO(gdi32, SaveDC, 0, 1) NO(gdi32, RestoreDC, 0, 1) NO(gdi32, SelectClipRgn, 0, 1) NO(gdi32, OffsetRgn, 0, 1) NO(gdi32, SetLayout, 0, 0) NO(gdi32, AddFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontResourceExW, 0, 0)
+C(_get_initial_narrow_environment, char **, void) { extern char **environ; return environ; }
+C(copysignf, float, float a, float b) { return copysignf(a, b); }
+C(_get_timezone, int, int *o) { time_t t = time(0); struct tm m; localtime_r(&t, &m); *o = -(int)m.tm_gmtoff; return 0; }
+C(_wgetdcwd, uint16_t *, int d, uint16_t *b, int n) { if (!b) b = malloc(32); n2w("C:\\daisy", b, 16); return b; }
+/* secur32: an empty security package table; TLS from Windows itself is not offered */
+static WINAPI64 uint32_t nosec(void) { return 0x80090302u; }
+W64(secur32, InitSecurityInterfaceA, void *, void) { static void *t[40]; if (!t[0]) { for (int i = 1; i < 40; i++) t[i] = (void *)nosec; *(uint32_t *)t = 1; } return t; }
+W64(secur32, InitSecurityInterfaceW, void *, void) { return w_secur32_InitSecurityInterfaceA(); }
+C(_wgetenv_s, int, uint64_t *n, uint16_t *o, uint64_t k, const uint16_t *v) { char b[256]; *n = 0; if (!w64_wide(v, b, 256)) return 22; const char *e = getenv(b); if (!e) { if (o && k) o[0] = 0; return 0; } uint64_t l = strlen(e) + 1; *n = l; if (!o) return 0; if (k < l) return 34; n2w(e, o, (int)k); return 0; }
+W64(KERNEL32, PathAllocCanonicalize, uint32_t, const uint16_t *p, uint32_t f, uint16_t **o) { uint16_t *b = malloc(4096); uint32_t r = w_KERNEL32_PathCchCombineEx(b, 2048, p, 0, 0); if (r) { free(b); *o = 0; return r; } *o = b; return 0; }
+NO(KERNEL32, RoGetActivationFactory, 0, 0x80040154) NO(KERNEL32, RoInitialize, 0, 0) NO(KERNEL32, RoUninitialize, 0, 0) NO(KERNEL32, NtSetTimerResolution, 0, 0)
+W64(ole32, CoIncrementMTAUsage, uint32_t, void **c) { *c = (void *)1; return 0; }
+NO(ole32, CoDecrementMTAUsage, 0, 0)
+NO(winhttp, WinHttpGetIEProxyConfigForCurrentUser, 12180, 0) NO(winhttp, WinHttpGetDefaultProxyConfiguration, 12180, 0) NO(winhttp, WinHttpGetProxyForUrl, 12180, 0)

@@ -99,8 +99,7 @@ W64(winmm, timeGetDevCaps, uint32_t, uint32_t *o, uint32_t n) { o[0] = 1; o[1] =
 W64(winmm, midiOutGetNumDevs, uint32_t, void) { return 0; }
 W64(iphlpapi, GetAdaptersAddresses, uint32_t, uint32_t f, uint32_t g, void *r, void *a, uint32_t *n) { return 232; }
 /* ---- GDI: memory bitmaps, and copying them to a window, the way older programs draw */
-typedef struct { int kind, w, h, bpp, stride, own; uint8_t *bits; uint32_t pal[256], color; } gobj;   /* 1 bitmap 2 brush 3 other */
-typedef struct { int kind; void *win; gobj *bmp, *br; uint32_t text, bk; } gdc;   /* kind 9 */
+#include "gdi.h"
 NSView *w64_view(void *);
 static gobj *g_one(int k) { gobj *o = calloc(1, sizeof *o); o->kind = k; return o; }
 W64(user32, GetDC, void *, void *w) { gdc *d = calloc(1, sizeof *d); d->kind = 9; d->win = w; return d; }
@@ -117,27 +116,24 @@ static gobj *bmp(int w, int h, int bpp) { gobj *o = g_one(1); o->w = w; o->h = h
 W64(gdi32, CreateCompatibleBitmap, void *, void *d, int w, int h) { return bmp(w, -h, 32); }
 W64(gdi32, CreateBitmap, void *, int w, int h, uint32_t p, uint32_t b, const void *d) { return bmp(w, -h, b ? b : 32); }
 W64(gdi32, CreateDIBSection, void *, void *d, const uint8_t *bi, uint32_t u, void **bits, void *s, uint32_t o) { int32_t w, h; uint16_t bp; memcpy(&w, bi + 4, 4); memcpy(&h, bi + 8, 4); memcpy(&bp, bi + 14, 2); gobj *b = bmp(w, h, bp); if (bp <= 8) memcpy(b->pal, bi + 40, 4u << bp); if (bits) *bits = b->bits; return b; }
-W64(gdi32, SelectObject, void *, gdc *d, gobj *o) { if (!d || !o || (uint64_t)o < 0x10000) return (void *)1; if (o->kind == 1) { gobj *p = d->bmp; d->bmp = o; return p ? (void *)p : (void *)g_one(3); } if (o->kind == 2) { gobj *p = d->br; d->br = o; return p ? (void *)p : (void *)g_one(3); } return g_one(3); }
+W64(gdi32, SelectObject, void *, gdc *d, gobj *o) { if (!d || !o || (uint64_t)o < 0x10000) return (void *)1; if (o->kind == 1) { gobj *p = d->bmp; d->bmp = o; return p ? (void *)p : (void *)g_one(3); } if (o->kind == 4) { gobj *p = d->font; d->font = o; return p ? (void *)p : (void *)g_one(3); } if (o->kind == 2) { gobj *p = d->br; d->br = o; return p ? (void *)p : (void *)g_one(3); } return g_one(3); }
 W64(gdi32, SetDIBColorTable, uint32_t, gdc *d, uint32_t s, uint32_t n, const uint32_t *c) { if (d->bmp) for (uint32_t i = 0; i < n && s + i < 256; i++) d->bmp->pal[s + i] = c[i]; return n; }
 W64(gdi32, CreateSolidBrush, void *, uint32_t c) { gobj *o = g_one(2); o->color = c; return o; }
 W64(gdi32, CreatePen, void *, int s, int w, uint32_t c) { return g_one(3); }
 W64(gdi32, GetStockObject, void *, int i) { gobj *o = g_one(2); o->color = i == 4 ? 0 : 0xffffff; return o; }
-W64(gdi32, CreateFontW, void *, int a, int b, int c, int d, int e, uint32_t f, uint32_t g, uint32_t h, uint32_t i, uint32_t j, uint32_t k, uint32_t l, uint32_t m, void *n) { return g_one(3); }
-W64(gdi32, CreateFontIndirectW, void *, void *f) { return g_one(3); }
 W64(gdi32, AddFontResourceExW, int, void *n, uint32_t f, void *r) { return 0; }
-W64(gdi32, SetBkMode, int, gdc *d, int m) { return 1; }
-W64(gdi32, SetTextColor, uint32_t, gdc *d, uint32_t c) { return 0; }
-W64(gdi32, GetTextExtentPoint32A, int, void *d, const char *s, int n, int32_t *o) { o[0] = n * 7; o[1] = 14; return 1; }
-W64(gdi32, GetTextExtentPoint32W, int, void *d, const uint16_t *s, int n, int32_t *o) { o[0] = n * 7; o[1] = 14; return 1; }
-W64(gdi32, GetTextMetricsW, int, void *d, int32_t *o) { memset(o, 0, 60); o[0] = 14; o[1] = 11; o[2] = 3; o[5] = 7; o[6] = 12; return 1; }
+W64(gdi32, SetBkMode, int, gdc *d, int m) { int o = d->bkmode ? d->bkmode : 2; d->bkmode = m; return o; }
+W64(gdi32, SetTextColor, uint32_t, gdc *d, uint32_t c) { uint32_t o = d->text; d->text = c; return o; }
 W64(gdi32, GdiFlush, int, void) { return 1; }
 W64(gdi32, GetDIBits, int, void *d, gobj *b, uint32_t s, uint32_t n, void *p, uint8_t *bi, uint32_t u) { if (!p) { uint16_t bp = 32; memcpy(bi + 14, &bp, 2); return 1; } if (!b || b->kind != 1) return 0; memcpy(p, b->bits, (size_t)b->stride * (n < (uint32_t)abs(b->h) ? n : (uint32_t)abs(b->h))); return n; }
 static uint32_t pix(const gobj *b, int x, int y) { if (x < 0 || y < 0 || x >= b->w || y >= abs(b->h)) return 0; const uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 8: return b->pal[r[x]] & 0xffffff; case 16: { uint16_t v = ((uint16_t *)r)[x]; return (v >> 10 & 31) << 19 | (v >> 5 & 31) << 11 | (v & 31) << 3; } case 24: return r[3*x] | r[3*x+1] << 8 | r[3*x+2] << 16; case 32: return ((uint32_t *)r)[x] & 0xffffff; case 1: return r[x >> 3] >> (7 - (x & 7)) & 1 ? 0xffffff : 0; } return 0; }
 /* a window keeps its own picture; it is shown as the layer's contents */
-static struct { void *w; uint32_t *px; int W, H; uint64_t n, t0; } g_srf[8];
+static struct { void *w; uint32_t *px; int W, H; uint64_t n, t0; } g_srf[64];
 static void show(int i) { CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(g_srf[i].px, g_srf[i].W, g_srf[i].H, 8, g_srf[i].W * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little); CGImageRef im = CGBitmapContextCreateImage(c); NSView *v = w64_view(g_srf[i].w); if (pthread_main_np()) { [CATransaction begin]; [CATransaction setDisableActions:YES]; v.layer.contents = (id)im; [CATransaction commit]; [CATransaction flush]; CGImageRelease(im); } else dispatch_async(dispatch_get_main_queue(), ^{ v.layer.contents = (id)im; CGImageRelease(im); }); CGContextRelease(c); CGColorSpaceRelease(cs);
-    uint64_t n = ++g_srf[i].n; if (n == 60) fprintf(stderr, "gdi: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "gdi: %.1f fps (600 frames)\n", 600e9 / (t - g_srf[i].t0)); g_srf[i].t0 = t; } const char *sd = getenv("W64_SHOT"); if (sd && n % 60 == 0) { FILE *f = fopen(sd, "wb"); if (f) { fwrite(g_srf[i].px, 4, (size_t)g_srf[i].W * g_srf[i].H, f); fclose(f); } char p[1100]; snprintf(p, 1100, "%s.size", sd); if ((f = fopen(p, "w"))) { fprintf(f, "%d %d\n", g_srf[i].W, g_srf[i].H); fclose(f); } } }
-static int srf(void *w) { NSSize s = w64_view(w).bounds.size; int W = s.width, H = s.height, f = -1; for (int i = 0; i < 8; i++) { if (g_srf[i].w == w) { f = i; break; } if (!g_srf[i].w && f < 0) f = i; } if (f < 0 || W < 1 || H < 1) return -1; if (g_srf[f].w != w || g_srf[f].W != W || g_srf[f].H != H) { free(g_srf[f].px); g_srf[f].px = calloc((size_t)W * H, 4); g_srf[f].w = w; g_srf[f].W = W; g_srf[f].H = H; } return f; }
+    uint64_t n = ++g_srf[i].n; if (n == 60) fprintf(stderr, "gdi: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "gdi: %.1f fps (600 frames)\n", 600e9 / (t - g_srf[i].t0)); g_srf[i].t0 = t; } const char *sd = getenv("W64_SHOT"); if (sd && (n % 60 == 0 || (n < 60 && g_srf[i].W > 300))) { FILE *f = fopen(sd, "wb"); if (f) { fwrite(g_srf[i].px, 4, (size_t)g_srf[i].W * g_srf[i].H, f); fclose(f); } char p[1100]; snprintf(p, 1100, "%s.size", sd); if ((f = fopen(p, "w"))) { fprintf(f, "%d %d\n", g_srf[i].W, g_srf[i].H); fclose(f); } } }
+static int srf(void *w) { NSSize s = w64_view(w).bounds.size; int W = s.width, H = s.height, f = -1; for (int i = 0; i < 64; i++) { if (g_srf[i].w == w) { f = i; break; } if (!g_srf[i].w && f < 0) f = i; } if (f < 0 || W < 1 || H < 1) return -1; if (g_srf[f].w != w || g_srf[f].W != W || g_srf[f].H != H) { free(g_srf[f].px); g_srf[f].px = calloc((size_t)W * H, 4); g_srf[f].w = w; g_srf[f].W = W; g_srf[f].H = H; } return f; }
+int w64_surface(void *w, uint32_t **px, int *W, int *H) { int i = srf(w); if (i < 0) return 0; *px = g_srf[i].px; *W = g_srf[i].W; *H = g_srf[i].H; return 1; }
+void w64_surface_show(void *w) { for (int i = 0; i < 64; i++) if (g_srf[i].w == w) show(i); }
 static int stretch(gdc *d, int x, int y, int w, int h, const gobj *b, int sx, int sy, int sw, int sh) { if (!d || !b || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return 0; if (d->win) { int i = srf(d->win); if (i < 0) return 0; for (int v = 0; v < h; v++) { int Y = y + v; if (Y < 0 || Y >= g_srf[i].H) continue; for (int u = 0; u < w; u++) { int X = x + u; if (X >= 0 && X < g_srf[i].W) g_srf[i].px[(size_t)Y * g_srf[i].W + X] = pix(b, sx + (int)((int64_t)u * sw / w), sy + (int)((int64_t)v * sh / h)); } } show(i); return 1; }
     gobj *t = d->bmp; if (!t || t->bpp != 32) return 0; for (int v = 0; v < h; v++) for (int u = 0; u < w; u++) { int X = x + u, Y = y + v; if (X < 0 || Y < 0 || X >= t->w || Y >= abs(t->h)) continue; ((uint32_t *)(t->bits + (size_t)t->stride * (t->h > 0 ? t->h - 1 - Y : Y)))[X] = pix(b, sx + (int)((int64_t)u * sw / w), sy + (int)((int64_t)v * sh / h)); } return 1; }
 W64(gdi32, BitBlt, int, gdc *d, int x, int y, int w, int h, gdc *s, int sx, int sy, uint32_t op) { return s ? stretch(d, x, y, w, h, s->bmp, sx, sy, w, h) : 1; }

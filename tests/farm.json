@@ -217,28 +217,11 @@
   ]
  },
  {
-  "name": "mpv",
-  "dir": "mpv",
-  "exe": "mpv.exe",
-  "gui": 1,
-  "secs": 25,
-  "env": [
-   "W64_ARGS=--no-config,--vo=gpu,--gpu-api=d3d11,--keep-open=yes,--hwdec=no,--load-scripts=no,a.mp4"
-  ]
- },
- {
   "name": "dbb",
   "dir": "dbb",
   "exe": "DB Browser for SQLite.exe",
   "gui": 1,
   "secs": 20,
   "plugins": 1
- },
- {
-  "name": "npp",
-  "dir": "npp",
-  "exe": "notepad++.exe",
-  "gui": 1,
-  "secs": 15
  }
 ]

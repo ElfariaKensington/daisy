@@ -57,8 +57,32 @@ def merge(v, g):
             v = v.replace(old, new); nxt += 1; done.add(n); break
         else: return f'no vertex output {want}'
     return (v.rstrip() + '\n' + '\n'.join(extra) + '\n',)
+D2D = os.environ.get('DAISY_DXBC2DXIL', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxbc2dxil'))
+SPACE = {'ps': 0, 'vs': 1, 'gs': 2, 'hs': 3, 'ds': 4, 'cs': 5}   # w64/d3d12.h d11sp: one register space per Direct3D 11 stage
+def parts(b): return [b[o:o + 4] for o in (int.from_bytes(b[32 + 4 * i:36 + 4 * i], 'little') for i in range(int.from_bytes(b[28:32], 'little')))]
+def dxbc11(d):
+    """Shaders learned from a Direct3D 11 game are DXBC: converted to DXIL in place, each stage's registers moved to its own space,
+    because the stages are merged into one shader and every stage has its own b0, t0 and s0."""
+    n = bad = 0
+    for f in sorted(glob.glob(d + '/*.dxc')):
+        b = open(f, 'rb').read()
+        if b[:4] != b'DXBC' or b'DXIL' in parts(b): continue
+        with tempfile.TemporaryDirectory() as t:
+            q = subprocess.run([D2D, f, t + '/a.dxil'], capture_output=True, text=True)
+            if q.returncode: print(f'{os.path.basename(f)}: DXBC to DXIL: {(q.stderr or q.stdout)[:160]}'); bad += 1; continue
+            s = text(t + '/a.dxil'); M = md(s); m = re.search(r'^!dx\.shaderModel = !\{!(\d+)\}', s, re.M); k = re.search(r'!"(\w\w)"', M.get(int(m[1]), '') if m else '')
+            if not k or k[1] not in SPACE: print(f'{os.path.basename(f)}: no shader kind'); bad += 1; continue
+            r = re.search(r'^!dx\.resources = !\{!(\d+)\}', s, re.M); ids = set()
+            if r:
+                for x in refs(M[int(r[1])]):
+                    if x is not None: ids.update(y for y in refs(M[x]) if y is not None)
+            sp = SPACE[k[1]]; s = re.sub(r'^!(\d+) = !\{(.*)\}\s*$', lambda z: f'!{z[1]} = !{{{re.sub(r"""(!"[^"]*", i32 )\d+""", lambda w: w[1] + str(sp), z[2], count=1)}}}' if int(z[1]) in ids else z[0], s, flags=re.M)
+            open(t + '/a.ll', 'w').write(stagemerge.clean(s)); q = subprocess.run([ASM, t + '/a.ll', t + '/b.dxc', LIB], capture_output=True, text=True)
+            if q.returncode: print(f'{os.path.basename(f)}: assemble: {q.stdout[:160]}'); bad += 1; continue
+            os.replace(t + '/b.dxc', f); n += 1
+    if n or bad: print(f'{n} Direct3D 11 shaders converted to DXIL, {bad} not')
 def main(d):
-    ok = bad = 0
+    dxbc11(d); ok = bad = 0
     for p in sorted(glob.glob(d + '/*.reqm')):
         mh, vh, gh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vs_{mh}_{rs}.req'
         if os.path.exists(req): continue

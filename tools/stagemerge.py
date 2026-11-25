@@ -95,6 +95,14 @@ def storehook(ptr, prod):
     def h(o, d, ty, a): wr(o, ptr, add(o, add(o, mul(o, a[2], 4), str(b[int(a[1])])), a[3]), ITY[ty], a[4])
     return h
 def const(v): return lambda o, d, ty, a: o.e(f'{d} = add i32 {v}, 0')
+def passcp(sig):
+    """the body of a control point function that copies its input point, for a hull shader that has none"""
+    L = []
+    for i, nm, kd, ix, c, ty, _ in sig:
+        t, T = ('i32', 'i32') if ty in (4, 5) else ('f32', 'float')
+        for r in range(len(ix)):
+            for k in range(c): L += [f'  %p{i}_{r}_{k} = call {T} @dx.op.loadInput.{t}(i32 4, i32 {i}, i32 {r}, i8 {k}, i32 %cp)', f'  call void @dx.op.storeOutput.{t}(i32 5, i32 {i}, i32 {r}, i8 {k}, {T} %p{i}_{r}_{k})']
+    return '\n'.join(L) + '\n  ret void\n'
 # vertex formats: DXGI -> (bits per component, kind, components); kind f half/float, u unsigned, s signed, n unorm, m snorm
 FM = {2: (32, 'f', 4), 3: (32, 'u', 4), 4: (32, 'u', 4), 6: (32, 'f', 3), 7: (32, 'u', 3), 8: (32, 'u', 3), 16: (32, 'f', 2), 17: (32, 'u', 2), 18: (32, 'u', 2), 41: (32, 'f', 1), 42: (32, 'u', 1), 43: (32, 'u', 1),
       10: (16, 'f', 4), 11: (16, 'n', 4), 12: (16, 'u', 4), 13: (16, 'm', 4), 14: (16, 's', 4), 34: (16, 'f', 2), 35: (16, 'n', 2), 36: (16, 'u', 2), 37: (16, 'm', 2), 38: (16, 's', 2), 54: (16, 'f', 1), 56: (16, 'n', 1), 57: (16, 'u', 1),
@@ -211,7 +219,8 @@ def _merge(vs, lay, gs, hs, ds, cps):
         rd(m, S, '2', 'i32', '%found'); good = m.op('icmp ne i32 %found, 0')
     else:
         Hm, D = M[1], M[2]; pm = Hm.md[int(Hm.props[3][1:])]; pcf = re.match(r'void \(\)\* (@\S+?),', pm); nums = [int(x) for x in re.findall(r'i32 (\d+)', pm)]
-        if not pcf or not Hm.entry: raise Bad('hull shader without both functions')
+        if not pcf: raise Bad('hull shader without a patch constant function')
+        cpf = Hm.fn[Hm.entry] if Hm.entry else passcp(Hm.sig(1))   # no control point function (DXBC from fxc): each point passes through
         nin, nout, dom, part, otopo = nums[:5]
         if dom not in (2, 3): raise Bad('isolines')
         cpsig, pcsig = Hm.sig(1), Hm.sig(2); Nc, Np = layout(cpsig)[2], layout(pcsig)[2]; I = alloca(N * nin, 'I'); C = alloca(Nc * nout, 'C'); P_ = alloca(Np, 'P'); oute = D.sig(1); R = alloca(layout(oute)[2], 'R')
@@ -220,7 +229,7 @@ def _merge(vs, lay, gs, hs, ds, cps):
         fetch(nin, prim, I, False)
         for c in range(nout): m.e(f'call void @st.h(i32 {prim}, i32 {c}, i32* {I}, i32* {m.op(f"getelementptr i32, i32* {C}, i32 {c * Nc}")})')
         m.e(f'call void @st.pc(i32 {prim}, i32* {I}, i32* {C}, i32* {P_})')
-        fn.append('define internal void @st.h(i32 %prim, i32 %cp, i32* %I, i32* %O) #90000 {\n' + body(Hm.fn[Hm.entry], {'loadInput': loadhook('%I', Hm.sig(0), vout, N), 'storeOutput': storehook('%O', cpsig), 'outputControlPointID': const('%cp'), 'primitiveID': const('%prim')}) + '}\n')
+        fn.append('define internal void @st.h(i32 %prim, i32 %cp, i32* %I, i32* %O) #90000 {\n' + body(cpf, {'loadInput': loadhook('%I', Hm.sig(0), vout, N), 'storeOutput': storehook('%O', cpsig), 'outputControlPointID': const('%cp'), 'primitiveID': const('%prim')}) + '}\n')
         fn.append('define internal void @st.pc(i32 %prim, i32* %I, i32* %C, i32* %P) #90000 {\n' + body(Hm.fn[pcf[1]], {'loadInput': loadhook('%I', Hm.sig(0), vout, N), 'loadOutputControlPoint': loadhook('%C', cpsig, cpsig, Nc), 'storePatchConstant': storehook('%P', pcsig), 'primitiveID': const('%prim')}) + '}\n')
         pa = layout(pcsig)[0]; ne = 3 if dom == 2 else 4; F = []; good = None
         for e in range(ne):

@@ -8,5 +8,5 @@ $PY pe2mac/pe64.py build $B/dx11.exe dxt $B/dxt || exit 1; sed -i '' "s|$B/||" $
 R=pe2mac-run/dx11; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/dxt.s $B/*.bin $B/dxt.flags $B/lib $D/dxbc/*.dxbc daisy-host:$R/; rsync -a w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c daisy-host:$R/
 ssh daisy-host bash -s <<'X'
 cd pe2mac-run/dx11; sed -i '' 's|../../w64/w64.h|w64/w64.h|' exe_main.c; printf '#include "w64/w64.h"\nextern const w64_mod dxt_mod;\nconst w64_mod *const app_mods[] = {&dxt_mod, 0};\n' > m.c
-clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -o dx11 exe_main.c m.c w64/*.c w64/*.s w64/*.m dxt.s $(cat dxt.flags) 2>&1 | head; W64_SHADERS=$PWD/lib ./dx11 2>&1; echo "rc $?"
+clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController -o dx11 exe_main.c m.c w64/*.c w64/*.s w64/*.m dxt.s $(cat dxt.flags) 2>&1 | head; W64_SHADERS=$PWD/lib ./dx11 2>&1; echo "rc $?"
 X

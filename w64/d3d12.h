@@ -502,3 +502,54 @@ WINAPI64 static uint32_t w_IDXGIOutput_GetDesc(obj *, uint8_t *);
 M(IDXGIOutput6, GetDesc1, uint32_t, obj *t, uint8_t *d) { w_IDXGIOutput_GetDesc(t, d); memset(d + 96, 0, 56); uint32_t v = 8; memcpy(d + 96, &v, 4); float L[] = {0.64f, 0.33f, 0.3f, 0.6f, 0.15f, 0.06f, 0.3127f, 0.329f, 0.1f, 270, 270}; memcpy(d + 104, L, 44); return 0; }
 M(IDXGIOutput6, CheckHardwareCompositionSupport, uint32_t, obj *t, uint32_t *f) { *f = 0; return 0; }
 M(IDXGIOutput1, GetDisplayModeList1, uint32_t, obj *t, uint32_t f, uint32_t fl, uint32_t *n, uint32_t *o) { int k = nmodes(); if (o) { uint32_t m = *n; for (uint32_t i = 0; i < m && i < (uint32_t)k; i++) { uint32_t v[8] = {g_modes[i][0], g_modes[i][1], 60, 1, f ? f : 28, 1, 0, 0}; memcpy(o + 8 * i, v, 32); } if (m < (uint32_t)k) return 0x887a0003u; } *n = k; return 0; }
+/* ---- Direct3D 11 draws with tessellation, or with a geometry shader that makes new vertices, go through the Direct3D 12 path above.
+   Their DXBC is learned like Direct3D 12 shaders and becomes DXIL at build (tools/gsmerge.py dxbc11), every stage's registers moved to
+   its own space (d11sp), so the stages merge into one vertex shader without one stage's b0 or t0 standing in for another's.
+   One root signature: per stage a table of 14 constant buffers then 128 resources, and a table of 16 samplers. */
+static const uint32_t d11sp[6] = {1, 0, 5, 2, 3, 4}; static const int d11st[5] = {VS, PS, GS, HS, DS};   /* VS PS CS GS HS DS -> space */
+static t12 *d11rs(void) { static t12 *rs; if (rs) return rs; init12(); uint8_t c[2048] = {0}; uint8_t *r = c + 44; uint32_t *w = (uint32_t *)r, at = 24 + 12 * 10;
+    w[0] = 1; w[1] = 10; w[2] = 24; w[5] = 1; /* version 1.0, input layout allowed */
+    for (int j = 0; j < 5; j++) for (int k = 0; k < 2; k++) { uint32_t *q = (uint32_t *)(r + 24 + 12 * (2 * j + k)), *t = (uint32_t *)(r + at), sp = d11sp[d11st[j]], nr = k ? 1 : 2; q[2] = at; t[0] = nr; t[1] = at + 8; uint32_t *g = t + 2;
+        if (k) { g[0] = 3; g[1] = 16; g[3] = sp; } else { g[0] = 2; g[1] = 14; g[3] = sp; g[5] = 0; g[6] = 128; g[8] = sp; g[9] = 14; } at += 8 + 20 * nr; }
+    w[4] = at; memcpy(c, "DXBC", 4); uint32_t h[5] = {1, 44 + at, 1, 36, 0}; memcpy(c + 20, h, 16); memcpy(c + 36, "RTS0", 4); memcpy(c + 40, &at, 4);
+    if (w_ID3D12Device_CreateRootSignature(g12, 0, c, 44 + at, 0, &rs) || !rs) { fprintf(stderr, "d3d11: stage root signature refused\n"); rs = 0; } return rs; }
+static t12 *d11pso(void) { static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary new]; t12 *rs = d11rs(); if (!rs) return 0;
+    struct { obj *sh[5], *il; uint32_t bl[66], topo, f[9], smp; } k; memset(&k, 0, sizeof k); for (int j = 0; j < 5; j++) k.sh[j] = C.s[d11st[j]].sh; k.il = C.il; if (C.blend) memcpy(k.bl, C.blend->st, 264);
+    k.topo = C.topo >= 33 ? 4 : C.topo >= 12 || C.topo == 4 || C.topo == 5 ? 3 : C.topo >= 2 ? 2 : 1; k.smp = 1;
+    for (int i = 0; i < 8; i++) if (C.rtv[i]) { k.f[i] = C.rtv[i]->vfmt ? C.rtv[i]->vfmt : C.rtv[i]->res->fmt; k.smp = (uint32_t)C.rtv[i]->tex.sampleCount; } if (C.dsv) { k.f[8] = C.dsv->vfmt ? C.dsv->vfmt : C.dsv->res->fmt; k.smp = (uint32_t)C.dsv->tex.sampleCount; }
+    NSData *key = [NSData dataWithBytes:&k length:sizeof k]; NSValue *hit = cache[key]; if (hit) return hit.pointerValue;
+    pdesc d = {.rs = rs}; static const int ord[5] = {VS, PS, DS, HS, GS}; for (int i = 0; i < 5; i++) { obj *s = C.s[ord[i]].sh; if (s) { d.c[i] = s->code; d.n[i] = s->ncode; } }
+    uint32_t bl[82] = {0}; bl[1] = 1; for (int i = 0; i < 8; i++) { const uint32_t *b = k.bl + 2 + 8 * (k.bl[1] ? i : 0); uint32_t *o = bl + 2 + 10 * i; if (C.blend) { o[0] = b[0]; memcpy(o + 2, b + 1, 24); o[9] = b[7]; } else o[9] = 15; } bl[0] = k.bl[0];
+    static const uint32_t z[64]; uint8_t il[32 * 32] = {0}; uint32_t ne = C.il ? C.il->nel : 0; for (uint32_t i = 0; i < ne; i++) { uint8_t *e = il + 32 * i; const char *s = C.il->el[i].sem; memcpy(e, &s, 8); uint32_t v[6] = {C.il->el[i].idx, C.il->el[i].fmt, C.il->el[i].slot, C.il->el[i].off, C.il->el[i].cls, C.il->el[i].step}; memcpy(e + 8, v, 24); }
+    d.blend = bl; d.mask = C.smask; d.rast = z; d.ds = 0; d.il = il; d.nil_ = ne; d.topo = k.topo; d.nrt = 8; d.fmts = k.f; d.dsv = k.f[8]; d.samples = k.smp; d.so = z;
+    t12 *o = 0; mkgfx(&d, &o); struct pso12 *p = o ? o->P : 0;
+    if (p && p->ok) { MTLRenderPipelineDescriptor *r = p->rd; for (int i = 0; i < 8; i++) if (C.rtv[i]) r.colorAttachments[i].pixelFormat = C.rtv[i]->tex.pixelFormat; else r.colorAttachments[i].pixelFormat = MTLPixelFormatInvalid;
+        if (C.dsv) { MTLPixelFormat pf = C.dsv->tex.pixelFormat; r.depthAttachmentPixelFormat = pf; r.stencilAttachmentPixelFormat = pf == MTLPixelFormatDepth32Float_Stencil8 ? pf : MTLPixelFormatInvalid; } [p->rps release]; p->rps = nil; [p->var removeAllObjects]; p->rps = [variant(p, p->stride0) retain]; if (!p->rps) p->ok = 0; }
+    if (!p || !p->ok) { static int n; if (n++ < 10) fprintf(stderr, "d3d11: geometry or tessellation stages not converted yet (%s)\n", p ? p->nm : "-"); o = 0; } cache[key] = [NSValue valueWithPointer:o]; return o; }
+static void d11use(id<MTLRenderCommandEncoder> e, id r) { if (r) [e useResource:r usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+static void d11x(int indexed, uint32_t n, uint32_t ni, uint32_t first, int32_t base, uint32_t si) { @autoreleasepool {
+    if (indexed && !C.ib) return; t12 *po = d11pso(); if (!po) return; struct pso12 *p = po->P; t12 *rs = d11rs(); id<MTLRenderCommandEncoder> e = renc(); if (!e) return;
+    uint32_t st[32] = {0}; for (int i = 0; i < 16; i++) if (p->slots >> i & 1) st[i] = C.vbs[i]; id<MTLRenderPipelineState> r = p->vx ? p->rps : variant(p, st); if (!r) return; [e setRenderPipelineState:r]; if (!d11state(e)) return;
+    /* tables live in a ring; 20 KB per draw covers five stages at their largest, 64 MB is thousands of draws before it comes round */
+    static id<MTLBuffer> ring; static uint64_t at; if (!ring) ring = [g_dev newBufferWithLength:64 << 20 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked]; if (at + 20480 > ring.length) at = 0;
+    uint8_t *m = (uint8_t *)ring.contents + at; uint64_t ga = ring.gpuAddress + at; at += 20480; memset(m, 0, 20480); d11use(e, ring); uint64_t *ent = (uint64_t *)(m + 256); uint32_t ne = 0; uint8_t rt[1024] = {0};
+    for (int j = 0; j < 5; j++) { stage *g = &C.s[d11st[j]]; uint64_t ta = ga + 256 + 24 * ne; memcpy(rt + rs->rp[2 * j].off, &ta, 8); int ms = 0; for (int i = 0; i < 128; i++) if (g->srv[i]) ms = i + 1;
+        for (int i = 0; i < 14; i++) { obj *o = g->cb[i]; if (!o || !o->buf) continue; uint64_t off = (uint64_t)g->cbo[i] * 16, *v = ent + 3 * (ne + i); v[0] = o->buf.gpuAddress + off; v[2] = o->buf.length > off ? o->buf.length - off : 0; d11use(e, o->buf); }
+        for (int i = 0; i < ms; i++) { obj *o = g->srv[i], *rr = o ? o->res : 0; uint64_t *v = ent + 3 * (ne + 14 + i); if (!o) continue;
+            if (rr && rr->kind == K_BUF) { uint32_t el = o->tex ? fi(o->vfmt, 0).bpp : rr->misc & 0x40 ? rr->stride : 4; if (!el) el = 4; uint64_t off = (uint64_t)o->first * el; v[0] = rr->buf.gpuAddress + off; v[2] = ((uint64_t)o->num * el) & 0xffffffff; d11use(e, rr->buf); if (o->tex) { MTLResourceID id_ = o->tex.gpuResourceID; memcpy(&v[1], &id_, 8); v[2] |= 1ull << 63; d11use(e, o->tex); } }
+            else if (o->tex) { MTLResourceID id_ = o->tex.gpuResourceID; memcpy(&v[1], &id_, 8); d11use(e, o->tex); } }
+        ne += 14 + ms; ta = ga + 256 + 24 * ne; memcpy(rt + rs->rp[2 * j + 1].off, &ta, 8);
+        for (int i = 0; i < 16; i++) { obj *o = g->samp[i]; const uint32_t *sd = o ? o->st : (const uint32_t[13]){0x15, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7fffff}; const float *f = (const float *)sd;
+            id<MTLSamplerState> ss = samp12(sd[0], sd[1], sd[2], sd[3], sd[5], sd[6], f[7], f[10], f[11], f[12]); MTLResourceID id_ = ss.gpuResourceID; memcpy(ent + 3 * (ne + i), &id_, 8); ent[3 * (ne + i) + 2] = sd[4]; }
+        ne += 16; }
+    uint32_t a[5] = {n, ni, first, si, 0}; uint16_t zi = 0; uint64_t ibva = indexed ? C.ib->buf.gpuAddress + C.ibo : 0; if (indexed) d11use(e, C.ib->buf); for (int i = 0; i < 16; i++) if (C.vb[i]) d11use(e, C.vb[i]->buf);
+    if (!p->vx) { [e setVertexBytes:rt length:rs->rsize atIndex:2]; [e setFragmentBytes:rt length:rs->rsize atIndex:2]; for (int i = 0; i < 16; i++) if (p->slots >> i & 1) [e setVertexBuffer:C.vb[i] ? C.vb[i]->buf : nil offset:C.vbo[i] atIndex:6 + i];
+        if (indexed) { int b32 = C.ibf == 42; uint32_t ai[5] = {n, ni, first, (uint32_t)base, si}; zi = b32 ? 2 : 1; [e setVertexBytes:ai length:20 atIndex:4]; [e setVertexBytes:&zi length:2 atIndex:5]; [e drawIndexedPrimitives:prim12(C.topo) indexCount:n indexType:b32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16 indexBuffer:C.ib->buf indexBufferOffset:C.ibo + first * (b32 ? 4 : 2) instanceCount:ni baseVertex:base baseInstance:si]; }
+        else { [e setVertexBytes:a length:20 atIndex:4]; [e setVertexBytes:&zi length:2 atIndex:5]; [e drawPrimitives:prim12(C.topo) vertexStart:first vertexCount:n instanceCount:ni baseInstance:si]; } return; }
+    /* stages merged into one vertex shader that reads its own vertices: the draw numbers and buffer addresses follow the root (vxroot) */
+    uint32_t tp = C.topo, *q = (uint32_t *)m; int strip = tp == 3 || tp == 5; uint64_t prims = strip ? n >= (uint32_t)p->nv ? n - p->nv + 1 : 0 : n / p->nv; if (!prims || prims * p->vpp > 0x7fffffff) return;
+    if (indexed) { q[0] = C.ibf == 42 ? 4 : 2; q[5] = ibva & 3; q[1] = first; q[2] = base; } else q[2] = first; q[3] = si; q[4] = strip; uint64_t v[18]; v[0] = ga; v[1] = indexed ? ibva & ~3ull : ga;
+    for (int i = 2; i < p->np; i++) { int s = p->vsl[i - 2]; uint64_t va = C.vb[s] ? C.vb[s]->buf.gpuAddress + C.vbo[s] : 0; v[i] = va ? va & ~3ull : ga + 192; if (va) { q[8 + s] = C.vbs[s]; q[24 + s] = va & 3; } }
+    uint32_t len = p->voff + 8 * p->np; if (p->voff > 768 || len > sizeof rt) return; memcpy(rt + p->voff, v, 8 * p->np); [e setVertexBytes:rt length:len atIndex:2]; [e setFragmentBytes:rt length:rs->rsize atIndex:2];
+    uint32_t a0[5] = {0}; [e setVertexBytes:a0 length:20 atIndex:4]; [e setVertexBytes:&zi length:2 atIndex:5];
+    [e drawPrimitives:p->vout == 1 ? MTLPrimitiveTypePoint : p->vout == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:prims * p->vpp instanceCount:ni]; } }

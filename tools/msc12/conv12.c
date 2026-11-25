@@ -28,6 +28,7 @@ int main(int c, char **v) {
         IRRootSignature *root = IRRootSignatureCreateFromDescriptor(rd_, &er); if (!root) { printf("%s: root create %d\n", nm, er ? IRErrorGetCode(er) : -1); bad++; continue; }
         IRCompiler *co = IRCompilerCreate(); IRCompilerSetGlobalRootSignature(co, root); IRCompilerSetMinimumDeploymentTarget(co, IROperatingSystem_macOS, "14.0.0"); IRCompilerSetMinimumGPUFamily(co, IRGPUFamilyMetal3);
         IRCompilerSetValidationFlags(co, IRCompilerValidationFlagNone); IRCompilerIgnoreRootSignature(co, true); IRCompilerSetCompatibilityFlags(co, (getenv("DAISY_BOUNDS") ? IRCompatibilityFlagBoundsCheck : 0) | IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagPositionInvariance);
+        if (!strcmp(k, "pd")) IRCompilerSetDualSourceBlendingConfiguration(co, IRDualSourceBlendingConfigurationForceEnabled);
         if (emu) { IRCompilerEnableGeometryAndTessellationEmulation(co, true); IRCompilerSetStageInGenerationMode(co, IRStageInCodeGenerationModeUseSeparateStageInFunction); }
         IRObject *in = IRObjectCreateFromDXIL(b, n, IRBytecodeOwnershipNone), *out = in ? IRCompilerAllocCompileAndLink(co, 0, in, &er) : 0;
         if (!out) { printf("%s: convert %d\n", nm, er ? IRErrorGetCode(er) : -1); bad++; continue; }

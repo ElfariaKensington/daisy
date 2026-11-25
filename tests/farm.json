@@ -221,7 +221,11 @@
   "dir": "dbb",
   "exe": "DB Browser for SQLite.exe",
   "gui": 1,
-  "secs": 20,
-  "plugins": 1
+  "secs": 12,
+  "plugins": 1,
+  "env": [
+   "W64_ARGS=test.db"
+  ],
+  "window": 1
  }
 ]

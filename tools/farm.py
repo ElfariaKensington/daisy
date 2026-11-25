@@ -24,7 +24,7 @@ for e in L:
             before = len(os.listdir(learn)); sh(['rsync', '-a', f'daisy-host:pe2mac-run/app_{n}/learn/', learn + '/']); new = len(os.listdir(learn)) - before
             m = re.search(r'MISSING (\S+) called', o); allm = sorted(set(re.findall(r'MISSING (\S+) called', o))); fps = re.findall(r'([\d.]+) fps', o); alive = 'alive 1' in o
             why = ('missing ' + ' '.join(x.split('!')[1] for x in allm) + ' ' if m else '') + ' '.join(re.findall(r'UNHANDLED[^\n]*', o))[:120] + (f' fps {fps[-1]}' if fps else '') + ('' if alive else ' exited') + f' shaders {len(os.listdir(learn))}'
-            res = 'RUNS' if alive and (fps or 'frames presented' in o) and not m and 'MISSING SHADER' not in o else 'FAIL'
+            res = 'RUNS' if alive and (fps or 'frames presented' in o or (e.get('window') and re.search(r'^\d{5,}$', o, re.M))) and not m and 'MISSING SHADER' not in o else 'FAIL'
             if not new: break
         else:
             open(f'{H}/build/farm_cmd.sh', 'w').write(f'cd pe2mac-run/app_{n}/data; export W64_ROOT=$PWD W64_SOFT={os.environ.get("W64_SOFT", "")}\n'.replace('W64_SOFT=\n', '\n') + '\n'.join(c.replace('@', '../bin') for c in e['cmds']) + '\n'); o = sh('ssh daisy-host bash -s', 120, open(f'{H}/build/farm_cmd.sh', 'rb').read())

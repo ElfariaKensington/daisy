@@ -148,7 +148,7 @@ C(wcstoull, uint64_t, const uint16_t *s, uint16_t **e, int b) { char t[128]; int
 C(wcstok_s, uint16_t *, uint16_t *s, const uint16_t *d, uint16_t **c) { if (!s) s = *c; if (!s) return 0; for (; *s; s++) { const uint16_t *q = d; while (*q && *q != *s) q++; if (!*q) break; } if (!*s) { *c = s; return 0; } uint16_t *r = s; for (; *s; s++) { const uint16_t *q = d; while (*q && *q != *s) q++; if (*q) { *s++ = 0; break; } } *c = s; return r; }
 K(GetSystemTimeAdjustment, int, uint32_t *a, uint32_t *i, int *d) { *a = *i = 156250; *d = 1; return 1; }
 K(PathCchSkipRoot, uint32_t, const uint16_t *p, const uint16_t **e) { if (p[0] && p[1] == ':') { *e = p + 2 + (p[2] == '\\'); return 0; } if (p[0] == '\\' && p[1] != '\\') { *e = p + 1; return 0; } return 0x80070057u; }
-K(PathCchCombineEx, uint32_t, uint16_t *o, uint64_t n, const uint16_t *a, const uint16_t *b, uint32_t f) { uint16_t t[2048]; int k = 0; int abs = b && b[0] && (b[1] == ':' || b[0] == '\\'); if (a && !abs) for (; a[k] && k < 1000; k++) t[k] = a[k]; if (k && b && b[0] && t[k - 1] != '\\') t[k++] = '\\'; for (int i = 0; b && b[i] && k < 2040; i++) t[k++] = b[i]; t[k] = 0;
+K(PathCchCombineEx, uint32_t, uint16_t *o, uint64_t n, const uint16_t *a, const uint16_t *b, uint32_t f) { uint16_t t[2048]; int k = 0; uint32_t la = 0, lb = 0; while (a && a[la]) la++; while (b && b[lb]) lb++; if (la > 990 || lb > 1030) return 0x800700ceu; int abs = b && b[0] && (b[1] == ':' || b[0] == '\\'); if (a && !abs) for (; a[k] && k < 1000; k++) t[k] = a[k]; if (k && b && b[0] && t[k - 1] != '\\') t[k++] = '\\'; for (int i = 0; b && b[i] && k < 2040; i++) t[k++] = b[i]; t[k] = 0;
     int w = 0, base = t[0] && t[1] == ':' ? 3 : 1; uint16_t q[2048]; for (int i = 0; i <= k;) { int j = i; while (j < k && t[j] != '\\' && t[j] != '/') j++; int l = j - i; if (l == 1 && t[i] == '.') { } else if (l == 2 && t[i] == '.' && t[i + 1] == '.') { if (w > base) { w--; while (w > base && q[w - 1] != '\\') w--; } } else { memcpy(q + w, t + i, l * 2); w += l; if (j < k) q[w++] = '\\'; } i = j + 1; } q[w] = 0; if ((uint64_t)w >= n) return 0x8007007au; memcpy(o, q, w * 2 + 2); return 0; }
 /* ---- bcrypt on CommonCrypto: random, MD5, SHA and HMAC */
 #include <CommonCrypto/CommonCrypto.h>
@@ -179,7 +179,7 @@ NO(gdi32, GetBkMode, 0, 1) NO(gdi32, SetGraphicsMode, 0, 1) NO(gdi32, SetWorldTr
 C(_get_initial_narrow_environment, char **, void) { extern char **environ; return environ; }
 C(copysignf, float, float a, float b) { return copysignf(a, b); }
 C(_get_timezone, int, int *o) { time_t t = time(0); struct tm m; localtime_r(&t, &m); *o = -(int)m.tm_gmtoff; return 0; }
-C(_wgetdcwd, uint16_t *, int d, uint16_t *b, int n) { if (!b) b = malloc(32); n2w("C:\\daisy", b, 16); return b; }
+C(_wgetdcwd, uint16_t *, int d, uint16_t *b, int n) { if (b && n < 9) { errno = ERANGE; return 0; } if (!b) { n = n > 9 ? n : 9; b = malloc(n * 2); } n2w("C:\\daisy", b, n); return b; }
 /* secur32: an empty security package table; TLS from Windows itself is not offered */
 static WINAPI64 uint32_t nosec(void) { return 0x80090302u; }
 W64(secur32, InitSecurityInterfaceA, void *, void) { static void *t[40]; if (!t[0]) { for (int i = 1; i < 40; i++) t[i] = (void *)nosec; *(uint32_t *)t = 1; } return t; }

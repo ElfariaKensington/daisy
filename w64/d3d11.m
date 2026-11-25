@@ -20,7 +20,7 @@ struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void 
     /* buffer */ id<MTLBuffer> buf; uint32_t size, usage, bind, cpu, misc, stride; void *shadow;
     /* texture */ id<MTLTexture> tex; uint32_t w, h, d, mips, arr, fmt, samples, dim; id<MTLBuffer> stg; uint32_t stgoff[512], stgpitch[16];
     /* view */ uint32_t vfmt, first, num, vmip, vslice, vcount, vdim, desc[8];
-    /* shader */ id<MTLFunction> fn; NSDictionary *bi; id<MTLComputePipelineState> cps; char name[40];
+    /* shader */ id<MTLFunction> fn; NSDictionary *bi; id<MTLComputePipelineState> cps; char name[64]; struct obj *var[8], *vgs[8];
     /* layout */ struct { char sem[32]; uint32_t idx, fmt, slot, off, cls, step; } el[32]; int nel;
     /* state */ uint32_t st[72]; id<MTLDepthStencilState> dss; id<MTLSamplerState> ss;
     /* query */ uint32_t qtype; id<MTLCommandBuffer> qcb; uint32_t qoff[16]; int nq; uint64_t qval;
@@ -147,7 +147,7 @@ M(ID3D11Device, CreateUnorderedAccessView, uint32_t, obj *t, obj *r, const uint3
 M(ID3D11Device, CreateRenderTargetView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
     if (!out) return 1; obj *o = view(K_RTV, "ID3D11RenderTargetView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = r->arr; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, o->vfmt, 0);
     if (d) { uint32_t dim = d[1]; if (dim == 4 || dim == 2) { o->vmip = d[2]; o->vcount = 1; } if (dim == 5 || dim == 3) { o->vmip = d[2]; o->vslice = d[3]; o->vcount = d[4]; } if (dim == 7) { o->vslice = d[2]; o->vcount = d[3]; } if (dim == 8) { o->vmip = d[2]; o->vslice = d[3]; o->vcount = d[4]; } }
-    if (o->vcount == ~0u) o->vcount = r->arr - o->vslice; o->tex = tview(r, o->vfmt, r->tex.textureType, 0, r->mips, 0, r->arr); *out = o; return o->tex ? 0 : E_FAIL; }
+    if (r->dim == 3 && (!d || o->vcount == ~0u)) o->vcount = mipd(r->d, o->vmip) - o->vslice; if (o->vcount == ~0u) o->vcount = r->arr - o->vslice; o->tex = tview(r, o->vfmt, r->tex.textureType, 0, r->mips, 0, r->arr); *out = o; return o->tex ? 0 : E_FAIL; }
 M(ID3D11Device, CreateDepthStencilView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
     if (!out) return 1; obj *o = view(K_DSV, "ID3D11DepthStencilView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = 1; if (d) { if (d[1] == 3) o->vmip = d[3]; if (d[1] == 4) { o->vmip = d[3]; o->vslice = d[4]; o->vcount = d[5]; } if (d[1] == 6) { o->vslice = d[3]; o->vcount = d[4]; } } o->tex = [r->tex retain]; *out = o; return 0; }
 /* ---- shaders: found by the hash of their bytecode */
@@ -155,8 +155,8 @@ static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222
 static uint32_t mkshader(const char *k, const char *iface, const void *code, uint64_t n, obj **out) {
     if (!out) return 1; obj *o = mk(K_SH, iface, "ID3D11DeviceChild"); snprintf(o->name, 40, "%s_%016llx", k, fnv(code, n)); NSString *s = [NSString stringWithUTF8String:o->name];
     o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain];
-    if (!o->fn) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); const char *dir = getenv("W64_LEARN_DIR"); if (dir) { char p[1024]; snprintf(p, 1024, "%s/%s.dxbc", dir, o->name); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, n, f); fclose(f); } } }
-    else if (!strcmp(k, "cs")) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
+    if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); const char *dir = getenv("W64_LEARN_DIR"); if (dir) { char p[1024]; snprintf(p, 1024, "%s/%s.dxbc", dir, o->name); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, n, f); fclose(f); } } }
+    else if (o->fn && !strcmp(k, "cs")) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
     *out = o; return 0; }
 M(ID3D11Device, CreateVertexShader, uint32_t, obj *t, const void *c, uint64_t n, void *l, obj **o) { return mkshader("vs", "ID3D11VertexShader", c, n, o); }
 M(ID3D11Device, CreatePixelShader, uint32_t, obj *t, const void *c, uint64_t n, void *l, obj **o) { return mkshader("ps", "ID3D11PixelShader", c, n, o); }
@@ -270,7 +270,11 @@ static void bindstage(int s, id enc) {
     for (NSArray *a in b[@"uav"]) { obj *o = (s == CS ? C.uav : C.ouav)[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
     for (NSArray *a in b[@"samp"]) { obj *o = g->samp[[a[0] intValue]]; id<MTLSamplerState> ss = o ? o->ss : g_defsamp; int ix = [a[1] intValue]; if (s == VS) [enc setVertexSamplerState:ss atIndex:ix]; else if (s == PS) [enc setFragmentSamplerState:ss atIndex:ix]; else [enc setSamplerState:ss atIndex:ix]; }
     int li = [b[@"lens"] intValue]; if (li >= 0) { if (s == VS) [enc setVertexBytes:lens length:sizeof lens atIndex:li]; else if (s == PS) [enc setFragmentBytes:lens length:sizeof lens atIndex:li]; else [enc setBytes:lens length:sizeof lens atIndex:li]; } }
-static int predraw(void) {
+/* a geometry shader that only passes vertices on and picks the slice is built into a second form of each vertex shader it fits */
+static obj *slice_vs(obj *vs, obj *gs) { for (int i = 0; i < 8; i++) if (vs->vgs[i] == gs) return vs->var[i]; NSString *s = [NSString stringWithFormat:@"%s__%s", vs->name, gs->name]; obj *o = 0; if (g_bind[s]) { o = mk(K_SH, "ID3D11VertexShader", "ID3D11DeviceChild"); snprintf(o->name, 64, "%s", s.UTF8String); o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain]; } else fprintf(stderr, "d3d11: no form of %s for %s\n", vs->name, gs->name); for (int i = 0; i < 8; i++) if (!vs->vgs[i]) { vs->vgs[i] = gs; vs->var[i] = o; break; } return o; }
+static int predraw_(void);
+static int predraw(void) { if (!g_gs || !g_gs->bi || g_hs || !C.s[VS].sh) return predraw_(); obj *vs = C.s[VS].sh, *gs = g_gs, *v = slice_vs(vs, gs); if (!v) return 0; C.s[VS].sh = v; g_gs = 0; int r = predraw_(); g_gs = gs; C.s[VS].sh = vs; return r; }
+static int predraw_(void) {
     if (g_gs || g_hs || g_ds) { static int n; if (n++ < 5) fprintf(stderr, "d3d11: draw with a geometry or tessellation shader skipped\n"); return 0; }
     if (!C.s[VS].sh || !C.s[VS].sh->fn || (C.s[PS].sh && !C.s[PS].sh->fn) || C.topo < 1 || C.topo > 5) return 0;
     id<MTLRenderPipelineState> p = pso(); if (!p) return 0; id<MTLRenderCommandEncoder> e = renc(); if (!e) return 0; [e setRenderPipelineState:p];

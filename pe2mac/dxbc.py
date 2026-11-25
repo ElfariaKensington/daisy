@@ -448,7 +448,31 @@ class Gen:
         T += ''.join(f'    {q}\n' for q in pre) + '\n'.join(g.out) + '\n}\n'
         return T
 
-def rewrite(b, name): g = Gen(Shader(b), name); t = g.run(); return t, g.bind
+def rewrite(b, name, layer=None):
+    s = Shader(b)
+    if layer:   # the vertex shader's own output that names the slice becomes the slice
+        for e in s.osgn:
+            if e['reg'] == layer[0] and e['mask'] >> layer[1] & 1: e['name'] = 'SV_RenderTargetArrayIndex'; e['sv'] = 4
+    g = Gen(s, name); t = g.run(); return t, g.bind
+def slice_gs(s):
+    """a geometry shader that hands on each of its three vertices unchanged and names the slice from one of their values:
+    (what it needs from the vertex shader, register, component) or None"""
+    src = None; seen = set(); n = 0
+    lay = [e for e in s.osgn if e['name'].upper() == 'SV_RENDERTARGETARRAYINDEX']
+    if len(lay) != 1: return None
+    for x in s.ins:
+        if x.name.startswith('dcl_') or x.name == 'ret': continue
+        if x.name in ('emit_stream', 'emit', 'cut', 'cut_stream', 'emit_then_cut', 'emit_then_cut_stream'): n += x.name.startswith('emit'); continue
+        if x.name != 'mov' or x.ops[0].type != 2 or x.ops[1].type != INPUT: return None
+        o, i = x.ops; r = o.idx[0][0]; v, ir = i.idx[0][0], i.idx[1][0]
+        if v is None or ir is None or i.idx[0][1] is not None: return None
+        if r == lay[0]['reg'] and o.mask & lay[0]['mask']:
+            c = bits(o.mask)[0]; k = (ir, i.swz[c])
+            if src not in (None, k) : return None
+            src = k
+        elif v != n or ir != r or any(i.swz[c] != c for c in bits(o.mask)): return None
+    if n != 3 or not src: return None
+    return s.isgn, src[0], src[1]
 if __name__ == '__main__':
     if sys.argv[1] == '--list':
         for x in Shader(open(sys.argv[2], 'rb').read()).ins: print(x.name)

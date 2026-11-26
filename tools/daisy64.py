@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir]: inspect, rewrite and bundle a 64-bit Windows program.
+"""daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir] [--fresh file]: inspect, rewrite and bundle a 64-bit Windows program.
 Modules are prepared here; the Mac code is compiled on the host in DAISY_HOST (default daisy-host) or locally with DAISY_HOST=local."""
 import sys, os, subprocess, shutil, hashlib
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H + '/pe2mac'); import pe64
@@ -42,7 +42,7 @@ for i, f in enumerate(order):
     s = open(f'{B}/src/{pfx}.s').read().replace(f'{B}/src/', ''); open(f'{B}/src/{pfx}.s', 'w').write(s)
 open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + ''.join(f'extern const w64_mod {r}_mod;\n' for r in regs) + 'const w64_mod *const app_mods[] = {' + ','.join(f'&{r}_mod' for r in regs) + ',0};\n')
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
-open(B + '/src/exe_main.c', 'w').write(('#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\nint w64_offline = %d;\n' % (_s, opt('--args'), '--jit' in sys.argv, offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
+open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), '--jit' in sys.argv, offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
 flags = ' '.join(open(f'{B}/src/{r}.flags').read().replace('\n', ' ') for r in regs); open(B + '/src/flags', 'w').write(flags)
 shutil.copytree(H + '/w64', B + '/src/w64')
 if opt('--post'): shutil.copy(H + '/tests/d3d11/post.m', B + '/src/post.m')

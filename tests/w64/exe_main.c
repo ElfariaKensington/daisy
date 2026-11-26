@@ -1,5 +1,6 @@
 #include "../../w64/w64.h"
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <mach-o/dyld.h>
@@ -15,6 +16,8 @@ int main(int argc, char **argv) {
     char p[2048]; uint32_t n = sizeof p; char *a; if (!getenv("W64_ROOT") && !_NSGetExecutablePath(p, &n) && (a = strstr(p, ".app/Contents/MacOS/"))) { *a = 0; char *s = strrchr(p, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", p, 1); } }
     
 #ifdef EXE_SUB
+    /* --fresh: a file the program's own launcher resets before every start (a benchmark's "finished" status file) */
+    if (EXE_FRESH[0] && getenv("W64_ROOT")) { char fp[2300]; snprintf(fp, sizeof fp, "%s/%s", getenv("W64_ROOT"), EXE_FRESH); unlink(fp); }
     if (EXE_SUB[0]) setenv("W64_SUB", EXE_SUB, 0); if (EXE_JIT) setenv("W64_JIT", "1", 0); if (EXE_ARGS[0]) setenv("W64_ARGS", EXE_ARGS, 0);
 #endif
     static char *av[64]; const char *x = getenv("W64_ARGS"); if (x) { char *c = strdup(x), *t; int k = 1; av[0] = argv[0]; for (t = strtok(c, ","); t && k < 63; t = strtok(0, ",")) av[k++] = t; argc = k; argv = av; }

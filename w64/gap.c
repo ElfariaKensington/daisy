@@ -141,3 +141,64 @@ static void pe32(uint8_t *e, int w) { memset(e + 4, 0, w ? 560 : 300); *(uint32_
 K(Process32FirstW, int, void *s, uint8_t *e) { if (!e || *(uint32_t *)e < 568) { err(24); return 0; } pe32(e, 1); return 1; }
 K(Process32First, int, void *s, uint8_t *e) { if (!e || *(uint32_t *)e < 304) { err(24); return 0; } pe32(e, 0); return 1; }
 FAIL(KERNEL32, Process32NextW, 18) FAIL(KERNEL32, Process32Next, 18) FAIL(KERNEL32, Thread32First, 18) FAIL(KERNEL32, Thread32Next, 18)
+
+/* ---- called by the Final Fantasy XIV benchmark (DirectX 11). Each answers as Windows does when the thing is absent. */
+RET(USER32, SetProcessDpiAwarenessContext, 1)
+W64(HID, HidD_GetFeature, int, void *h, void *b, uint32_t n) { err(1); return 0; }
+W64(HID, HidD_SetFeature, int, void *h, void *b, uint32_t n) { err(1); return 0; }
+W64(WMVCore, WMCreateReader, uint32_t, void *a, uint32_t r, void **o) { if (o) *o = 0; return 0x80004005u; }
+W64(SHELL32, SHGetSpecialFolderLocation, uint32_t, void *w, int f, void **o) { if (o) *o = 0; return 0x80004005u; }
+W64(SHELL32, ShellExecuteA, int64_t, void *w, void *o, void *f, void *p, void *d, int s) { return 2; }   /* ERROR_FILE_NOT_FOUND: nothing opened */
+W64(OLEAUT32, VariantInit, void, uint8_t *v) { if (v) memset(v, 0, 24); }
+W64(SETUPAPI, SetupDiGetDeviceRegistryPropertyW, int, void *s, void *d, uint32_t p, uint32_t *t, void *b, uint32_t n, uint32_t *need) { err(13); return 0; }
+/* the benchmark ships no Bink video library: opening a movie fails, so the movie is skipped */
+W64(bink2w64, BinkOpen, void *, const char *n, uint32_t f) { return 0; }
+W64(bink2w64, BinkOpenDirectSound, void *, void *p) { return 0; }
+W64(bink2w64, BinkSetSoundSystem, int, void *o, void *p) { return 0; }
+
+/* ---- Final Fantasy XIV benchmark, second batch */
+K(SetThreadIdealProcessor, uint32_t, void *t, uint32_t p) { return 0; }   /* a scheduling hint; macOS places threads itself */
+static uint16_t *aw(const char *s, uint16_t *o, int n) { if (!s) return 0; int i = 0; for (; s[i] && i < n - 1; i++) o[i] = (uint8_t)s[i]; o[i] = 0; return o; }
+K(GetDiskFreeSpaceExA, int, const char *p, uint64_t *a, uint64_t *t, uint64_t *f) { uint16_t w[1024]; H int (*g)(const uint16_t *, uint64_t *, uint64_t *, uint64_t *) = w64_native_fn("KERNEL32.dll", "GetDiskFreeSpaceExW"); return g(aw(p, w, 1024), a, t, f); }
+K(K32GetModuleFileNameExA, uint32_t, void *p, void *m, char *o, uint32_t n) { uint16_t w[1024]; H uint32_t (*g)(void *, void *, uint16_t *, uint32_t) = w64_native_fn("KERNEL32.dll", "K32GetModuleFileNameExW"); uint32_t k = g(p, m, w, 1024), i = 0; for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; if (n) o[i] = 0; return i; }
+/* DEVMODEA = DEVMODEW with 32-byte instead of 64-byte name fields: 220 -> 156 bytes */
+W64(USER32, EnumDisplaySettingsA, int, const char *d, uint32_t i, uint8_t *m) { uint16_t dn[64]; uint8_t w[220] = {0}; *(uint16_t *)(w + 68) = 220; H int (*g)(const uint16_t *, uint32_t, uint8_t *) = w64_native_fn("USER32.dll", "EnumDisplaySettingsW"); if (!g(aw(d, dn, 64), i, w)) return 0;
+    for (int k = 0; k < 32; k++) m[k] = (uint8_t)((uint16_t *)w)[k]; memcpy(m + 32, w + 64, 38); for (int k = 0; k < 32; k++) m[70 + k] = (uint8_t)((uint16_t *)(w + 102))[k]; memcpy(m + 102, w + 166, 54); *(uint16_t *)(m + 36) = 156; return 1; }
+W64(USER32, GetKeyNameTextA, int, int32_t l, char *o, int n) { uint16_t w[256]; H int (*g)(int32_t, uint16_t *, int) = w64_native_fn("USER32.dll", "GetKeyNameTextW"); int k = g(l, w, 256), i = 0; for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; if (n > 0) o[i] = 0; return i; }
+W64(USER32, GetPriorityClipboardFormat, int, uint32_t *f, int n) { return 0; }   /* the clipboard holds none of them */
+W64(GDI32, ExtEscape, int, void *d, int e, int ni, const void *in, int no, void *out) { return 0; }   /* escape not implemented by this device */
+W64(ADVAPI32, RegCreateKeyExA, int32_t, void *k, const char *s, uint32_t r, char *c, uint32_t o, uint32_t sam, void *sa, void **out, uint32_t *d) { if (out) *out = 0; return 5; }
+W64(ADVAPI32, BuildExplicitAccessWithNameA, void, uint8_t *e, char *n, uint32_t p, uint32_t m, uint32_t i) { if (e) memset(e, 0, 48); }
+W64(ADVAPI32, SetEntriesInAclA, uint32_t, uint32_t c, void *l, void *o, void **n) { if (n) *n = 0; return 50; }
+W64(ole32, CoFreeUnusedLibraries, void, void) {}
+W64(bink2w64, BinkNextFrame, void, void *b) {} W64(bink2w64, BinkClose, void, void *b) {} W64(bink2w64, BinkPause, int, void *b, int p) { return 0; }
+W64(bink2w64, BinkCopyToBuffer, int, void *b, void *d, int p, uint32_t h, uint32_t x, uint32_t y, uint32_t f) { return 0; }
+W64(bink2w64, BinkGoto, void, void *b, uint32_t f, int32_t g) {} W64(bink2w64, BinkSetVolume, void, void *b, uint32_t t, int32_t v) {}
+W64(bink2w64, BinkStartAsyncThread, int, int t, void *p) { return 0; } W64(bink2w64, BinkDoFrameAsync, int, void *b, uint32_t a, uint32_t c) { return 0; }
+W64(bink2w64, BinkDoFrameAsyncWait, int, void *b, int32_t u) { return 1; } W64(bink2w64, BinkRequestStopAsyncThread, int, int t) { return 1; }
+W64(bink2w64, BinkWaitStopAsyncThread, int, int t) { return 1; } W64(bink2w64, BinkSetSoundTrack, void, uint32_t n, uint32_t *t) {}
+
+/* ---- Final Fantasy XIV benchmark, third batch */
+W64(IMM32, ImmSetConversionStatus, int, void *c, uint32_t a, uint32_t b) { return 1; }
+W64(IMM32, ImmSetOpenStatus, int, void *c, int o) { return 1; }
+W64(IMM32, ImmDisableTextFrameService, int, uint32_t t) { return 1; }
+/* I/O here completes before the call returns: the OVERLAPPED holds status (Internal) and bytes (InternalHigh) */
+K(GetOverlappedResult, int, void *h, uint64_t *o, uint32_t *n, int w) { if (!o) { err(87); return 0; } if (n) *n = (uint32_t)o[1]; if (o[0] == 0x103) { err(996); return 0; } if (o[0]) { err((uint32_t)o[0]); return 0; } return 1; }
+K(GetOverlappedResultEx, int, void *h, uint64_t *o, uint32_t *n, uint32_t t, int a) { return w_KERNEL32_GetOverlappedResult(h, o, n, t != 0); }
+K(CreateProcessA, int, const char *a, char *c, void *pa, void *ta, int i, uint32_t f, void *e, const char *d, void *si, void *pi) { err(2); return 0; }   /* no Windows programs are started from here */
+K(DebugActiveProcess, int, uint32_t p) { err(5); return 0; }
+K(GetSystemDefaultLCID, uint32_t, void) { return 0x409; }
+W64(USER32, ToAscii, int, uint32_t vk, uint32_t sc, const uint8_t *ks, uint16_t *o, uint32_t f) { uint16_t w[4] = {0}; H int (*g)(uint32_t, uint32_t, const uint8_t *, uint16_t *, int, uint32_t) = w64_native_fn("USER32.dll", "ToUnicode");
+    int n = g ? g(vk, sc, ks, w, 4, f) : 0; if (n <= 0) return n; uint8_t *b = (uint8_t *)o; int k = 0; for (int i = 0; i < n && i < 2; i++) b[k++] = w[i] < 256 ? (uint8_t)w[i] : '?'; return k; }
+W64(USER32, SetClipboardViewer, void *, void *w) { return 0; }   /* no previous viewer in the chain */
+W64(USER32, ChangeClipboardChain, int, void *a, void *b) { return 1; }
+/* HID game devices: none are listed by SetupDi, so these are only asked about handles that do not exist */
+W64(HID, HidD_GetHidGuid, void, uint32_t *g) { g[0] = 0x4D1E55B2; g[1] = 0x11CFF16F; g[2] = 0x1100CB88; g[3] = 0x30000011; }
+W64(HID, HidD_GetAttributes, int, void *h, void *a) { err(6); return 0; }
+W64(HID, HidD_GetPreparsedData, int, void *h, void **p) { if (p) *p = 0; err(6); return 0; }
+W64(HID, HidD_FreePreparsedData, int, void *p) { return 1; }
+W64(HID, HidD_GetSerialNumberString, int, void *h, void *b, uint32_t n) { err(6); return 0; }
+W64(HID, HidD_GetManufacturerString, int, void *h, void *b, uint32_t n) { err(6); return 0; }
+W64(HID, HidD_GetProductString, int, void *h, void *b, uint32_t n) { err(6); return 0; }
+W64(HID, HidP_GetCaps, uint32_t, void *p, void *c) { return 0xC0110001u; }   /* HIDP_STATUS_INVALID_PREPARSED_DATA */
+W64(HID, HidP_GetValueCaps, uint32_t, int t, void *c, uint16_t *n, void *p) { if (n) *n = 0; return 0xC0110001u; }

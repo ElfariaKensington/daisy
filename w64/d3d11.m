@@ -35,7 +35,7 @@ void *w64_native_fn(const char *dll, const char *name);
 static void *method(const char *iface, const char *m) {
     char b[64]; snprintf(b, 64, "%s", iface);
     for (;;) { char d[72]; snprintf(d, 72, "%s.dll", b); void *f = w64_native_fn(d, m); if (f) return f; size_t n = strlen(b); if (b[n - 1] < '1' || b[n - 1] > '9' || n < 6) break; if (b[n - 1] > '1') b[n - 1]--; else if (!strncmp(b + n - 2, "11", 2) && n < 7) break; else b[n - 1] = 0; }
-    char d[72]; snprintf(d, 72, "%s.dll", iface); return w64_proc_or_missing(d, m); }
+    char d[72]; snprintf(d, 72, "%s.dll", iface); if (getenv("W64_MISSING")) fprintf(stderr, "d3d11: no code for %s::%s\n", iface, m); return w64_proc_or_missing(d, m); }
 static void **vtfor(const char *iface) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static struct { const char *n; void **v; } cache[128]; pthread_mutex_lock(&mu);
     int i = 0; for (; cache[i].n; i++) if (!strcmp(cache[i].n, iface)) { void **v = cache[i].v; pthread_mutex_unlock(&mu); return v; }
@@ -86,7 +86,7 @@ static fmtinfo fi(uint32_t f, int depth) {
     F(1, RGBA32Float, 16, 1) F(2, RGBA32Float, 16, 1) F(3, RGBA32Uint, 16, 1) F(4, RGBA32Sint, 16, 1) F(9, RGBA16Float, 8, 1) F(10, RGBA16Float, 8, 1) F(11, RGBA16Unorm, 8, 1) F(12, RGBA16Uint, 8, 1) F(13, RGBA16Snorm, 8, 1) F(14, RGBA16Sint, 8, 1)
     F(15, RG32Float, 8, 1) F(16, RG32Float, 8, 1) F(17, RG32Uint, 8, 1) F(18, RG32Sint, 8, 1) F(20, Depth32Float_Stencil8, 8, 1) F(23, RGB10A2Unorm, 4, 1) F(24, RGB10A2Unorm, 4, 1) F(25, RGB10A2Uint, 4, 1) F(26, RG11B10Float, 4, 1)
     F(27, RGBA8Unorm, 4, 1) F(28, RGBA8Unorm, 4, 1) F(29, RGBA8Unorm_sRGB, 4, 1) F(30, RGBA8Uint, 4, 1) F(31, RGBA8Snorm, 4, 1) F(32, RGBA8Sint, 4, 1) F(33, RG16Float, 4, 1) F(34, RG16Float, 4, 1) F(35, RG16Unorm, 4, 1) F(36, RG16Uint, 4, 1) F(37, RG16Snorm, 4, 1) F(38, RG16Sint, 4, 1)
-    F(39, R32Float, 4, 1) F(40, Depth32Float, 4, 1) F(41, R32Float, 4, 1) F(42, R32Uint, 4, 1) F(43, R32Sint, 4, 1) F(45, Depth32Float_Stencil8, 8, 1) F(48, RG8Unorm, 2, 1) F(49, RG8Unorm, 2, 1) F(50, RG8Uint, 2, 1) F(51, RG8Snorm, 2, 1) F(52, RG8Sint, 2, 1)
+    F(39, R32Float, 4, 1) F(40, Depth32Float, 4, 1) F(41, R32Float, 4, 1) F(42, R32Uint, 4, 1) F(43, R32Sint, 4, 1) F(45, Depth32Float_Stencil8, 8, 1) F(19, Depth32Float_Stencil8, 8, 1) F(21, Depth32Float_Stencil8, 8, 1) F(22, Depth32Float_Stencil8, 8, 1) F(44, Depth32Float_Stencil8, 8, 1) F(46, Depth32Float_Stencil8, 8, 1) F(47, Depth32Float_Stencil8, 8, 1) F(48, RG8Unorm, 2, 1) F(49, RG8Unorm, 2, 1) F(50, RG8Uint, 2, 1) F(51, RG8Snorm, 2, 1) F(52, RG8Sint, 2, 1)
     F(53, R16Float, 2, 1) F(54, R16Float, 2, 1) F(55, Depth16Unorm, 2, 1) F(56, R16Unorm, 2, 1) F(57, R16Uint, 2, 1) F(58, R16Snorm, 2, 1) F(59, R16Sint, 2, 1) F(60, R8Unorm, 1, 1) F(61, R8Unorm, 1, 1) F(62, R8Uint, 1, 1) F(63, R8Snorm, 1, 1) F(64, R8Sint, 1, 1) F(65, A8Unorm, 1, 1) F(67, RGB9E5Float, 4, 1)
     F(70, BC1_RGBA, 8, 4) F(71, BC1_RGBA, 8, 4) F(72, BC1_RGBA_sRGB, 8, 4) F(73, BC2_RGBA, 16, 4) F(74, BC2_RGBA, 16, 4) F(75, BC2_RGBA_sRGB, 16, 4) F(76, BC3_RGBA, 16, 4) F(77, BC3_RGBA, 16, 4) F(78, BC3_RGBA_sRGB, 16, 4) F(79, BC4_RUnorm, 8, 4) F(80, BC4_RUnorm, 8, 4) F(81, BC4_RSnorm, 8, 4)
     F(82, BC5_RGUnorm, 16, 4) F(83, BC5_RGUnorm, 16, 4) F(84, BC5_RGSnorm, 16, 4) F(87, BGRA8Unorm, 4, 1) F(88, BGRA8Unorm, 4, 1) F(90, BGRA8Unorm, 4, 1) F(91, BGRA8Unorm_sRGB, 4, 1) F(92, BGRA8Unorm, 4, 1) F(93, BGRA8Unorm_sRGB, 4, 1) F(94, BC6H_RGBUfloat, 16, 4) F(95, BC6H_RGBUfloat, 16, 4) F(96, BC6H_RGBFloat, 16, 4) F(97, BC7_RGBAUnorm, 16, 4) F(98, BC7_RGBAUnorm, 16, 4) F(99, BC7_RGBAUnorm_sRGB, 16, 4)
@@ -106,12 +106,37 @@ static uint32_t mkbuffer(const uint32_t *d, void **init, obj **out) {
     o->buf = [g_dev newBufferWithLength:(d[0] + 255) & ~255u options:MTLResourceStorageModeShared]; if (init && init[0]) memcpy(o->buf.contents, init[0], d[0]);
     *out = o; return 0; }
 M(ID3D11Device, CreateBuffer, uint32_t, obj *t, const uint32_t *d, void **init, obj **out) { return mkbuffer(d, init, out); }
+/* D3D11 creates resources from any thread. A texture's initial data is written through its own command buffer, committed
+   at once: the queue runs it before any later frame, and the context's encoder (another thread's) is never touched.
+   Sharing it made a loader thread end the render thread's pass and encode into the same buffer: random driver crashes. */
+static __thread int t_creating;
 static void upload(obj *o, uint32_t sub, const uint8_t *p, uint32_t rowp, uint32_t slp, const uint32_t *box) {
     uint32_t m = sub % o->mips, a = sub / o->mips; fmtinfo f = fi(o->fmt, o->bind & 0x40); uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0, z = box ? box[2] : 0, w = box ? box[3] - x : mipd(o->w, m), h = box ? box[4] - y : mipd(o->h, m), d = box ? box[5] - z : o->dim == 3 ? mipd(o->d, m) : 1;
     uint32_t row = (w + f.blk - 1) / f.blk * f.bpp, rows = (h + f.blk - 1) / f.blk; id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)row * rows * d options:MTLResourceStorageModeShared];
-    for (uint32_t k = 0; k < d; k++) for (uint32_t r = 0; r < rows; r++) memcpy((uint8_t *)b.contents + (NSUInteger)(k * rows + r) * row, p + (size_t)k * slp + (size_t)r * rowp, row);
-    id<MTLBlitCommandEncoder> e = blit(); MTLBlitOption op = o->bind & 0x40 && f.aspect == 3 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:(NSUInteger)row * rows sourceSize:MTLSizeMake(w, h, d) toTexture:o->tex destinationSlice:a destinationLevel:m destinationOrigin:MTLOriginMake(x, y, z) options:op]; [e endEncoding]; [b release]; }
+    if (!b || !o->tex) { fprintf(stderr, "d3d11: upload skipped: format %u %ux%ux%u, bytes %u, texture %s\n", o->fmt, w, h, d, row * rows * d, o->tex ? "ok" : "MISSING"); [b release]; return; }
+    if (o->tex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) for (uint32_t k = 0; k < d; k++) for (uint32_t r = 0; r < rows; r++) memcpy((uint8_t *)b.contents + (NSUInteger)(k * rows + r) * row, p + (size_t)k * slp + (size_t)r * rowp, row);
+    if (o->tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+        /* depth+stencil storage takes only a depth plane of floats (Metal refuses a plain copy; the driver crashed on one).
+           D24S8 data (formats 44-47) is 4 bytes a texel: 24-bit depth scaled to float. 32-bit depth formats (19-22) carry
+           the float in the first 4 of 8 bytes. Stencil initial data is dropped. */
+        int d24 = o->fmt >= 44 && o->fmt <= 47; uint32_t sb = d24 ? 4 : 8; [b release]; b = [g_dev newBufferWithLength:(NSUInteger)w * h * d * 4 options:MTLResourceStorageModeShared]; float *df = b.contents;
+        for (uint32_t k = 0; k < d; k++) for (uint32_t r = 0; r < h; r++) for (uint32_t c = 0; c < w; c++) { const uint8_t *q = p + (size_t)k * slp + (size_t)r * rowp + (size_t)c * sb;
+            df[((size_t)k * h + r) * w + c] = d24 ? (float)(*(const uint32_t *)q & 0xffffff) / 16777215.0f : *(const float *)q; }
+        row = w * 4; rows = h;
+        /* NVK writes a depth image from a buffer by drawing, and that draw crashes inside a blit pass. Starting depth is
+           almost always one value everywhere: set it with a clear instead (what a Windows driver does too). */
+        size_t nf = (size_t)w * h * d, i = 1; while (i < nf && df[i] == df[0]) i++;
+        if (i == nf && !box) { float v = df[0]; [b release]; id<MTLCommandBuffer> uc = t_creating ? [g_q commandBuffer] : nil; if (!uc) end_enc();
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.depthAttachment.texture = o->tex; rp.depthAttachment.level = m; rp.depthAttachment.slice = a;
+            rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = v; rp.depthAttachment.storeAction = MTLStoreActionStore;
+            rp.stencilAttachment.texture = o->tex; rp.stencilAttachment.level = m; rp.stencilAttachment.slice = a; rp.stencilAttachment.loadAction = MTLLoadActionClear; rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> re = [(uc ? uc : cb()) renderCommandEncoderWithDescriptor:rp]; [re endEncoding]; if (uc) [uc commit]; return; }
+        static int said; if (!said++) fprintf(stderr, "d3d11: depth initial data that is not one value is not uploaded (format %u)\n", o->fmt);
+        [b release]; return;
+    }
+    static int ul = -1; if (ul < 0) ul = getenv("W64_UPLOADLOG") != 0; if (ul) fprintf(stderr, "d3d11: upload fmt %u -> mtl %lu, %ux%ux%u level %u slice %u, row %u; texture %lux%lu, %lu levels, %lu slices\n", o->fmt, (unsigned long)o->tex.pixelFormat, w, h, d, m, a, row, (unsigned long)o->tex.width, (unsigned long)o->tex.height, (unsigned long)o->tex.mipmapLevelCount, (unsigned long)o->tex.arrayLength);
+    id<MTLCommandBuffer> uc = t_creating ? [g_q commandBuffer] : nil; id<MTLBlitCommandEncoder> e = uc ? [uc blitCommandEncoder] : blit(); MTLBlitOption op = o->tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:(NSUInteger)row * rows sourceSize:MTLSizeMake(w, h, d) toTexture:o->tex destinationSlice:a destinationLevel:m destinationOrigin:MTLOriginMake(x, y, z) options:op]; [e endEncoding]; if (uc) [uc commit]; [b release]; }
 static uint32_t mktex(int dim, uint32_t w, uint32_t h, uint32_t dep, uint32_t mips, uint32_t arr, uint32_t fmt, uint32_t samp, uint32_t usage, uint32_t bind, uint32_t cpu, uint32_t misc, uint64_t *init, obj **out) {
     fmtinfo f = fi(fmt, bind & 0x40); if (f.pf == MTLPixelFormatInvalid) { fprintf(stderr, "d3d11: texture format %u not handled\n", fmt); return E_INVALIDARG; }
     uint32_t mx = w > h ? w : h; if (dim == 3 && dep > mx) mx = dep; uint32_t full = 32 - __builtin_clz(mx); if (!mips) mips = full; if (!out) return 1;
@@ -123,7 +148,7 @@ static uint32_t mktex(int dim, uint32_t w, uint32_t h, uint32_t dep, uint32_t mi
     if (misc & 1 && f.blk == 1) t.usage |= MTLTextureUsageRenderTarget;
     if (dim == 3) { t.textureType = MTLTextureType3D; t.depth = dep; } else if (misc & 4) { t.textureType = arr > 6 ? MTLTextureTypeCubeArray : MTLTextureTypeCube; t.arrayLength = arr > 6 ? arr / 6 : 1; } else if (samp > 1) { t.textureType = arr > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample; t.sampleCount = samp; t.arrayLength = arr; } else if (arr > 1) { t.textureType = MTLTextureType2DArray; t.arrayLength = arr; } else t.textureType = MTLTextureType2D;
     o->tex = [g_dev newTextureWithDescriptor:t]; [t release]; if (!o->tex) return E_FAIL;
-    if (init) for (uint32_t s = 0; s < arr * mips; s++) if (init[2*s]) upload(o, s, (void *)init[2*s], (uint32_t)init[2*s+1], init[2*s+1] >> 32, 0);
+    if (init) { t_creating = 1; for (uint32_t s = 0; s < arr * mips; s++) if (init[2*s]) upload(o, s, (void *)init[2*s], (uint32_t)init[2*s+1], init[2*s+1] >> 32, 0); t_creating = 0; }
     *out = o; return 0; }
 M(ID3D11Device, CreateTexture2D, uint32_t, obj *t, const uint32_t *d, uint64_t *i, obj **o) { return mktex(2, d[0], d[1], 1, d[2], d[3], d[4], d[5], d[7], d[8], d[9], d[10], i, o); }
 M(ID3D11Device, CreateTexture1D, uint32_t, obj *t, const uint32_t *d, uint64_t *i, obj **o) { return mktex(1, d[0], 1, 1, d[1], d[2], d[3], 1, d[4], d[5], d[6], d[7], i, o); }
@@ -188,6 +213,11 @@ M(ID3D11Device, CreateSamplerState, uint32_t, obj *t, const uint32_t *d, obj **o
     static const MTLSamplerAddressMode a[] = {0, MTLSamplerAddressModeRepeat, MTLSamplerAddressModeMirrorRepeat, MTLSamplerAddressModeClampToEdge, MTLSamplerAddressModeClampToBorderColor, MTLSamplerAddressModeMirrorClampToEdge}; s.sAddressMode = a[d[1] & 7]; s.tAddressMode = a[d[2] & 7]; s.rAddressMode = a[d[3] & 7];
     if (d[0] & 0x80) s.compareFunction = cmpf(d[6]); s.borderColor = f[10] > .5f ? (f[7] > .5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack) : MTLSamplerBorderColorTransparentBlack; s.lodMinClamp = f[11] > 0 ? f[11] : 0; s.lodMaxClamp = f[12] > s.lodMinClamp ? f[12] : s.lodMinClamp; (*out)->ss = [g_dev newSamplerStateWithDescriptor:s]; return 0; }
 M(ID3D11Device, CreateQuery, uint32_t, obj *t, const uint32_t *d, obj **o) { if (!o) return 1; *o = mk(K_QUERY, "ID3D11Query", "ID3D11DeviceChild ID3D11Asynchronous"); (*o)->qtype = d[0]; return 0; }
+/* query results by type (D3D11_QUERY): event 4, occlusion 8, timestamp 8, disjoint 16, pipeline statistics 88, predicates 4, stream-out statistics 16 */
+M(ID3D11Query, GetDataSize, uint32_t, obj *q) { uint32_t t = q->qtype; return t == 0 || t == 5 || t == 7 || (t >= 9 && t % 2) ? 4 : t == 1 || t == 2 ? 8 : t == 4 ? 88 : 16; }
+M(ID3D11Query, GetDesc, void, obj *q, uint32_t *d) { d[0] = q->qtype; d[1] = 0; }
+/* D3D11_DEPTH_STENCIL_VIEW_DESC: format, dimension (2D = 3, 2D array = 4, 2DMS = 5), flags, then mip / first slice / count */
+M(ID3D11DepthStencilView, GetDesc, void, obj *v, uint32_t *d) { memset(d, 0, 24); d[0] = v->vfmt; int arr = v->vcount > 1; d[1] = arr ? 4 : 3; d[3] = v->vmip; if (arr) { d[4] = v->vslice; d[5] = v->vcount; } }
 M(ID3D11Device, CreatePredicate, uint32_t, obj *t, const uint32_t *d, obj **o) { if (!o) return 1; *o = mk(K_QUERY, "ID3D11Predicate", "ID3D11DeviceChild ID3D11Asynchronous ID3D11Query"); (*o)->qtype = d[0]; return 0; }
 M(ID3D11Device, CheckFormatSupport, uint32_t, obj *t, uint32_t f, uint32_t *o) { fmtinfo q = fi(f, 0); int vx = vf(f) != MTLVertexFormatInvalid; if (q.pf == MTLPixelFormatInvalid && !vx) { *o = 0; return E_FAIL; } int dep = f == 20 || f == 40 || f == 45 || f == 55; *o = (vx ? 2 : 0) | (q.pf ? 0x70 | 0x100 | 0x200 | 0x400 | 0x800 : 0) | (dep ? 0x10000 : q.blk == 1 && q.pf ? 0x4000 | 0x8000 | 0x200000 | 0x400000 | 0x1000 : 0) | (f == 57 || f == 42 ? 4 : 0) | 0x800000; return 0; }
 M(ID3D11Device, CheckMultisampleQualityLevels, uint32_t, obj *t, uint32_t f, uint32_t n, uint32_t *o) { *o = n && [g_dev supportsTextureSampleCount:n] && fi(f, 0).pf ? 1 : 0; return 0; }
@@ -212,7 +242,12 @@ W64ADDR(ID3D11Device, GetPrivateData, c_getpriv) W64ADDR(ID3D11Device, SetPrivat
 #define X(n, ret, ...) M(ID3D11DeviceContext, n, ret, obj *self, __VA_ARGS__)
 #define STAGE(P, S) \
  X(P##SetShader, void, obj *s, void *ci, uint32_t n) { C.s[S].sh = s; } \
- X(P##SetConstantBuffers, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 14; i++) C.s[S].cb[f + i] = b ? b[i] : 0; } \
+ X(P##SetConstantBuffers, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = 0; } } \
+ X(P##SetConstantBuffers1, void, uint32_t f, uint32_t n, obj *const *b, const uint32_t *fc, const uint32_t *nc) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = fc ? fc[i] : 0; } } \
+ X(P##GetConstantBuffers, void, uint32_t f, uint32_t n, obj **b) { for (uint32_t i = 0; i < n; i++) { b[i] = f + i < 14 ? C.s[S].cb[f + i] : 0; if (b[i]) c_addref(b[i]); } } \
+ X(P##GetConstantBuffers1, void, uint32_t f, uint32_t n, obj **b, uint32_t *fc, uint32_t *nc) { for (uint32_t i = 0; i < n; i++) { obj *o = f + i < 14 ? C.s[S].cb[f + i] : 0; if (b) { b[i] = o; if (o) c_addref(o); } if (fc) fc[i] = o ? C.s[S].cbo[f + i] : 0; if (nc) nc[i] = o ? 4096 : 0; } } \
+ X(P##GetShaderResources, void, uint32_t f, uint32_t n, obj **b) { for (uint32_t i = 0; i < n; i++) { b[i] = f + i < 128 ? C.s[S].srv[f + i] : 0; if (b[i]) c_addref(b[i]); } } \
+ X(P##GetSamplers, void, uint32_t f, uint32_t n, obj **b) { for (uint32_t i = 0; i < n; i++) { b[i] = f + i < 16 ? C.s[S].samp[f + i] : 0; if (b[i]) c_addref(b[i]); } } \
  X(P##SetShaderResources, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 128; i++) C.s[S].srv[f + i] = b ? b[i] : 0; } \
  X(P##SetSamplers, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 16; i++) C.s[S].samp[f + i] = b ? b[i] : 0; } \
  X(P##GetShader, void, obj **s, void *ci, uint32_t *n) { *s = C.s[S].sh; if (*s) c_addref(*s); if (n) *n = 0; }
@@ -226,6 +261,18 @@ X(IASetInputLayout, void, obj *l) { C.il = l; }
 X(IASetVertexBuffers, void, uint32_t f, uint32_t n, obj *const *b, const uint32_t *s, const uint32_t *o) { for (uint32_t i = 0; i < n && f + i < 16; i++) { C.vb[f + i] = b ? b[i] : 0; C.vbs[f + i] = s ? s[i] : 0; C.vbo[f + i] = o ? o[i] : 0; } }
 X(IASetIndexBuffer, void, obj *b, uint32_t f, uint32_t o) { C.ib = b; C.ibf = f; C.ibo = o; }
 X(IASetPrimitiveTopology, void, uint32_t t) { C.topo = t; }
+/* getters hand back what was set, each with a reference the caller releases (COM rule) */
+#define REF(o) ((o) ? (c_addref(o), (o)) : 0)
+X(IAGetPrimitiveTopology, void, uint32_t *t) { *t = C.topo; }
+X(IAGetInputLayout, void, obj **l) { *l = REF(C.il); }
+X(IAGetVertexBuffers, void, uint32_t f, uint32_t n, obj **b, uint32_t *s, uint32_t *o) { for (uint32_t i = 0; i < n; i++) { int k = f + i < 16; if (b) b[i] = k ? REF(C.vb[f + i]) : 0; if (s) s[i] = k ? C.vbs[f + i] : 0; if (o) o[i] = k ? C.vbo[f + i] : 0; } }
+X(IAGetIndexBuffer, void, obj **b, uint32_t *f, uint32_t *o) { if (b) *b = REF(C.ib); if (f) *f = C.ibf; if (o) *o = C.ibo; }
+X(RSGetState, void, obj **s) { *s = REF(C.rs); }
+X(RSGetScissorRects, void, uint32_t *n, int32_t *v) { if (v) { uint32_t k = *n < C.nsc ? *n : C.nsc; memcpy(v, C.sc, k * 16); if (*n > k) memset(v + 4 * k, 0, (*n - k) * 16); } else *n = C.nsc; }
+X(OMGetBlendState, void, obj **b, float *f, uint32_t *m) { if (b) *b = REF(C.blend); if (f) memcpy(f, C.bf, 16); if (m) *m = C.smask; }
+X(OMGetDepthStencilState, void, obj **d, uint32_t *r) { if (d) *d = REF(C.ds); if (r) *r = C.sref; }
+X(OMGetRenderTargetsAndUnorderedAccessViews, void, uint32_t n, obj **r, obj **d, uint32_t us, uint32_t un, obj **u) { for (uint32_t i = 0; r && i < n; i++) r[i] = i < 8 ? REF(C.rtv[i]) : 0; if (d) *d = REF(C.dsv); for (uint32_t i = 0; u && i < un; i++) u[i] = us + i < 8 ? REF(C.ouav[us + i]) : 0; }
+X(CSGetUnorderedAccessViews, void, uint32_t f, uint32_t n, obj **u) { for (uint32_t i = 0; i < n; i++) u[i] = f + i < 8 ? REF(C.uav[f + i]) : 0; }
 X(RSSetState, void, obj *s) { C.rs = s; }
 X(RSSetViewports, void, uint32_t n, const float *v) { C.nvp = n > 16 ? 16 : n; if (v) memcpy(C.vp, v, C.nvp * 24); }
 X(RSSetScissorRects, void, uint32_t n, const int32_t *v) { C.nsc = n > 16 ? 16 : n; if (v) memcpy(C.sc, v, C.nsc * 16); }
@@ -268,7 +315,7 @@ static void bindstage(int s, id enc) {
     stage *g = &C.s[s]; if (!g->sh) return; NSDictionary *b = g->sh->bi; uint32_t lens[31] = {0};
 #define SB(bf, of, ix) do { if (s == VS) [enc setVertexBuffer:bf offset:of atIndex:ix]; else if (s == PS) [enc setFragmentBuffer:bf offset:of atIndex:ix]; else [enc setBuffer:bf offset:of atIndex:ix]; } while (0)
 #define STX(t, ix) do { if (s == VS) [enc setVertexTexture:t atIndex:ix]; else if (s == PS) [enc setFragmentTexture:t atIndex:ix]; else [enc setTexture:t atIndex:ix]; } while (0)
-    for (NSArray *a in b[@"cb"]) { obj *o = g->cb[[a[0] intValue]]; static id<MTLBuffer> zero; if (!zero) zero = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; SB(o ? o->buf : zero, 0, [a[1] intValue]); }
+    for (NSArray *a in b[@"cb"]) { obj *o = g->cb[[a[0] intValue]]; static id<MTLBuffer> zero; if (!zero) zero = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; SB(o ? o->buf : zero, o ? (NSUInteger)g->cbo[[a[0] intValue]] * 16 : 0, [a[1] intValue]); }   /* SetConstantBuffers1 offsets count 16-byte constants */
     for (NSArray *a in b[@"srv"]) { obj *o = g->srv[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
     for (NSArray *a in b[@"uav"]) { obj *o = (s == CS ? C.uav : C.ouav)[[a[0] intValue]]; int ix = [a[1] intValue]; if ([a[2] isEqual:@"tex"]) STX(o ? o->tex : nil, ix); else if (o) { uint32_t st = [a[3] intValue]; SB(o->res->buf, (NSUInteger)o->first * (st ? st : 4), ix); lens[ix] = o->num * (st ? st : 4); } }
     for (NSArray *a in b[@"samp"]) { obj *o = g->samp[[a[0] intValue]]; id<MTLSamplerState> ss = o ? o->ss : g_defsamp; int ix = [a[1] intValue]; if (s == VS) [enc setVertexSamplerState:ss atIndex:ix]; else if (s == PS) [enc setFragmentSamplerState:ss atIndex:ix]; else [enc setSamplerState:ss atIndex:ix]; }
@@ -324,7 +371,9 @@ static void copysub(obj *d, uint32_t ds, uint32_t x, uint32_t y, uint32_t z, obj
     else for (uint32_t r = 0; r < rows; r++) [e copyFromBuffer:s->stg sourceOffset:s->stgoff[ss] + r * s->stgpitch[sm] toBuffer:d->stg destinationOffset:d->stgoff[ds] + r * d->stgpitch[dm] size:(sz.width + f.blk - 1) / f.blk * f.bpp];
     [e endEncoding]; }
 static void wrote(obj *d) { if (d->usage != 3) return; id<MTLCommandBuffer> c = [cb() retain]; [d->wcb release]; d->wcb = c; }
+X(UpdateSubresource1, void, obj *r, uint32_t sub, const uint32_t *box, const void *p, uint32_t rp, uint32_t dp, uint32_t fl) { w_ID3D11DeviceContext_UpdateSubresource(self, r, sub, box, p, rp, dp); }   /* NO_OVERWRITE / DISCARD only allow skipping work */
 X(CopySubresourceRegion, void, obj *d, uint32_t ds, uint32_t x, uint32_t y, uint32_t z, obj *s, uint32_t ss, const uint32_t *box) { copysub(d, ds, x, y, z, s, ss, box); wrote(d); }
+X(CopySubresourceRegion1, void, obj *d, uint32_t ds, uint32_t x, uint32_t y, uint32_t z, obj *s, uint32_t ss, const uint32_t *box, uint32_t fl) { copysub(d, ds, x, y, z, s, ss, box); wrote(d); }   /* the copy flags only allow a driver to skip work */
 X(CopyResource, void, obj *d, obj *s) { uint32_t n = d->kind == K_BUF ? 1 : d->mips * d->arr; for (uint32_t i = 0; i < n; i++) copysub(d, i, 0, 0, 0, s, i, 0); wrote(d); }
 X(GenerateMips, void, obj *v) { if (v->tex && v->tex.mipmapLevelCount > 1) { id<MTLBlitCommandEncoder> e = blit(); [e generateMipmapsForTexture:v->tex]; [e endEncoding]; } }
 X(ResolveSubresource, void, obj *d, uint32_t ds, obj *s, uint32_t ss, uint32_t f) { end_enc(); MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; p.colorAttachments[0].texture = s->tex; p.colorAttachments[0].slice = ss; p.colorAttachments[0].loadAction = MTLLoadActionLoad; p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; p.colorAttachments[0].resolveTexture = d->tex; p.colorAttachments[0].resolveLevel = ds % d->mips; p.colorAttachments[0].resolveSlice = ds / d->mips; [[cb() renderCommandEncoderWithDescriptor:p] endEncoding]; }

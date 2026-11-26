@@ -69,7 +69,7 @@ K(QueryPerformanceCounter, int, int64_t *v) { *v = clock_gettime_nsec_np(CLOCK_U
 K(QueryPerformanceFrequency, int, int64_t *v) { *v = 10000000; return 1; }
 K(GetTickCount, uint32_t, void) { return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); }
 K(GetTickCount64, uint64_t, void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
-K(TerminateProcess, int, void *p, uint32_t c) { fflush(0); _exit(c); }
+K(TerminateProcess, int, void *p, uint32_t c) { fprintf(stderr, "w64: TerminateProcess(%u) from %p\n", c, __builtin_return_address(0)); fflush(0); _exit(c); }
 /* lock-free list: one lock is enough for correctness */
 static pthread_mutex_t g_sl = PTHREAD_MUTEX_INITIALIZER;
 K(InterlockedPushEntrySList, void *, void **h, void **e) { pthread_mutex_lock(&g_sl); void *o = h[1]; *e = o; h[1] = e; pthread_mutex_unlock(&g_sl); return o; }
@@ -275,7 +275,7 @@ K(GetCommandLineW, const uint16_t *, void) { w64_cmdline(); return g_cmdw; }
 K(GetStartupInfoA, void, uint8_t *o) { memset(o, 0, 104); o[0] = 104; }
 K(GetStartupInfoW, void, uint8_t *o) { memset(o, 0, 104); o[0] = 104; }
 K(GetNativeSystemInfo, void, uint32_t *s) { w_KERNEL32_GetSystemInfo(s); }
-K(ExitProcess, void, uint32_t c) { exit(c); }
+K(ExitProcess, void, uint32_t c) { fprintf(stderr, "w64: ExitProcess(%u) from %p\n", c, __builtin_return_address(0)); exit(c); }   /* a quiet exit names its caller */
 K(IsDebuggerPresent, int, void) { return 0; }
 K(SetErrorMode, uint32_t, uint32_t m) { return 0; }
 K(MulDiv, int, int a, int b, int c) { if (!c) return -1; int64_t p = (int64_t)a * b; return (int)((p + (p < 0 ? -1 : 1) * (c < 0 ? -c : c) / 2) / c); }
@@ -417,7 +417,24 @@ K(CreateWaitableTimerExW, uint64_t, void *s, const void *n, uint32_t f, uint32_t
 K(SignalObjectAndWait, uint32_t, sobj *a, void *b, uint32_t ms, int al) { w_KERNEL32_SetEvent(a); return waitn(1, &b, 0, ms); }
 K(GetThreadId, uint32_t, obj *o) { uint64_t t = 0; if (o->kind == 1) pthread_threadid_np(o->t, &t); return (uint32_t)t; }
 K(GetCurrentProcessorNumber, uint32_t, void) { return 0; }
-K(GetLogicalProcessorInformation, int, void *b, uint32_t *n) { *n = 0; err(50); return 0; }
+/* the machine's real topology from sysctl: one entry per physical core (mask = its logical CPUs), caches, one package,
+   one NUMA node. Returning no entries made the Final Fantasy XIV benchmark count 0 cores and divide by it. 32 bytes each. */
+static uint64_t sysv(const char *k, uint64_t d) { uint64_t v = 0; size_t z = sizeof v; return sysctlbyname(k, &v, &z, 0, 0) || !v ? d : v; }
+K(GetLogicalProcessorInformation, int, void *b, uint32_t *n) {
+    int lg = (int)sysv("hw.logicalcpu", 1), ph = (int)sysv("hw.physicalcpu", 1); if (lg > 64) lg = 64; if (ph > lg) ph = lg; if (ph < 1) ph = 1; int per = lg / ph;
+    uint64_t all = lg == 64 ? ~0ull : (1ull << lg) - 1, line = sysv("hw.cachelinesize", 64);
+    uint32_t cnt = ph * 4 + 3, need = cnt * 32; if (!n) { err(87); return 0; } if (!b || *n < need) { *n = need; err(122); return 0; }
+    uint8_t *e = b; memset(e, 0, need);
+#define ENT(mask, rel) (*(uint64_t *)e = (mask), *(uint32_t *)(e + 8) = (rel), e += 32, e - 32)
+#define CACHE(mask, lvl, assoc, size, type) do { uint8_t *c = ENT(mask, 2); c[16] = (lvl); c[17] = (assoc); *(uint16_t *)(c + 18) = (uint16_t)line; *(uint32_t *)(c + 20) = (uint32_t)(size); *(uint32_t *)(c + 24) = (type); } while (0)
+    for (int c = 0; c < ph; c++) {
+        uint64_t m = (per >= 64 ? ~0ull : ((1ull << per) - 1)) << (c * per); uint8_t *k = ENT(m, 0); k[16] = per > 1;   /* RelationProcessorCore, flags = SMT */
+        CACHE(m, 1, 8, sysv("hw.l1dcachesize", 32768), 2); CACHE(m, 1, 8, sysv("hw.l1icachesize", 32768), 1); CACHE(m, 2, 8, sysv("hw.l2cachesize", 262144), 0);
+    }
+    CACHE(all, 3, 16, sysv("hw.l3cachesize", 8 << 20), 0); ENT(all, 3); ENT(all, 1);   /* L3, package, NUMA node 0 */
+#undef ENT
+#undef CACHE
+    *n = need; return 1; }
 K(SetThreadStackGuarantee, int, uint32_t *n) { return 1; }
 K(SetHandleInformation, int, void *h, uint32_t m, uint32_t f) { return 1; }
 K(SetDllDirectoryW, int, const void *p) { return 1; }

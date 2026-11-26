@@ -33,7 +33,8 @@ W64(SHLWAPI, PathCanonicalizeW, int, uint16_t *o, const uint16_t *p) { if (!o ||
         else if (m) { if (k > root && t[k - 1] != '\\') t[k++] = '\\'; memcpy(t + k, p + i, m * 2); k += m; }
         if (j < n && j == n - 1 && sep(p[j]) && k > root && t[k - 1] != '\\') t[k++] = '\\';   /* keep a trailing separator */
         i = j + 1; }
-    if (!k) t[k++] = '\\'; t[k] = 0; memcpy(o, t, (k + 1) * 2); return 1; }
+    if (!k) t[k++] = '\\'; t[k] = 0; if (k + 1 > 260) { err(206); o[0] = 0; return 0; }   /* the caller's buffer is MAX_PATH */
+    memcpy(o, t, (k + 1) * 2); return 1; }
 W64(SHLWAPI, PathCombineW, uint16_t *, uint16_t *o, const uint16_t *a, const uint16_t *b) { uint16_t t[1100]; int k = 0; if (!o || (!a && !b)) { if (o) o[0] = 0; err(87); return 0; }
     if (b && (sep(b[0]) || (b[0] && b[1] == ':')) ) { if (sep(b[0]) && !sep(b[1]) && a && a[0] && a[1] == ':') { t[0] = a[0]; t[1] = ':'; k = 2; } }
     else if (a) { k = len(a); if (k > 1023) { err(206); o[0] = 0; return 0; } memcpy(t, a, k * 2); if (b && b[0] && k && !sep(t[k - 1])) t[k++] = '\\'; }

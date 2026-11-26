@@ -109,10 +109,16 @@ M(ID3D11Device, CreateBuffer, uint32_t, obj *t, const uint32_t *d, void **init, 
 /* D3D11 creates resources from any thread. A texture's initial data is written through its own command buffer, committed
    at once: the queue runs it before any later frame, and the context's encoder (another thread's) is never touched.
    Sharing it made a loader thread end the render thread's pass and encode into the same buffer: random driver crashes. */
-static __thread int t_creating;
+static __thread int t_creating; static __thread id<MTLCommandBuffer> t_last;   /* this thread's last committed upload */
 static void upload(obj *o, uint32_t sub, const uint8_t *p, uint32_t rowp, uint32_t slp, const uint32_t *box) {
     uint32_t m = sub % o->mips, a = sub / o->mips; fmtinfo f = fi(o->fmt, o->bind & 0x40); uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0, z = box ? box[2] : 0, w = box ? box[3] - x : mipd(o->w, m), h = box ? box[4] - y : mipd(o->h, m), d = box ? box[5] - z : o->dim == 3 ? mipd(o->d, m) : 1;
     uint32_t row = (w + f.blk - 1) / f.blk * f.bpp, rows = (h + f.blk - 1) / f.blk; id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)row * rows * d options:MTLResourceStorageModeShared];
+    /* a loader thread can have many uploads in flight, each holding its staging buffer until the GPU runs it, and then a
+       large staging buffer is refused (FFXIV: three 4 MB BC7 textures lost). Wait for this thread's last upload, try
+       again, and if that still fails send the rows in two halves. */
+    if (!b && o->tex && t_last) { [t_last waitUntilCompleted]; [t_last release]; t_last = nil; b = [g_dev newBufferWithLength:(NSUInteger)row * rows * d options:MTLResourceStorageModeShared]; }
+    if (!b && o->tex && rows > 1 && o->tex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) { uint32_t hr = rows / 2, bx[6] = {x, y, z, x + w, y + hr * f.blk, z + d}; upload(o, sub, p, rowp, slp, bx);
+        bx[1] = y + hr * f.blk; bx[4] = y + h; upload(o, sub, p + (size_t)hr * rowp, rowp, slp, bx); return; }
     if (!b || !o->tex) { fprintf(stderr, "d3d11: upload skipped: format %u %ux%ux%u, bytes %u, texture %s\n", o->fmt, w, h, d, row * rows * d, o->tex ? "ok" : "MISSING"); [b release]; return; }
     if (o->tex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) for (uint32_t k = 0; k < d; k++) for (uint32_t r = 0; r < rows; r++) memcpy((uint8_t *)b.contents + (NSUInteger)(k * rows + r) * row, p + (size_t)k * slp + (size_t)r * rowp, row);
     if (o->tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
@@ -136,7 +142,7 @@ static void upload(obj *o, uint32_t sub, const uint8_t *p, uint32_t rowp, uint32
     }
     static int ul = -1; if (ul < 0) ul = getenv("W64_UPLOADLOG") != 0; if (ul) fprintf(stderr, "d3d11: upload fmt %u -> mtl %lu, %ux%ux%u level %u slice %u, row %u; texture %lux%lu, %lu levels, %lu slices\n", o->fmt, (unsigned long)o->tex.pixelFormat, w, h, d, m, a, row, (unsigned long)o->tex.width, (unsigned long)o->tex.height, (unsigned long)o->tex.mipmapLevelCount, (unsigned long)o->tex.arrayLength);
     id<MTLCommandBuffer> uc = t_creating ? [g_q commandBuffer] : nil; id<MTLBlitCommandEncoder> e = uc ? [uc blitCommandEncoder] : blit(); MTLBlitOption op = o->tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:(NSUInteger)row * rows sourceSize:MTLSizeMake(w, h, d) toTexture:o->tex destinationSlice:a destinationLevel:m destinationOrigin:MTLOriginMake(x, y, z) options:op]; [e endEncoding]; if (uc) [uc commit]; [b release]; }
+    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:(NSUInteger)row * rows sourceSize:MTLSizeMake(w, h, d) toTexture:o->tex destinationSlice:a destinationLevel:m destinationOrigin:MTLOriginMake(x, y, z) options:op]; [e endEncoding]; if (uc) { [uc commit]; [t_last release]; t_last = [uc retain]; } [b release]; }
 static uint32_t mktex(int dim, uint32_t w, uint32_t h, uint32_t dep, uint32_t mips, uint32_t arr, uint32_t fmt, uint32_t samp, uint32_t usage, uint32_t bind, uint32_t cpu, uint32_t misc, uint64_t *init, obj **out) {
     fmtinfo f = fi(fmt, bind & 0x40); if (f.pf == MTLPixelFormatInvalid) { fprintf(stderr, "d3d11: texture format %u not handled\n", fmt); return E_INVALIDARG; }
     uint32_t mx = w > h ? w : h; if (dim == 3 && dep > mx) mx = dep; uint32_t full = 32 - __builtin_clz(mx); if (!mips) mips = full; if (!out) return 1;

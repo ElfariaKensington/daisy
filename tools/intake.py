@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """intake.py <installer, archive or folder> <output folder>: unpack a game the user owns and pick its program.
 Prints one JSON line: {folder, exe, bits, top, engine}. Folders may be a Steam download (steamapps/common/<game>)."""
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, subprocess, json, glob, struct, shutil
 src, out = sys.argv[1], sys.argv[2]; SKIP = ('unins', 'crash', 'redist', 'setup', 'vcredist', 'dxsetup', 'prereq', 'dotnet', 'launcher', 'config', 'updater', 'server', 'editor', 'helper', 'touchup', 'start_protected_game', 'easyanticheat', 'eac_', 'battleye', 'beservice', '_be.exe')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import anticheat

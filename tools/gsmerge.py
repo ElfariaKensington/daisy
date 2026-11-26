@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """gsmerge.py <learn dir>: a geometry shader that only copies its triangle (and names a layer or viewport) is folded into the vertex
 shader, once, at build. Every <merged>_<vs>_<gs>_<rs>.reqm becomes <merged>.dxc and a vs_<merged>_<rs>.req for conv12."""
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import glob, os, re, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import stagemerge
 DXC = os.environ.get('DAISY_DXC', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/bin/dxc'))

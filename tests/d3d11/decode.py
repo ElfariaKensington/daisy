@@ -1,4 +1,5 @@
 # every sample: my instruction list against Microsoft's disassembly, then the rewrite, then the Metal compiler
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, re, subprocess, glob, json; sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../pe2mac')); import dxbc
 D = os.path.expanduser('~/Work/pe2mac-data/dxbc'); O = os.path.join(os.path.dirname(__file__), '../../build/msl'); os.makedirs(O, exist_ok=True); bad = 0
 for f in sorted(glob.glob(D + '/*.dxbc')):

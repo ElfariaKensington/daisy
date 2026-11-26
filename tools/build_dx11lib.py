@@ -1,4 +1,5 @@
 # build_dx11lib.py <dir of .dxbc> <outdir>: rewrite every D3D11 shader to Metal, one metallib + shaders.json (names = kind_hash of bytecode)
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, glob, json, subprocess, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pe2mac')); import dxbc
 from concurrent.futures import ThreadPoolExecutor

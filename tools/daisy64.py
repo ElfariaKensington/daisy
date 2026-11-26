@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """daisy64.py <program folder> <exe> <app name> [--skip dll,...] [--shaders dir] [--fresh file]: inspect, rewrite and bundle a 64-bit Windows program.
 Modules are prepared here; the Mac code is compiled on the host in DAISY_HOST (default daisy-host) or locally with DAISY_HOST=local."""
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys, os, subprocess, shutil, hashlib
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H + '/pe2mac'); import pe64
 folder, exe, name = sys.argv[1:4]; opt = lambda k, d='': sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d

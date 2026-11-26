@@ -1,4 +1,5 @@
 # Print every OS function (not satisfied by a shipped module) the closure of the given roots imports.
+import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import sys,os,struct
 sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pe2mac.rewrite import PE

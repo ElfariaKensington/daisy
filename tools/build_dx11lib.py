@@ -27,5 +27,9 @@ def one(n): return n, subprocess.run(['xcrun', 'metal', '-target', 'air64-apple-
 with ThreadPoolExecutor(4) as ex:
     for n, r in ex.map(one, jobs):
         if r.returncode: bad.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:])); del B[n]
-subprocess.run(['xcrun', 'metallib', '-o', f'{out}/shaders.metallib'] + [f'{tmp}/{n}.air' for n in jobs if n in B], check=True); json.dump(B, open(f'{out}/shaders.json', 'w'))
+airs = [f'{tmp}/{n}.air' for n in jobs if n in B]
+# thousands of shaders overflow one command line: gather them in an archive 500 at a time, then link the archive
+ar = f'{tmp}/all.metalar'
+for i in range(0, len(airs), 500): subprocess.run(['xcrun', 'metal-ar', 'q', ar] + airs[i:i + 500], check=True)
+subprocess.run(['xcrun', 'metallib', '-o', f'{out}/shaders.metallib', ar], check=True); json.dump(B, open(f'{out}/shaders.json', 'w'))
 print(f'{len(B)} shaders built, {len(bad)} not:', bad[:10])

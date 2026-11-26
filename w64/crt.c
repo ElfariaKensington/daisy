@@ -58,7 +58,10 @@ static int vfmt(char *out, size_t cap, const char *f, mva ap) {
     return (int)n;
 }
 static uint8_t g_iob[3][48];
-static FILE *g_err(void) { static FILE *e; if (!e) { e = fdopen(dup(2), "w"); setvbuf(e, 0, _IONBF, 0); } return e; }   /* the program may redirect its own */
+/* the program's stderr: a private copy of fd 2 so the program may redirect its own. Made once for all threads,
+   and never closed (fclose on it only flushes), so no caller is left holding a freed FILE. */
+static FILE *g_errf; static void g_err_make(void) { g_errf = fdopen(dup(2), "w"); if (!g_errf) g_errf = stderr; else setvbuf(g_errf, 0, _IONBF, 0); }
+static FILE *g_err(void) { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, g_err_make); return g_errf; }
 static FILE *F(void *p) { if (p == g_iob[0]) return stdin; if (p == g_iob[1]) return stdout; if (p == g_iob[2]) return g_err(); return p; }
 static void *Fo(FILE *f) { return f == stdin ? (void *)g_iob[0] : f == stdout ? g_iob[1] : f == stderr || f == g_err() ? g_iob[2] : (void *)f; }
 static int vfpr(void *f, const char *fmt, mva ap) { mva b; __builtin_ms_va_copy(b, ap); int n = vfmt(0, 0, fmt, b); char *s = malloc(n + 1); vfmt(s, n + 1, fmt, ap); fwrite(s, 1, n, F(f)); free(s); return n; }
@@ -75,7 +78,7 @@ C(__stdio_common_vfprintf, int, uint64_t opt, void *f, const char *s, void *loc,
 C(fopen, void *, const char *p, const char *m) { return Fo(fopen(path(p), m)); }
 C(freopen, void *, const char *p, const char *m, void *f) { return Fo(freopen(p ? path(p) : 0, m, F(f))); }
 C(_fdopen, void *, int d, const char *m) { return Fo(fdopen(d, m)); }
-C(fclose, int, void *f) { return fclose(F(f)); }
+C(fclose, int, void *f) { FILE *x = F(f); if (x == g_err() || x == stdin || x == stdout) return fflush(x); return fclose(x); }
 C(fread, uint64_t, void *p, uint64_t a, uint64_t b, void *f) { return fread(p, a, b, F(f)); }
 C(fwrite, uint64_t, const void *p, uint64_t a, uint64_t b, void *f) { return fwrite(p, a, b, F(f)); }
 C(fseek, int, void *f, int32_t o, int w) { return fseek(F(f), o, w); }

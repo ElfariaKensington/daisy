@@ -13,7 +13,11 @@
 static pthread_key_t g_key;
 static uint32_t g_tls_count = 1;   /* slot 0 belongs to the program itself: its code may assume that */
 static struct { const uint8_t *start; uint64_t len, zero; } g_tls[64];
-static const w64_mod *g_mods[64]; static int g_nmods;
+/* every thread's TLS array, so a module registered later (the program itself included) gets its block in threads
+   that already exist. Thread blocks are never freed, so the pointers stay valid. */
+static void ***g_tarr; static int g_ntarr, g_captarr; static pthread_mutex_t g_tlsm = PTHREAD_MUTEX_INITIALIZER;
+static void tls_fill(void **arr, uint32_t i) { void *o = arr[i]; arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); if (g_tls[i].len) memcpy(arr[i], g_tls[i].start, g_tls[i].len); free(o); }
+static const w64_mod *g_mods[256]; static int g_nmods;
 #define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
 uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
 static void w64_thread_notify(uint32_t reason);
@@ -30,7 +34,8 @@ void w64_thread_attach(void) {
     /* process block: image base, start-up parameters; no debugger, no heap flags */
     static uint8_t par[0x600]; uint8_t *peb = w64_peb; *(void **)(peb + 0x20) = par; par[8] = 1; extern const w64_mod *w64_main; if (w64_main) *(uint64_t *)(peb + 0x10) = w64_main->base; *(void **)(t + 0x60) = peb;
     void **arr = calloc(64, 8); *(void ***)(t + 0x58) = arr;
-    for (uint32_t i = 0; i < g_tls_count; i++) { arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len); }
+    pthread_mutex_lock(&g_tlsm); for (uint32_t i = 0; i < g_tls_count; i++) tls_fill(arr, i);
+    if (g_ntarr == g_captarr) { g_captarr = g_captarr ? g_captarr * 2 : 64; g_tarr = realloc(g_tarr, sizeof *g_tarr * g_captarr); } g_tarr[g_ntarr++] = arr; pthread_mutex_unlock(&g_tlsm);
     /* load-time mode only writes the gs slots macOS leaves free. Measured on the target box (macOS 26):
        across localtime/gmtime/ttyname/uselocale/libdispatch, gs:[0x30] and gs:[0x58] stay 0 the whole time,
        so Windows code owns them. gs:[0x60] is NOT ours: libdispatch parks a pointer there on first use, so we
@@ -142,12 +147,15 @@ int w64_load(const w64_mod *m) {
         }
     }
     uint64_t *td = tls ? AT(m, tls, uint64_t) : 0;
+    if (td) pthread_mutex_lock(&g_tlsm);
     if (td && g_tls_count < 64) {
         extern const w64_mod *w64_main; uint32_t i = m == w64_main ? 0 : g_tls_count++; g_tls[i].start = (void *)td[0]; g_tls[i].len = td[1] - td[0]; g_tls[i].zero = (uint32_t)td[4];
         *(uint32_t *)td[2] = i;
-        void **arr = *(void ***)(w64_teb() + 0x58); arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len);
+        for (int k = 0; k < g_ntarr; k++) tls_fill(g_tarr[k], i);   /* threads made before this module loaded, the current one included */
+        pthread_mutex_unlock(&g_tlsm);
         for (uint64_t *cb = (uint64_t *)td[3]; cb && *cb; cb++) ((WINAPI64 void (*)(void *, uint32_t, void *))*cb)((void *)m->base, 1, 0);
-    }
+    } else if (td) { pthread_mutex_unlock(&g_tlsm); fprintf(stderr, "w64: more than 64 modules with thread storage; this one gets none\n"); }
+    if (g_nmods == 256) { fprintf(stderr, "w64: more than 256 modules\n"); abort(); }
     g_mods[g_nmods++] = m;
     hooks(m);
     int dll = (nt[22 / 4] >> 16) & 0x2000, ok = 1;

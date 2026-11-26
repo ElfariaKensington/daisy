@@ -189,6 +189,10 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
     full = bytes(p.img) + b'\0' * 0x1000 + bytes(tc) + b'\0' * 0x1000
     full += b'\0' * (-len(full) % 0x1000)
     flags = []
+    if not pfx.isidentifier() or not pfx.isascii():
+        raise SystemExit(f'symbol prefix must be a plain identifier: {pfx!r}')
+    if any(c in out for c in '"\\\n\r'):
+        raise SystemExit(f'output path has a character the assembler cannot quote: {out!r}')
     with open(out + '.s', 'w') as f:
         for k, va, n, prot in parts:
             seg = f'__W{pfx[:8]}{k}'; bin_ = f'{out}.{k}.bin'
@@ -196,7 +200,10 @@ def build(path, pfx, out, base=None, nogs=False, tables_ok=False):
             f.write(f'.section {seg},__w,regular{",pure_instructions" if prot == "rx" else ""}\n.p2align 12\n.globl _{pfx}_{k}\n_{pfx}_{k}:\n.incbin "{bin_}"\n')
             flags += [f'-Wl,-segaddr,{seg},{base+va:#x}', f'-Wl,-segprot,{seg},{"rwx" if prot == "rx" else prot},{prot}']
         f.write('.section __DATA,__const\n.p2align 3\n.globl _%s_mod\n_%s_mod:\n.quad %#x, %#x, %#x, %#x\n' % (pfx, pfx, base, p.size, p.entry, base + slot))
-        f.write('.asciz "%s"\n' % os.path.basename(path).lower())
+        # the DLL name goes in as bytes, never inside quotes: a file name may hold any character, and a quote
+        # or newline in it would otherwise become assembler input
+        nm = os.path.basename(path).lower().encode('utf-8', 'surrogateescape') + b'\0'
+        f.write('.byte %s\n' % ', '.join(str(c) for c in nm))
     open(out + '.flags', 'w').write('\n'.join(flags) + '\n')
     print(f'{os.path.basename(path)}: base {base:#x}, {len(p.functions())} functions, {nrel} relocations, {0 if nogs else len(good)} gs sites rewritten, {len(bad)} refused')
 

@@ -30,6 +30,10 @@ void w64_thread_attach(void) {
     static uint8_t par[0x600]; uint8_t *peb = w64_peb; *(void **)(peb + 0x20) = par; par[8] = 1; extern const w64_mod *w64_main; if (w64_main) *(uint64_t *)(peb + 0x10) = w64_main->base; *(void **)(t + 0x60) = peb;
     void **arr = calloc(64, 8); *(void ***)(t + 0x58) = arr;
     for (uint32_t i = 0; i < g_tls_count; i++) { arr[i] = calloc(1, g_tls[i].len + g_tls[i].zero + 16); memcpy(arr[i], g_tls[i].start, g_tls[i].len); }
+    /* load-time mode only writes the gs slots macOS leaves free. Measured on the target box (macOS 26):
+       across localtime/gmtime/ttyname/uselocale/libdispatch, gs:[0x30] and gs:[0x58] stay 0 the whole time,
+       so Windows code owns them. gs:[0x60] is NOT ours: libdispatch parks a pointer there on first use, so we
+       never write it. The PEB stays reachable the ABI way, through the self-pointer: gs:[0x30] -> TEB, TEB+0x60 -> PEB. */
     pthread_setspecific(g_key, t); int w64_jit(void); if (w64_jit()) { __asm__ volatile("movq %0, %%gs:0x30; movq %1, %%gs:0x58" : : "r"(t), "r"(arr)); } w64_seh_thread();
 }
 void w64_init(void) {

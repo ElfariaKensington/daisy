@@ -114,7 +114,8 @@ compress/uncompress 36/36 against macOS zlib; control (gs rewrite off) crashes.
 - w64/: loader (imports, exports, TLS, DllMain, threads) + 30-odd functions. A missing function exits with its name.
 - Done since: C++/SEH exceptions (§8, 15/15); forwarded exports (w64_export resolves NAME.func to a loaded module or
   native); TLS callbacks + DllMain on a new thread (DLL_THREAD_ATTACH, w64_thread_notify; tests/w64 proves it 11-25).
-- Not done: gs forms other than mov reg,gs:[const] (build stops); delay-load; x64 EXE start-up.
+- Done 11-25: delay-load imports (data directory 13 resolved at load; tests/w64 probe delay-loads zlib1).
+- Not done: gs forms other than mov reg,gs:[const] (build stops); x64 EXE start-up.
 - gs: sites are found by decoding; data mixed into code could hide one. Cross-check with a byte scan before a big program.
 - The linker needs -no_compact_unwind with far segments.
 

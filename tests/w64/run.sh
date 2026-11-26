@@ -2,7 +2,8 @@
 # 64-bit base test: build on the laptop, run on daisy-host, plus a control build with the gs rewrite switched off.
 cd "$(dirname "$0")/../.."; B=build/w64; mkdir -p $B; PY=".venv/bin/python -I"; W=/opt/homebrew/opt/llvm/bin
 $W/clang -target x86_64-pc-windows-msvc -O1 -fno-stack-protector -c tests/w64/probe.c -o $B/probe.obj || exit 1
-lld-link /dll /nodefaultlib /entry:DllMain /include:_tls_used /export:gs_regs /out:$B/probe.dll $B/probe.obj || exit 1
+printf 'LIBRARY zlib1.dll\nEXPORTS\nzlibVersion\n' > $B/zlib1.def; $W/llvm-dlltool -m i386:x86-64 -d $B/zlib1.def -l $B/zlib1.lib || exit 1
+lld-link /dll /nodefaultlib /entry:DllMain /include:_tls_used /export:gs_regs /delayload:zlib1.dll /out:$B/probe.dll $B/probe.obj $B/zlib1.lib || exit 1
 Z=~/Work/pe2mac-data/z64/mingw64/bin/zlib1.dll
 $PY pe2mac/pe64.py inspect $Z $B/probe.dll || exit 1
 mk() { $PY pe2mac/pe64.py build $Z zlib1 $B/zlib1$1 --base 0x200000000 $2 && $PY pe2mac/pe64.py build $B/probe.dll probe $B/probe$1 --base 0x210000000 $2 &&

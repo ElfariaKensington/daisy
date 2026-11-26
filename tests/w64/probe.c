@@ -23,6 +23,10 @@ EX int __stdcall DllMain(void *h, u32 r, void *p) { if (r == 2) dm_thr_n++; retu
 EX u32 cb_proc(void) { return cb_proc_n; }
 EX u32 cb_thread(void) { return cb_thr_n; }
 EX u32 dm_thread(void) { return dm_thr_n; }
+/* delay-loaded from zlib1.dll (/delayload): the loader fills the slot at load, so this helper must never run */
+__declspec(dllimport) const char *zlibVersion(void);
+void *__delayLoadHelper2(void *d, void *s) { return (void *)0; }
+EX const char *dly_zver(void) { return zlibVersion(); }
 EX u64 teb_self(void) { return __readgsqword(0x30); }
 EX u32 teb_tid(void) { return __readgsdword(0x48); }
 EX u64 teb_stack(void) { return __readgsqword(0x08); }

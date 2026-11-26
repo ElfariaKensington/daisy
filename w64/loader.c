@@ -99,7 +99,7 @@ static void hooks(const w64_mod *m) { const char *h = getenv("W64_HOOKS"); if (!
     mprotect((void *)(ad & ~4095ull), 8192, PROT_READ | PROT_WRITE | PROT_EXEC); uint8_t *d = (void *)ad; uint64_t to = (uint64_t)ck; d[0] = 0x50; d[1] = 0x48; d[2] = 0xb8; memcpy(d + 3, &to, 8); memcpy(d + 11, "\x48\x87\x04\x24\xc3", 5); n++; } fclose(f); if (n) fprintf(stderr, "w64: %d functions hooked in %s\n", n, m->name); }
 const w64_mod *w64_mod_at(uint64_t);
 int w64_load(const w64_mod *m) {
-    uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], miss = 0, n = 0;
+    uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], dly = nt[(24 + 112 + 104) / 4], miss = 0, n = 0;
     if (nt[0] != 0x4550) { fprintf(stderr, "w64: %s is not mapped at %#llx\n", m->name, m->base); return 1; }
     *(uint64_t *)m->slot = (uint64_t)g_key * 8;
     if (!g_calls && getenv("W64_CALLS")) { int fd = open(getenv("W64_CALLS"), O_RDWR | O_CREAT | O_TRUNC, 0644); ftruncate(fd, 64 << 20); g_calls = mmap(0, 64 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); }
@@ -113,6 +113,18 @@ int w64_load(const w64_mod *m) {
             if (!f && !from && !strcmp(fn, "__CxxFrameHandler")) for (int i = 0; !f && i < g_nmods; i++) f = w64_export(g_mods[i], "__CxxFrameHandler3");
             if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
             if (f && g_calls && !from) { char *w; asprintf(&w, "%s!%s", dll, fn); f = traced(w, f); } static int rg = -1; if (rg < 0) rg = getenv("W64_REGS") != 0; if (f && rg && !strstr(fn, "Rtl") && !strstr(fn, "RaiseEx") && !strstr(fn, "jmp") && !strstr(fn, "@") && !strstr(fn, "Frame") && !strstr(fn, "_C_spec") && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "msvcp", 5) && (w64_mod_at((uint64_t)f) == 0) && *(uint8_t *)f != 0) { if (!strstr(fn, "_iob") && !strstr(fn, "_acmdln") && !strstr(fn, "_environ")) f = checked(strdup(fn), f); }
+            *iat = (uint64_t)f;
+        }
+    }
+    /* delay-load imports (data directory 13): resolved now, like normal imports, so the linker's lazy helper is never
+       reached. Descriptor = 8 dwords: attributes, dll name, module handle, IAT, name table, bound, unload, time stamp. */
+    for (uint32_t *d = AT(m, dly, uint32_t); dly && d[1]; d += 8) {
+        const char *dll = AT(m, d[1], char); uint64_t *t = AT(m, d[4], uint64_t), *iat = AT(m, d[3], uint64_t);
+        const w64_mod *from = 0; for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, dll)) from = g_mods[i];
+        for (; *t; t++, iat++, n++) {
+            char ord[16]; const char *fn = ord; if (*t >> 63) snprintf(ord, 16, "#%d", (int)(*t & 0xffff)); else fn = AT(m, (uint32_t)*t + 2, char);
+            void *f = from ? w64_export(from, fn) : find_native(dll, fn);
+            if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
             *iat = (uint64_t)f;
         }
     }

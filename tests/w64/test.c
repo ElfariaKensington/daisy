@@ -46,6 +46,8 @@ int main(void) {
     uint64_t r[2]; pthread_t p; pthread_create(&p, 0, thr, r); pthread_join(p, 0);
     arm("a second thread has its own block and its own thread variable", r[0] == 1 && r[1] == 1235, "%llu, %llu", r[0], r[1]);
     WINAPI64 uint32_t (*cbp)(void) = F(probe_mod, "cb_proc"), (*cbt)(void) = F(probe_mod, "cb_thread"), (*dmt)(void) = F(probe_mod, "dm_thread");
+    WINAPI64 const char *(*dz)(void) = F(probe_mod, "dly_zver"); const char *dv = dz();
+    arm("a delay-loaded import resolves (probe -> zlib1 zlibVersion)", dv && !strcmp(dv, ver()), "%llu %llu", (uint64_t)(dv && !strcmp(dv, "1.4")), 0);
     arm("TLS callback and DllMain fire on a new thread (DLL_THREAD_ATTACH)", cbp() >= 1 && cbt() >= 1 && dmt() >= 1, "%llu thread tls-cb, %llu thread DllMain", cbt(), dmt());
     big b = mk(1.5, 2.25f, 3, 1ull << 40, 4, -7); arm("mixed float/int arguments and a struct return", b.x == 6 && b.y == 5.25 && b.z == 1099511627776.0 && b.n == -7, "%llu %llu", (uint64_t)b.x, (uint64_t)b.z);
     double want = 0; for (int i = 0; i < 9; i++) want += want * 0.5 + i; double got = app(cb, 9); arm("Windows code calls back into Mac code", got == want, "%llu want %llu", (uint64_t)(got * 1000), (uint64_t)(want * 1000));

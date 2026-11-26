@@ -13,5 +13,5 @@ clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_com
 rm -rf learn; mkdir learn; PE2_LEARN_DIR=$PWD/learn ./d9 > first.txt 2>&1; echo "first run: $(tail -1 first.txt), $(ls learn | wc -l | tr -d ' ') shaders to build"
 X
 # shaders are made here, at build time, from what the program asked for (the program never compiles one)
-rm -rf $B/learn; rsync -a daisy-host:$R/learn $B/ && [ -n "$(ls $B/learn)" ] && { $PY tools/build_shaderlib.py $B/learn $B/shaders.metallib | tail -2; rsync -a $B/shaders.metallib daisy-host:$R/; }
+rm -rf $B/learn; rsync -a daisy-host:$R/learn $B/ && [ -n "$(ls $B/learn)" ] && { $PY tools/build_shaderlib.py $B/learn $B/shaders9.metallib | tail -2; rsync -a $B/shaders9.metallib daisy-host:$R/; }
 ssh daisy-host "cd $R && ./d9 2>&1 | grep -v '^w64: .* at 0x' | tail -14"

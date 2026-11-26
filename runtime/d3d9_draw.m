@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 /* layout must match `struct Drv` in the generated MSL (d3d9_shader.c / d3d9_ff.c) */
 typedef struct { float pixofs[4], fogcolor[4], fogparams[4], alphatest[4], clip[6][4]; uint32_t misc[4]; float lodbias[4][4]; float bumpmat[16][4]; float ffmisc[4]; } drv_t;
@@ -99,12 +100,25 @@ static MTLBlendOperation bop(uint32_t o) {
    vs_/ps_<hash of its bytecode>, plus a suffix for draw-state variants; ffv_/ffp_<hash of the state> for fixed function.
    The app cannot make shaders. One that is missing is a build defect: it is reported, its recipe is written to
    PE2_LEARN_DIR for the next build, and the draw is skipped. */
+/* where shaders the library lacks are recorded for the next build: PE2_LEARN_DIR, or (64-bit) the d3d9 folder of the
+   app's learn folder, kept apart from the Direct3D 11 bytecode there. The 64-bit library is shaders9.metallib. */
+#ifdef DAISY_W64
+#define SHADERLIB @"shaders9"
+static const char *learn_dir(void) {
+    static char p[1024]; static int done; if (done) return p[0] ? p : 0; done = 1; const char *d = getenv("PE2_LEARN_DIR");
+    if (d) snprintf(p, sizeof p, "%s", d); else if ((d = getenv("W64_LEARN_DIR"))) { snprintf(p, sizeof p, "%s/d3d9", d); mkdir(p, 0755); }
+    return p[0] ? p : 0;
+}
+#else
+#define SHADERLIB @"shaders"
+static const char *learn_dir(void) { return getenv("PE2_LEARN_DIR"); }
+#endif
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
 static id<MTLLibrary> g_aot; static int g_aot_tried;
 static void load_library(device *d) {
     if (g_aot_tried) return;
     g_aot_tried = 1;
-    NSString *p = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
+    NSString *p = [[NSBundle mainBundle] pathForResource:SHADERLIB ofType:@"metallib"];
     NSError *e = nil;
     id<MTLDevice> dev = d ? d->dev : MTLCreateSystemDefaultDevice();
     if (p) g_aot = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&e];
@@ -112,7 +126,7 @@ static void load_library(device *d) {
 }
 static void learn(const char *name, uint32_t kind, const shader_key *k, const vlink *l, const ff_key *f, const uint32_t *code, uint32_t n) {
     static int misses; if (misses++ < 40) fprintf(stderr, "d3d: MISSING SHADER %s\n", name);
-    const char *dir = getenv("PE2_LEARN_DIR"); if (!dir) return;
+    const char *dir = learn_dir(); if (!dir) return;
     char path[1024]; snprintf(path, sizeof path, "%s/%s.recipe", dir, name); if (access(path, F_OK) == 0) return;
     shader_recipe r; memset(&r, 0, sizeof r); r.magic = SHADER_RECIPE_MAGIC; r.kind = kind; r.ncode = n; snprintf(r.name, sizeof r.name, "%s", name);
     if (k) r.key = *k; if (l) r.link = *l; if (f) r.ff = *f;
@@ -153,7 +167,7 @@ static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
 }
 /* PE2_LEARN_DIR: every shader the game creates, drawn or not */
 void d3d_harvest_shader(res *sh) {
-    if (!getenv("PE2_LEARN_DIR")) return;
+    if (!learn_dir()) return;
     load_library(0); shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
     for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));

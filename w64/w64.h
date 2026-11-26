@@ -2,6 +2,13 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __OBJC__
+#include <CoreGraphics/CoreGraphics.h>
+/* the primary screen's size in points. [NSScreen mainScreen] is main-thread only and is nil while the app is still
+   launching, which gave Windows programs a 0 x 0 screen on their own thread (ScummVM failed 1 start in 3).
+   CoreGraphics answers from any thread. */
+static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()).size; }
+#endif
 #define WINAPI64 __attribute__((ms_abi))
 typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
 typedef struct { const char *dll, *name; void *fn; } w64_native;

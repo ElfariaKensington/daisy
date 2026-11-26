@@ -47,7 +47,7 @@ static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!w ||
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
 - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
-- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = [NSScreen mainScreen].frame.size.height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
+- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
 - (void)windowDidResize:(id)n { [self moved]; }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
@@ -62,7 +62,7 @@ static int g_app; static unichar g_chars; static uint16_t g_typed[128];
 /* W64_CLICK="secs:x,y secs:x,y": clicks in the window's client area, for test runs */
 static void autoclick(void) { static const char *c; static int init; static double t0; if (!init) { init = 1; c = getenv("W64_CLICK"); t0 = CFAbsoluteTimeGetCurrent(); } if (!c || !*c) return;
     int s, x, y, n = 0; if (sscanf(c, "%d:%d,%d %n", &s, &x, &y, &n) != 3) { c = 0; return; } double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus; if (t < s || !w || !w->win) return; static int st; static double tn; if (t < tn) return;
-    NSRect f = w->win.contentView.bounds; NSPoint p = {x, f.size.height - y}, g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, [NSScreen mainScreen].frame.size.height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
+    NSRect f = w->win.contentView.bounds; NSPoint p = {x, f.size.height - y}, g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, w64_screen().height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
     if (!st) CGWarpMouseCursorPosition(q); [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
     tn = t + .3; if (++st == 4) { st = 0; c += n; } }
 static void events(int wait) {
@@ -85,8 +85,8 @@ typedef struct { w64win *w; uint64_t id; uint32_t ms, tid; uint64_t due; void *f
 static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 static int due(msg64 *o, w64win *w) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
 static const char *nrw(const uint16_t *w, char *b, int n) { int i = 0; for (; w && w[i] && i < n - 1; i++) b[i] = (char)w[i]; b[i] = 0; return b; }
-#define CX1 ((int)[NSScreen mainScreen].frame.size.width)
-#define CY1 ((int)[NSScreen mainScreen].frame.size.height)
+#define CX1 ((int)w64_screen().width)
+#define CY1 ((int)w64_screen().height)
 static int mine(void) { uint32_t me = self(); int r = 0; pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) if (!g_qt[i % 4096] || g_qt[i % 4096] == me) { r = 1; break; } if (g_quit >= 0 && g_quit_t == me) r = 1; for (sreq *q = g_sr; q; q = q->next) if (q->w->tid == me) r = 1; uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && t >= g_tm[i].due) r = 1; pthread_mutex_unlock(&g_m); return r; }
 U(TranslateMessage, int, msg64 *m) { if (m->m != 0x100 || (g_key[0x11] && !(g_key[0x12]))) { if (m->m == 0x100 && g_key[0x11] && m->w >= 'A' && m->w <= 'Z') post(m->h, 0x102, m->w - 64, m->l); return m->m == 0x100; } { uint16_t ty = g_typed[g_code[m->w & 255]]; if (ty) { post(m->h, 0x102, ty, m->l); return 1; } } uint32_t k = (uint32_t)m->w; int sh = g_key[0x10] != 0; uint32_t c = k >= 'A' && k <= 'Z' ? (sh ? k : k + 32) : k >= '0' && k <= '9' ? (sh ? ")!@#$%^&*("[k - '0'] : k) : k == 0x20 || k == 8 || k == 13 || k == 27 || k == 9 ? k : 0; if (!c) { static const char *t = "\xba;:\xbb=+\xbc,<\xbd-_\xbe.>\xbf/?\xc0`~\xdb[{\xdc\\|\xdd]}\xde'\""; for (int i = 0; t[i]; i += 3) if ((uint8_t)t[i] == k) c = t[i + 1 + sh]; } if (c) post(m->h, 0x102, c, m->l); return c != 0; }
 static void *w_user32_CopyImage_(void *b, int x, int y) { WINAPI64 void *(*f)(void *, uint32_t, int, int, uint32_t) = w64_native_fn("user32.dll", "CopyImage"); return f(b, 0, x, y, 0); }
@@ -98,12 +98,12 @@ U(PostQuitMessage, void, int c) { g_quit_t = self(); g_quit = c; }
 U(GetAsyncKeyState, int16_t, int k) { pump(0); return g_key[k & 255] ? (int16_t)0x8000 : 0; }
 U(GetKeyState, int16_t, int k) { return g_key[k & 255] ? (int16_t)0x8000 : 0; }
 U(GetKeyboardState, int, uint8_t *o) { memcpy(o, g_key, 256); return 1; }
-U(GetCursorPos, int, int32_t *p) { NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = [NSScreen mainScreen].frame.size.height - m.y; return 1; }
+U(GetCursorPos, int, int32_t *p) { NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
 U(SetCursorPos, int, int x, int y) { CGWarpMouseCursorPosition(CGPointMake(x, y)); CGAssociateMouseAndMouseCursorPosition(true); return 1; }
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; if (c < 0 && !g_hide) { on_main(^{ [NSCursor hide]; }); g_hide = 1; } if (c >= 0 && g_hide) { on_main(^{ [NSCursor unhide]; }); g_hide = 0; } return c; }
 U(ClipCursor, int, const int32_t *r) { CGAssociateMouseAndMouseCursorPosition(r == 0); return 1; }
 U(GetDesktopWindow, void *, void) { return 0; }
-U(GetSystemMetrics, int, int i) { NSSize s = [NSScreen mainScreen].frame.size; return i == 0 || i == 78 ? s.width : i == 1 || i == 79 ? s.height : i == 80 ? 1 : i == 19 ? 1 : i == 43 ? 3 : 0; }
+U(GetSystemMetrics, int, int i) { NSSize s = w64_screen(); return i == 0 || i == 78 ? s.width : i == 1 || i == 79 ? s.height : i == 80 ? 1 : i == 19 ? 1 : i == 43 ? 3 : 0; }
 U(RegisterRawInputDevices, int, const uint8_t *d, uint32_t n, uint32_t sz) { for (uint32_t i = 0; i < n; i++, d += sz) { uint16_t u = *(uint16_t *)(d + 2); uint32_t rm = *(uint32_t *)(d + 4) & 1; int b = u == 2 ? 1 : u == 6 ? 2 : 0; if (rm) g_raw &= ~b; else g_raw |= b; } return 1; }
 U(GetRawInputData, uint32_t, uint64_t h, uint32_t cmd, uint8_t *o, uint32_t *n, uint32_t hs) { uint32_t i = (uint32_t)(h - 0x1000) & 255, k = g_rawq[i].kind, need = cmd == 0x10000005 ? 24 : k ? 40 : 48; if (!o) { *n = need; return 0; } if (*n < need) return ~0u; memset(o, 0, need); uint32_t hd[2] = {k ? 1 : 0, k ? 40 : 48}; memcpy(o, hd, 8); o[8] = 1; if (need == 24) return 24;
     if (k) { uint16_t v[4] = {g_rawq[i].scan & 0xff, (g_rawq[i].up ? 1 : 0) | (g_rawq[i].scan >> 8 ? 2 : 0), 0, g_rawq[i].vk}; memcpy(o + 24, v, 8); uint32_t m = g_rawq[i].up ? 0x101 : 0x100; memcpy(o + 32, &m, 4); } else { uint16_t f[2] = {g_rawq[i].btn, g_rawq[i].wheel}; memcpy(o + 28, f, 4); memcpy(o + 36, &g_rawq[i].dx, 4); memcpy(o + 40, &g_rawq[i].dy, 4); } return need; }
@@ -128,7 +128,7 @@ U(MapVirtualKeyW, uint32_t, uint32_t c, uint32_t t) { for (int i = 0; i < 128; i
 U(GetKeyboardLayout, void *, uint32_t t) { return (void *)0x4090409; }
 U(ToUnicode, int, uint32_t k, uint32_t s, void *st, uint16_t *o, int n, uint32_t f) { if (n < 1) return 0; if (k >= 'A' && k <= 'Z') o[0] = k + 32; else if (k >= '0' && k <= '9') o[0] = k; else { o[0] = 0; return 0; } return 1; }
 static void lfont(uint8_t *l) { memset(l, 0, 92); int32_t v[5] = {-12, 0, 0, 0, 400}; memcpy(l, v, 20); l[27] = 0x22; static const char a[] = "Arial"; for (int i = 0; i < 5; i++) l[28 + 2 * i] = a[i]; }
-U(SystemParametersInfoW, int, uint32_t a, uint32_t b, uint8_t *p, uint32_t f) { if (!p) return 0; int32_t w = [NSScreen mainScreen].frame.size.width, h = [NSScreen mainScreen].frame.size.height; switch (a) { case 0x30: { int32_t r[4] = {0, 25, w, h}; memcpy(p, r, 16); return 1; } case 0x1f: lfont(p); return 1; case 0x29: { int32_t v[6] = {504, 1, 17, 17, 36, 22}; uint32_t n; memcpy(&n, p, 4); if (n < 500) return 0; memset(p + 4, 0, n - 4); memcpy(p + 4, v + 1, 20); int32_t sm[2] = {22, 22}; memcpy(p + 116, sm, 8); memcpy(p + 216, sm, 8); lfont(p + 24); lfont(p + 124); lfont(p + 224); lfont(p + 316); lfont(p + 408); return 1; } case 0x68: { uint32_t v = 3; memcpy(p, &v, 4); return 1; } case 0x46: case 0x42: return 0; } return 0; }
+U(SystemParametersInfoW, int, uint32_t a, uint32_t b, uint8_t *p, uint32_t f) { if (!p) return 0; int32_t w = w64_screen().width, h = w64_screen().height; switch (a) { case 0x30: { int32_t r[4] = {0, 25, w, h}; memcpy(p, r, 16); return 1; } case 0x1f: lfont(p); return 1; case 0x29: { int32_t v[6] = {504, 1, 17, 17, 36, 22}; uint32_t n; memcpy(&n, p, 4); if (n < 500) return 0; memset(p + 4, 0, n - 4); memcpy(p + 4, v + 1, 20); int32_t sm[2] = {22, 22}; memcpy(p + 116, sm, 8); memcpy(p + 216, sm, 8); lfont(p + 24); lfont(p + 124); lfont(p + 224); lfont(p + 316); lfont(p + 408); return 1; } case 0x68: { uint32_t v = 3; memcpy(p, &v, 4); return 1; } case 0x46: case 0x42: return 0; } return 0; }
 static uint32_t regmsg(const char *n) { static char *t[512]; static int k; pthread_mutex_lock(&g_m); int i = 0; for (; i < k; i++) if (!strcmp(t[i], n)) break; if (i == k && k < 512) t[k++] = strdup(n); pthread_mutex_unlock(&g_m); return 0xc100 + i; }
 U(RegisterWindowMessageA, uint32_t, const char *n) { return regmsg(n); }
 U(RegisterWindowMessageW, uint32_t, const uint16_t *n) { char b[256]; return regmsg(nrw(n, b, 256)); }

@@ -163,10 +163,12 @@ shaders, the next build had all of them. Result: menus, new hero, town, characte
 ## 13. Test farm (2026-11-24, paused at the usage limit)
 tests/farm.json + tools/farm.py; downloads in ~/Work/pe2mac-data/farm. W64_SOFT=1 = discovery only (missing functions answer 0), never a pass.
 RUNS: DevilutionX, Chocolate Doom, Crispy Doom (35 fps; last two ran in a W64_SOFT run with no missing call logged; pictures not viewed).
-Farm 11-26 (after the 1 TB restore, full rebuild): 17 of 18 pass or run (jq rg 7za sqlite curl ffmpeg magick hb python PASS;
-chocdoom heretic crispy nx rnd openttd supertux dbb RUNS). OPEN: scummvm fails ~1 start in 3: in a failing start SDL's
-OpenGL probing makes one extra temporary window and the main window is never created (W64_TRACE=1 shows it). Next: trace
-the WGL calls in that probe. W64_CALLS now also logs D3D11/DXGI methods, but crashes ScummVM at start: fix that first.
+Farm 11-26: 18 of 18 (jq rg 7za sqlite curl ffmpeg magick hb python PASS; chocdoom heretic crispy nx rnd openttd scummvm
+supertux dbb RUNS) + traffic12 34 fps. ScummVM fixed: malloc/HeapAlloc now return zeroed memory like a fresh Windows heap;
+its graphics manager read a recycled dirty-rect count and drew before its window existed (1 start in 3). Left: 1 start in
+~60 sits in ScummVM's menu loop with no window (seen once since the fix). Debug aids: W64_CALLS (imports + COM methods,
+4M records, tools/calls.py), W64_HOOKS=<file of "absolute-address prologue-bytes"> logs into W64_CALLS,
+W64_DUMP=<prog.exe+0xRVA>:<bytes> dumps the first argument at a hooked function's first call.
 Known missing kinds: OpenGL, networking, dialogs/GDI text, Win64 older tests not rerun after this batch. No 32-bit farm program yet.
 the user: delete farm downloads/builds once done (only farm ones; keep BF2, Diablo). Nothing deleted yet.
 

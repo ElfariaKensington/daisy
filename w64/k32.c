@@ -115,7 +115,7 @@ K(WideCharToMultiByte, int, uint32_t cp, uint32_t fl, const uint16_t *s, int n, 
 K(GetProcessHeap, void *, void) { return (void *)0x7000; }
 K(HeapCreate, void *, uint32_t f, uint64_t a, uint64_t b) { return (void *)0x7010; }
 K(HeapDestroy, int, void *h) { return 1; }
-K(HeapAlloc, void *, void *h, uint32_t f, uint64_t n) { return f & 8 ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
+K(HeapAlloc, void *, void *h, uint32_t f, uint64_t n) { return calloc(1, n ? n : 1); }   /* always zeroed: see msvcrt malloc */
 K(HeapReAlloc, void *, void *h, uint32_t f, void *p, uint64_t n) { size_t old = malloc_size(p); if (f & 0x10) return n <= old ? p : 0; uint8_t *q = realloc(p, n ? n : 1); if (q && (f & 8) && n > old) memset(q + old, 0, n - old); return q; }
 K(HeapFree, int, void *h, uint32_t f, void *p) { free(p); return 1; }
 K(LocalAlloc, void *, uint32_t f, uint64_t n) { return f & 0x40 ? calloc(1, n) : malloc(n); }

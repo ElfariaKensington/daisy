@@ -22,7 +22,9 @@ W64(msvcrt, _lock, void, int n) { pthread_mutex_lock(&g_lock); }
 W64(msvcrt, _unlock, void, int n) { pthread_mutex_unlock(&g_lock); }
 W64(msvcrt, _initterm, void, WINAPI64 void (**a)(void), WINAPI64 void (**e)(void)) { for (; a < e; a++) if (*a) (*a)(); }
 W64(msvcrt, _errno, int *, void) { return &errno; }
-W64(msvcrt, malloc, void *, uint64_t n) { return malloc(n); }
+/* zeroed, like memory fresh from a Windows heap: programs read fields they never set (ScummVM's graphics manager read a
+   recycled dirty-rect count and drew before its window existed, 1 start in 3). macOS malloc hands back freed memory. */
+W64(msvcrt, malloc, void *, uint64_t n) { return calloc(1, n ? n : 1); }
 W64(msvcrt, calloc, void *, uint64_t a, uint64_t b) { return calloc(a, b); }
 W64(msvcrt, realloc, void *, void *p, uint64_t n) { return realloc(p, n); }
 W64(msvcrt, free, void, void *p) { free(p); }

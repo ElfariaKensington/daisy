@@ -60,6 +60,44 @@ static int vfmt(char *out, size_t cap, const char *f, mva ap) {
 static uint8_t g_iob[3][48];
 /* the program's stderr: a private copy of fd 2 so the program may redirect its own. Made once for all threads,
    and never closed (fclose on it only flushes), so no caller is left holding a freed FILE. */
+/* The environment a Windows program sees. It is built from scratch, not copied from the Mac: a program can log
+   it or send it to a server, and the Mac's holds the account name, the home folder, the host name, ssh addresses
+   and our own settings. A fixed Windows set comes first; a Mac variable passes only when its name is not a Mac
+   or runtime one and its value names no home folder, account or host. The runtime itself reads the real one. */
+#include <pwd.h>
+static char **g_penv; static uint64_t g_pgen; static pthread_mutex_t g_penvm = PTHREAD_MUTEX_INITIALIZER;
+static const char *const g_wenv[] = {"USERNAME=Player", "COMPUTERNAME=MAC", "USERDOMAIN=MAC", "USERPROFILE=C:\\daisy",
+    "HOMEDRIVE=C:", "HOMEPATH=\\daisy", "APPDATA=C:\\daisy\\AppData", "LOCALAPPDATA=C:\\daisy\\AppData", "OS=Windows_NT",
+    "SystemDrive=C:", "SystemRoot=C:\\Windows", "windir=C:\\Windows", "NUMBER_OF_PROCESSORS=8", "PROCESSOR_ARCHITECTURE=AMD64", 0};
+static int env_mac(const char *kv) {
+    static const char *const pre[] = {"W64_", "PE2_", "DAISY_", "SSH_", "XPC_", "__CF", "Apple_", "TERM", "SUDO_", "LC_", "LANG", "DYLD_", "MallocNano", "OBJC_", "NVMTL", "NVK_", "MTL_", 0};
+    static const char *const name[] = {"USER", "LOGNAME", "HOME", "TMPDIR", "PWD", "OLDPWD", "SHELL", "MAIL", "PATH", "DISPLAY", "SECURITYSESSIONID",
+        "LaunchInstanceID", "COMMAND_MODE", "SHLVL", "_", "HOSTNAME", "HOST", "EDITOR", "PAGER", "VISUAL", "MANPATH", "INFOPATH", "HOMEBREW_PREFIX", "HOMEBREW_CELLAR", "HOMEBREW_REPOSITORY", 0};
+    const char *eq = strchr(kv, '='); size_t nl = eq ? (size_t)(eq - kv) : strlen(kv);
+    for (int i = 0; pre[i]; i++) if (!strncmp(kv, pre[i], strlen(pre[i]))) return 1;
+    for (int i = 0; name[i]; i++) if (strlen(name[i]) == nl && !strncasecmp(kv, name[i], nl)) return 1;
+    for (int i = 0; g_wenv[i]; i++) if (!strncasecmp(kv, g_wenv[i], nl) && g_wenv[i][nl] == '=') return 1;   /* ours wins */
+    const char *v = eq ? eq + 1 : ""; char h[256] = {0}; gethostname(h, sizeof h - 1); char *d = strchr(h, '.'); if (d) *d = 0;
+    struct passwd *pw = getpwuid(getuid());
+    const char *bad[] = {"/Users/", "/Volumes/", "/private/", "/var/", "/tmp/", "/opt/", pw ? pw->pw_name : 0, pw ? pw->pw_gecos : 0, pw ? pw->pw_dir : 0, h[0] ? h : 0};
+    for (int i = 0; i < 10; i++) if (bad[i] && strlen(bad[i]) > 1 && strcasestr(v, bad[i])) return 1;
+    return 0;
+}
+static void penv_build(void) {   /* called with g_penvm held; an old array is kept, a program may still hold it */
+    extern char **environ; int n = 0, k = 0; while (environ[n]) n++; int w = 0; while (g_wenv[w]) w++;
+    char **o = calloc(n + w + 1, sizeof *o);
+    for (int i = 0; i < w; i++) o[k++] = (char *)g_wenv[i];
+    for (int i = 0; i < n; i++) if (!env_mac(environ[i])) o[k++] = strdup(environ[i]);
+    g_penv = o; g_pgen++;
+}
+char **w64_penv(void) { pthread_mutex_lock(&g_penvm); if (!g_penv) penv_build(); char **r = g_penv; pthread_mutex_unlock(&g_penvm); return r; }
+void w64_penv_changed(void) { pthread_mutex_lock(&g_penvm); penv_build(); pthread_mutex_unlock(&g_penvm); }
+const char *w64_pgetenv(const char *n) {   /* Windows names are case-insensitive */
+    if (!n) return 0; size_t l = strlen(n); char **e = w64_penv();
+    for (int i = 0; e[i]; i++) if (!strncasecmp(e[i], n, l) && e[i][l] == '=') return e[i] + l + 1;
+    return 0;
+}
+static int penv_set(int r) { w64_penv_changed(); return r; }
 static FILE *g_errf; static void g_err_make(void) { g_errf = fdopen(dup(2), "w"); if (!g_errf) g_errf = stderr; else setvbuf(g_errf, 0, _IONBF, 0); }
 static FILE *g_err(void) { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, g_err_make); return g_errf; }
 static FILE *F(void *p) { if (p == g_iob[0]) return stdin; if (p == g_iob[1]) return stdout; if (p == g_iob[2]) return g_err(); return p; }
@@ -123,7 +161,7 @@ static void st(uint8_t *o, const struct stat *s) { memset(o, 0, 56); uint16_t m 
 C(_stat64, int, const char *p, uint8_t *o) { struct stat s; if (stat(path(p), &s)) return -1; st(o, &s); return 0; }
 C(_fstat64, int, int d, uint8_t *o) { struct stat s; if (fstat(d, &s)) return -1; st(o, &s); return 0; }
 C(_utime64, int, const char *p, const int64_t *t) { struct utimbuf u = {t ? t[0] : time(0), t ? t[1] : time(0)}; return utime(path(p), &u); }
-C(__getmainargs, int, int *c, char ***v, char ***e, int g, void *s) { extern char **environ; *c = w64_argc; *v = w64_argv; *e = environ; return 0; }
+C(__getmainargs, int, int *c, char ***v, char ***e, int g, void *s) { *c = w64_argc; *v = w64_argv; *e = w64_penv(); return 0; }
 static char **g_env0; static int g_fm = 0x8000, g_cm;
 W64ADDR(msvcrt, __initenv, &g_env0)
 W64ADDR(msvcrt, _fmode, &g_fm)
@@ -138,7 +176,7 @@ C(_cexit, void, void) { run_ax(); fflush(0); }
 C(exit, void, int c) { run_ax(); exit(c); }
 C(_exit, void, int c) { fflush(0); _exit(c); }
 C(terminate, void, void) { fprintf(stderr, "w64: terminate()\n"); abort(); }
-C(getenv, char *, const char *n) { return getenv(n); }
+C(getenv, char *, const char *n) { return (char *)w64_pgetenv(n); }
 C(system, int, const char *s) { return s ? -1 : 0; }
 C(signal, void *, int s, void *h) { return 0; }
 C(_XcptFilter, int, uint32_t c, void *p) { return 0; }
@@ -349,8 +387,8 @@ C(__p___wargv, uint16_t ***, void) { if (!g_wargv) { g_wargv = calloc(w64_argc +
 C(__p__acmdln, char **, void) { w64_cmdline(); static char *p; p = (char *)w64_cmdline(); return &p; }
 C(__p__commode, int *, void) { return &g_cm; }
 C(__p__fmode, int *, void) { return &g_fm; }
-C(__p__environ, char ***, void) { extern char **environ; return &environ; }
-C(__p__wenviron, uint16_t ***, void) { static uint16_t **w; extern char **environ; if (!w) { int n = 0; while (environ[n]) n++; w = calloc(n + 1, 8); for (int i = 0; i < n; i++) { size_t l = strlen(environ[i]); w[i] = malloc(l * 2 + 2); for (size_t k = 0; k <= l; k++) w[i][k] = (uint8_t)environ[i][k]; } } return &w; }
+C(__p__environ, char ***, void) { w64_penv(); return &g_penv; }
+C(__p__wenviron, uint16_t ***, void) { static uint16_t **w; static uint64_t gen; char **environ = w64_penv(); if (!w || gen != g_pgen) { gen = g_pgen; int n = 0; while (environ[n]) n++; w = calloc(n + 1, 8); for (int i = 0; i < n; i++) { size_t l = strlen(environ[i]); w[i] = malloc(l * 2 + 2); for (size_t k = 0; k <= l; k++) w[i][k] = (uint8_t)environ[i][k]; } } return &w; }
 static char g_wmcmd[4096]; static uint16_t g_wmw[4096];
 C(_get_narrow_winmain_command_line, char *, void) { const char *c = w64_cmdline(); if (*c == '"') { c = strchr(c + 1, '"'); c = c ? c + 1 : ""; } while (*c == ' ') c++; snprintf(g_wmcmd, 4096, "%s", c); return g_wmcmd; }
 C(_get_wide_winmain_command_line, uint16_t *, void) { char *c = w_msvcrt__get_narrow_winmain_command_line(); int i = 0; for (; c[i]; i++) g_wmw[i] = (uint8_t)c[i]; g_wmw[i] = 0; return g_wmw; }
@@ -476,10 +514,10 @@ C(isblank, int, int c) { return c == ' ' || c == '\t'; }
 C(strtok, char *, char *s, const char *d) { static __thread char *c; return strtok_r(s, d, &c); }
 C(_memccpy, void *, void *d, const void *s, int c, uint64_t n) { return memccpy(d, s, c, n); }
 C(__strncnt, uint64_t, const char *s, uint64_t n) { return strnlen(s, n); }
-C(_wgetenv, uint16_t *, const uint16_t *n) { char *v = getenv(nrw(n)); if (!v) return 0; static __thread uint16_t b[2048]; int i = 0; for (; v[i] && i < 2047; i++) b[i] = (uint8_t)v[i]; b[i] = 0; return b; }
-C(_putenv, int, char *s) { return putenv(strdup(s)); }
-C(_wputenv, int, const uint16_t *s) { return putenv(w2n(s)); }
-C(getenv_s, int, uint64_t *r, char *o, uint64_t n, const char *v) { char *e = getenv(v); *r = e ? strlen(e) + 1 : 0; if (e && o && strlen(e) < n) strcpy(o, e); return 0; }
+C(_wgetenv, uint16_t *, const uint16_t *n) { const char *v = w64_pgetenv(nrw(n)); if (!v) return 0; static __thread uint16_t b[2048]; int i = 0; for (; v[i] && i < 2047; i++) b[i] = (uint8_t)v[i]; b[i] = 0; return b; }
+C(_putenv, int, char *s) { return penv_set(putenv(strdup(s))); }
+C(_wputenv, int, const uint16_t *s) { return penv_set(putenv(w2n(s))); }
+C(getenv_s, int, uint64_t *r, char *o, uint64_t n, const char *v) { const char *e = w64_pgetenv(v); *r = e ? strlen(e) + 1 : 0; if (e && o && strlen(e) < n) strcpy(o, e); return 0; }
 C(rand_s, int, uint32_t *o) { arc4random_buf(o, 4); return 0; }
 C(_byteswap_ushort, uint16_t, uint16_t v) { return __builtin_bswap16(v); }
 C(_byteswap_ulong, uint32_t, uint32_t v) { return __builtin_bswap32(v); }

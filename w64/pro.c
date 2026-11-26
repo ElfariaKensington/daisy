@@ -129,8 +129,9 @@ C(llroundf, int64_t, float x) { return llroundf(x); }
 C(strtoumax, uint64_t, const char *s, char **e, int b) { return strtoull(s, e, b); }
 C(btowc, uint16_t, int c) { return c >= 0 && c < 128 ? c : 0xffff; }
 C(wctob, int, uint16_t c) { return c < 128 ? c : -1; }
-C(_putenv_s, int, const char *n, const char *v) { return *v ? setenv(n, v, 1) : unsetenv(n); }
-C(_wputenv_s, int, const uint16_t *n, const uint16_t *v) { char a[512], b[4096]; if (!w64_wide(n, a, 512) || !w64_wide(v, b, 4096)) return 22; return *b ? setenv(a, b, 1) : unsetenv(a); }
+const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);
+C(_putenv_s, int, const char *n, const char *v) { int r = *v ? setenv(n, v, 1) : unsetenv(n); w64_penv_changed(); return r; }
+C(_wputenv_s, int, const uint16_t *n, const uint16_t *v) { char a[512], b[4096]; if (!w64_wide(n, a, 512) || !w64_wide(v, b, 4096)) return 22; int r = *b ? setenv(a, b, 1) : unsetenv(a); w64_penv_changed(); return r; }
 C(_set_thread_local_invalid_parameter_handler, void *, void *h) { static __thread void *o; void *p = o; o = h; return p; }
 C(_create_locale, void *, int c, const char *l) { return (void *)1; }
 C(_free_locale, void, void *l) {}
@@ -175,7 +176,7 @@ NO(shell32, SHGetFileInfoW, 0, 0) NO(shell32, SHGetStockIconInfo, 0, 0x80004005)
 NO(wtsapi32, WTSQuerySessionInformationW, 0, 0) NO(KERNEL32, GetGeoInfoW, 0, 0) NO(KERNEL32, GetUserGeoID, 0, 244) NO(KERNEL32, FindFirstChangeNotificationW, 50, ~0ull) NO(KERNEL32, GetVolumePathNamesForVolumeNameW, 18, 0) NO(KERNEL32, GetVolumeNameForVolumeMountPointW, 18, 0) NO(KERNEL32, CheckRemoteDebuggerPresent, 0, 0) NO(KERNEL32, WTSGetActiveConsoleSessionId, 0, 1) NO(KERNEL32, GetProductInfo, 0, 0) NO(KERNEL32, SetSearchPathMode, 0, 1) NO(KERNEL32, RegisterWaitForSingleObject, 50, 0) NO(KERNEL32, UnregisterWaitEx, 0, 1) NO(KERNEL32, DisconnectNamedPipe, 0, 0)
 W64(KERNEL32, NtQueryTimerResolution, uint32_t, uint32_t *a, uint32_t *b, uint32_t *c) { *a = 156250; *b = 5000; *c = 10000; return 0; }
 NO(gdi32, SetGraphicsMode, 0, 1) NO(gdi32, SetWorldTransform, 0, 1) NO(gdi32, SetLayout, 0, 0) NO(gdi32, AddFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontMemResourceEx, 0, 0) NO(gdi32, RemoveFontResourceExW, 0, 0)
-C(_get_initial_narrow_environment, char **, void) { extern char **environ; return environ; }
+C(_get_initial_narrow_environment, char **, void) { return w64_penv(); }
 C(copysignf, float, float a, float b) { return copysignf(a, b); }
 C(_get_timezone, int, int *o) { time_t t = time(0); struct tm m; localtime_r(&t, &m); *o = -(int)m.tm_gmtoff; return 0; }
 C(_wgetdcwd, uint16_t *, int d, uint16_t *b, int n) { if (b && n < 9) { errno = ERANGE; return 0; } if (!b) { n = n > 9 ? n : 9; b = malloc(n * 2); } n2w("C:\\daisy", b, n); return b; }
@@ -183,7 +184,7 @@ C(_wgetdcwd, uint16_t *, int d, uint16_t *b, int n) { if (b && n < 9) { errno = 
 static WINAPI64 uint32_t nosec(void) { return 0x80090302u; }
 W64(secur32, InitSecurityInterfaceA, void *, void) { static void *t[40]; if (!t[0]) { for (int i = 1; i < 40; i++) t[i] = (void *)nosec; *(uint32_t *)t = 1; } return t; }
 W64(secur32, InitSecurityInterfaceW, void *, void) { return w_secur32_InitSecurityInterfaceA(); }
-C(_wgetenv_s, int, uint64_t *n, uint16_t *o, uint64_t k, const uint16_t *v) { char b[256]; *n = 0; if (!w64_wide(v, b, 256)) return 22; const char *e = getenv(b); if (!e) { if (o && k) o[0] = 0; return 0; } uint64_t l = strlen(e) + 1; *n = l; if (!o) return 0; if (k < l) return 34; n2w(e, o, (int)k); return 0; }
+C(_wgetenv_s, int, uint64_t *n, uint16_t *o, uint64_t k, const uint16_t *v) { char b[256]; *n = 0; if (!w64_wide(v, b, 256)) return 22; const char *e = w64_pgetenv(b); if (!e) { if (o && k) o[0] = 0; return 0; } uint64_t l = strlen(e) + 1; *n = l; if (!o) return 0; if (k < l) return 34; n2w(e, o, (int)k); return 0; }
 W64(KERNEL32, PathAllocCanonicalize, uint32_t, const uint16_t *p, uint32_t f, uint16_t **o) { uint16_t *b = malloc(4096); uint32_t r = w_KERNEL32_PathCchCombineEx(b, 2048, p, 0, 0); if (r) { free(b); *o = 0; return r; } *o = b; return 0; }
 NO(KERNEL32, RoGetActivationFactory, 0, 0x80040154) NO(KERNEL32, RoInitialize, 0, 0) NO(KERNEL32, RoUninitialize, 0, 0) NO(KERNEL32, NtSetTimerResolution, 0, 0)
 W64(ole32, CoIncrementMTAUsage, uint32_t, void **c) { *c = (void *)1; return 0; }

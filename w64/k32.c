@@ -139,7 +139,8 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
 int w64_is_code(uint64_t a) { if (!w64_jit()) return 0; for (int i = 0; i < 16384; i++) if (g_va[i].n && a - g_va[i].a < g_va[i].n) return 1; return 0; }
 K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < 16384; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } if (mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
-K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = getenv(n); if (!v) { err(203); return 0; } return snprintf(b, c, "%s", v); }
+const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);
+K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = w64_pgetenv(n); if (!v) { err(203); return 0; } return snprintf(b, c, "%s", v); }
 K(OutputDebugStringA, void, const char *s) { fprintf(stderr, "%s", s); }
 K(GetVersion, uint32_t, void) { return 0x4a61000a; }
 K(lstrcmpiA, int, const char *a, const char *b) { return strcasecmp(a, b); }
@@ -294,7 +295,7 @@ K(GlobalFree, void *, void *p) { free(p); return 0; }
 K(GetExitCodeThread, int, obj *o, uint32_t *c) { *c = o->done ? o->code : 259; return 1; }
 K(SleepEx, uint32_t, uint32_t ms, int a) { usleep(ms * 1000); return 0; }
 K(EnumResourceNamesW, int, void *m, void *t, void *f, int64_t l) { err(1813); return 0; }
-K(SetEnvironmentVariableA, int, const char *n, const char *v) { return v ? !setenv(n, v, 1) : !unsetenv(n); }
+K(SetEnvironmentVariableA, int, const char *n, const char *v) { int r = v ? !setenv(n, v, 1) : !unsetenv(n); w64_penv_changed(); return r; }
 K(GetLocaleInfoA, int, uint32_t l, uint32_t t, char *o, int n) { const char *v = (t & 0xffff) == 0x59 ? "en" : (t & 0xffff) == 0x5a ? "US" : "en"; if (n) snprintf(o, n, "%s", v); return (int)strlen(v) + 1; }
 K(GetTimeZoneInformation, uint32_t, uint8_t *o) { memset(o, 0, 172); time_t t = time(0); struct tm *l = localtime(&t); int32_t b = (int32_t)(-l->tm_gmtoff / 60); memcpy(o, &b, 4); return 0; }
 K(GetSystemTime, void, uint16_t *o) { struct timeval v; gettimeofday(&v, 0); struct tm *t = gmtime(&v.tv_sec); o[0] = t->tm_year + 1900; o[1] = t->tm_mon + 1; o[2] = t->tm_wday; o[3] = t->tm_mday; o[4] = t->tm_hour; o[5] = t->tm_min; o[6] = t->tm_sec; o[7] = v.tv_usec / 1000; }
@@ -333,10 +334,10 @@ K(SetConsoleTextAttribute, int, void *h, uint16_t a) { return 1; }
 K(SetStdHandle, int, uint32_t n, uint64_t h) { return 1; }
 K(lstrlenW, int, const uint16_t *s) { int n = 0; while (s && s[n]) n++; return n; }
 K(lstrlenA, int, const char *s) { return s ? (int)strlen(s) : 0; }
-K(GetEnvironmentStringsW, uint16_t *, void) { extern char **environ; size_t n = 1; for (int i = 0; environ[i]; i++) n += strlen(environ[i]) + 1; uint16_t *o = calloc(n + 1, 2), *p = o; for (int i = 0; environ[i]; i++) { for (char *c = environ[i]; *c; c++) *p++ = (uint8_t)*c; *p++ = 0; } return o; }
+K(GetEnvironmentStringsW, uint16_t *, void) { char **environ = w64_penv(); size_t n = 1; for (int i = 0; environ[i]; i++) n += strlen(environ[i]) + 1; uint16_t *o = calloc(n + 1, 2), *p = o; for (int i = 0; environ[i]; i++) { for (char *c = environ[i]; *c; c++) *p++ = (uint8_t)*c; *p++ = 0; } return o; }
 K(FreeEnvironmentStringsW, int, void *p) { free(p); return 1; }
-K(GetEnvironmentVariableW, uint32_t, const uint16_t *n, uint16_t *o, uint32_t c) { char b[256]; if (!wide(n, b, 256)) return 0; const char *v = getenv(b); if (!v) { err(203); return 0; } uint32_t l = (uint32_t)strlen(v); if (l >= c) return l + 1; for (uint32_t i = 0; i <= l; i++) o[i] = (uint8_t)v[i]; return l; }
-K(SetEnvironmentVariableW, int, const uint16_t *n, const uint16_t *v) { char a[256], b[2048]; if (!wide(n, a, 256)) return 0; if (!v) return !unsetenv(a); return wide(v, b, 2048) && !setenv(a, b, 1); }
+K(GetEnvironmentVariableW, uint32_t, const uint16_t *n, uint16_t *o, uint32_t c) { char b[256]; if (!wide(n, b, 256)) return 0; const char *v = w64_pgetenv(b); if (!v) { err(203); return 0; } uint32_t l = (uint32_t)strlen(v); if (l >= c) return l + 1; for (uint32_t i = 0; i <= l; i++) o[i] = (uint8_t)v[i]; return l; }
+K(SetEnvironmentVariableW, int, const uint16_t *n, const uint16_t *v) { char a[256], b[2048]; if (!wide(n, a, 256)) return 0; int r = !v ? !unsetenv(a) : wide(v, b, 2048) && !setenv(a, b, 1); w64_penv_changed(); return r; }
 K(ExpandEnvironmentStringsW, uint32_t, const uint16_t *s, uint16_t *o, uint32_t n) { uint32_t l = w_KERNEL32_lstrlenW(s); if (o && l < n) memcpy(o, s, l * 2 + 2); return l + 1; }
 K(SetCurrentDirectoryW, int, const uint16_t *p) { char b[1024], q[1024]; return wide(p, b, 1024) && hpath(b, q, 1024) && !chdir(q); }
 K(FindFirstFileExW, uint64_t, const uint16_t *n, int l, uint8_t *o, int s, void *f, uint32_t fl) { return w_KERNEL32_FindFirstFileW(n, o); }

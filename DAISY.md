@@ -181,9 +181,18 @@ Packed: tools/pack64.sh -> Desktop/DAISY Games on the 256.
 Design, stated plainly: 64-bit programs keep their own machine code; Windows and Direct3D calls land in our Mac code while it
 runs (w64/). Shaders are done at build. OpenGL was written and REMOVED: it would compile game shaders during play.
 Networking is real sockets but untested against a remote host. Fake answers found and fixed: file listing, socket calls, localeconv.
-OPEN review findings (the user: skip for now): g_err stream lifetime, TLS slot 0 for threads made before the program loads,
-function-table lock, DLL file names in generated assembly.
-TODO: D3D9 64-bit, D3D12, Vulkan, .NET, 16-bit, XAudio2, gamepads, dialogs, more 32-bit programs.
+Review findings above were fixed on 2026-11-26 (g_err, TLS for earlier threads, function-table lock, DLL names as bytes).
+
+## 15. Windows features, measured from the code (2026-11-26)
+64-bit has: Direct3D 9 (below), 11 and 12, DXGI, XInput (GameController), XAudio2 2.7-2.9, WASAPI, X3DAudio, DirectSound
+(below), DirectInput 8, waveOut, dialogs, file pickers, MessageBox, GDI text and fonts.
+- Direct3D 9, 64-bit: PROVEN, tests/d3d9 8 of 8 on the test Mac (clear and readback, pre-transformed and vertex-buffer
+  triangles, a ps_2_0 shader, Present); 5 of 8 without the build-time shader library. The runtime's D3D9 sources build a
+  second time with DAISY_W64 (w64/d9compat.h); typed entry points come from d3d9.h through tools/gen_d3d9_w64.py.
+- DirectSound, 64-bit: PROVEN, tests/dsound 7 of 7 (buffer, lock, play cursor, notify event, status).
+- Fixed for both builds: default viewport cleared at CreateDevice; untextured fixed-function stage reads white;
+  ps1.x texm3x2tex / texm3x3 / texm3x3tex / texm3x3spec / texm3x3vspec / texdp3 / texdp3tex (all 750 BF2 shaders compile).
+TODO: Vulkan (needs a Vulkan-on-Metal layer and build-time SPIR-V conversion), .NET (needs a CLR), 16-bit.
 
 ## Geometry shaders and tessellation (Direct3D 12)
 `tools/stagemerge.py` joins vertex + geometry, or vertex + hull + domain, into one vertex shader at build; it reads its own vertices.

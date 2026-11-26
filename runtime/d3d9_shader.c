@@ -474,14 +474,42 @@ static void emit_insn(gen *g, int k, int depth) {
         snprintf(d, sizeof d, in->op == 69 ? "float4(%s.w, %s.x, 0.0, 1.0)" : in->op == 70 ? "float4(%s.y, %s.z, 0.0, 1.0)" : "float4(%s.xyz, 1.0)", r, r);
         sample(g, e, sizeof e, sn, d, 0, 0, 0); store(g, in, e); return;
     }
-    case 71: case 73: {                                             /* texm3x2pad / texm3x3pad: one row of the matrix */
-        int dn = in->dst.tok & 0x7ff; char r[96]; reg_name(g, r, sizeof r, S[0].tok, 0, 0);
-        sbf(g->b, "    tm[%d] = dot(tc%d.xyz, %s.xyz);\n", in->op == 71 ? (p->ins[k + 1].op == 72 ? 0 : 0) + (dn - (p->ins[k].dst.tok & 0x7ff)) : 0, dn, r);
-        /* rows are numbered by the order of pad instructions */
+    /* ps1.1-1.3 texture matrix ops. texm3x2pad/texm3x3pad tN, tS compute one row, dot(texcoord N, tS); the last
+       instruction of the group (its register is the pad's + rows - 1) computes the final row and uses all of them.
+       A pad's row is its register minus the group's first register. */
+    case 71: case 73: {
+        int dn = in->dst.tok & 0x7ff, last = -1, rows = in->op == 71 ? 2 : 3; char r[96]; reg_name(g, r, sizeof r, S[0].tok, 0, 0);
+        for (int j = k + 1; j < p->nins && j < k + 3; j++) { int o = p->ins[j].op; if (o == 72 || o == 74 || o == 76 || o == 77 || o == 84 || o == 86) { last = p->ins[j].dst.tok & 0x7ff; break; } }
+        int row = last < 0 ? 0 : dn - (last - rows + 1); if (row < 0 || row >= rows) row = 0;
+        sbf(g->b, "    tm[%d] = dot(tc%d.xyz, %s.xyz);\n", row, dn, r);
         return;
     }
-    case 72: case 74: case 86: case 76: case 77: case 84: case 83: case 85: case 87:
-        sbf(g->b, "    /* ps1.x matrix/depth texture op %d not supported */\n", in->op);
+    case 72: case 74: case 86: case 76: case 77: case 84: {
+        int dn = in->dst.tok & 0x7ff, rows = in->op == 72 || in->op == 84 ? 2 : 3; char r[96]; reg_name(g, r, sizeof r, S[0].tok, 0, 0);
+        sbf(g->b, "    tm[%d] = dot(tc%d.xyz, %s.xyz);\n", rows - 1, dn, r);
+        if (in->op == 72) { sample(g, e, sizeof e, dn, "float4(tm[0], tm[1], 0.0, 1.0)", 0, 0, 0); store(g, in, e); return; }   /* texm3x2tex */
+        if (in->op == 84) {                                         /* texm3x2depth: z/w into the register; depth output is not written */
+            snprintf(e, sizeof e, "float4(tm[1] == 0.0 ? 1.0 : tm[0] / tm[1])"); store(g, in, e); return; }
+        if (in->op == 86) { store(g, in, "float4(tm[0], tm[1], tm[2], 1.0)"); return; }                                          /* texm3x3 */
+        if (in->op == 74) { sample(g, e, sizeof e, dn, "float4(tm[0], tm[1], tm[2], 1.0)", 0, 0, 0); store(g, in, e); return; }  /* texm3x3tex */
+        /* texm3x3spec (eye from a constant) / texm3x3vspec (eye from the three texcoords' w): reflect the eye about the normal */
+        char eye[160];
+        if (in->op == 76) { char c[96]; src(g, c, sizeof c, &S[1]); snprintf(eye, sizeof eye, "(%s).xyz", c); }
+        else snprintf(eye, sizeof eye, "float3(tc%d.w, tc%d.w, tc%d.w)", dn - 2, dn - 1, dn);
+        sbf(g->b, "    { float3 n = float3(tm[0], tm[1], tm[2]), ey = %s; float3 rf = 2.0 * n * dot(n, ey) / max(dot(n, n), 1e-20) - ey;\n", eye);
+        sample(g, e, sizeof e, dn, "float4(rf, 1.0)", 0, 0, 0); store(g, in, e); sbf(g->b, "    }\n");
+        return;
+    }
+    case 83: {                                                      /* texdp3tex: sample at (dot(texcoord, src), 0) */
+        int dn = in->dst.tok & 0x7ff; char r[96], co[200]; reg_name(g, r, sizeof r, S[0].tok, 0, 0);
+        snprintf(co, sizeof co, "float4(dot(tc%d.xyz, %s.xyz), 0.0, 0.0, 1.0)", dn, r); sample(g, e, sizeof e, dn, co, 0, 0, 0); store(g, in, e); return;
+    }
+    case 85: {                                                      /* texdp3: the dot product, replicated */
+        int dn = in->dst.tok & 0x7ff; char r[96]; reg_name(g, r, sizeof r, S[0].tok, 0, 0);
+        snprintf(e, sizeof e, "float4(dot(tc%d.xyz, %s.xyz))", dn, r); store(g, in, e); return;
+    }
+    case 87:
+        sbf(g->b, "    /* ps1.4 texdepth not supported */\n");
         snprintf(p->err, sizeof p->err, "unsupported ps1.x texture op %d", in->op);
         return;
     default:

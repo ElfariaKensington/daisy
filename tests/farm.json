@@ -142,7 +142,9 @@
    "W64_ARGS=--gfx-mode=surfacesdl"
   ],
   "gui": 1,
-  "secs": 25
+  "secs": 25,
+  "shot": 10,
+  "window": 1
  },
  {
   "name": "supertux",
@@ -227,5 +229,14 @@
    "W64_ARGS=test.db"
   ],
   "window": 1
+ },
+ {
+  "name": "npp",
+  "dir": "npp",
+  "exe": "notepad++.exe",
+  "gui": 1,
+  "window": 1,
+  "secs": 25,
+  "plugins": 1
  }
 ]

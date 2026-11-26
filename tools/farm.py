@@ -20,7 +20,10 @@ for e in L:
         if 'rwx' not in o.split('\n')[0:1][0] and not re.search(r'-rwx', o): why = 'build: ' + ' '.join(bad)[:200] + (o[-150:] if not bad else ''); break
         if e.get('gui'):
             ev = ' '.join(e.get('env', []) + (['W64_SOFT=1'] if os.environ.get('W64_SOFT') else [])) + (f" W64_TEST_EVENTS='{e['events']}'" if 'events' in e else '')
-            o = sh(f'T=400 {H}/tools/run64.sh {n} {e.get("secs", 20)} W64_SHOT_AT=60 {ev}' if ev.strip() else f'T=400 {H}/tools/run64.sh {n} {e.get("secs", 20)} W64_SHOT_AT=60', 200)
+            # a program that redraws only when something changes (ScummVM's menu) may present fewer than 60 frames: its entry
+            # sets "shot" lower and "window", so a captured frame counts as proof instead of the 60-frame line
+            sa = e.get('shot', 60)
+            o = sh(f'T=400 {H}/tools/run64.sh {n} {e.get("secs", 20)} W64_SHOT_AT={sa} {ev}' if ev.strip() else f'T=400 {H}/tools/run64.sh {n} {e.get("secs", 20)} W64_SHOT_AT={sa}', 200)
             before = len(os.listdir(learn)); sh(['rsync', '-a', f'daisy-host:pe2mac-run/app_{n}/learn/', learn + '/']); new = len(os.listdir(learn)) - before
             m = re.search(r'MISSING (\S+) called', o); allm = sorted(set(re.findall(r'MISSING (\S+) called', o))); fps = re.findall(r'([\d.]+) fps', o); alive = 'alive 1' in o
             why = ('missing ' + ' '.join(x.split('!')[1] for x in allm) + ' ' if m else '') + ' '.join(re.findall(r'UNHANDLED[^\n]*', o))[:120] + (f' fps {fps[-1]}' if fps else '') + ('' if alive else ' exited') + f' shaders {len(os.listdir(learn))}'

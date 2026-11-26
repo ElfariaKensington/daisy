@@ -47,6 +47,7 @@ W64(KERNEL32, GetPrivateProfileStringW, uint32_t, const uint16_t *sec, const uin
     if (m < 0) { if (!def) { out[0] = 0; err(2); return 0; } char d[4096]; w64_wide(def, d, sizeof d); char *a = d, *b = d + strlen(d); trim(&a, &b); m = (int)(b - a); memcpy(v, a, m); }
     int w = towide(v, m, out, (int)n - 1); out[w] = 0; return w; }
 
+W64(KERNEL32, GetPrivateProfileSectionNamesW, uint32_t, uint16_t *out, uint32_t n, const uint16_t *fn) { return w_KERNEL32_GetPrivateProfileStringW(0, 0, 0, out, n, fn); }
 W64(KERNEL32, GetPrivateProfileIntW, uint32_t, const uint16_t *sec, const uint16_t *key, int def, const uint16_t *fn) {
     uint16_t b[64]; WINAPI64 uint32_t w_KERNEL32_GetPrivateProfileStringW(const uint16_t *, const uint16_t *, const uint16_t *, uint16_t *, uint32_t, const uint16_t *);
     if (!w_KERNEL32_GetPrivateProfileStringW(sec, key, 0, b, 64, fn)) return def; char a[64]; w64_wide(b, a, 64); return (uint32_t)strtol(a, 0, 0); }

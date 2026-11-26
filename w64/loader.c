@@ -79,7 +79,7 @@ static void *missing_stub(const char *what) { if (g_nmiss == 4096) { fprintf(std
 #include <sys/mman.h>
 #include <fcntl.h>
 static uint8_t *g_calls; static uint64_t g_calln;
-static WINAPI64 void calllog(const char *n, uint64_t ret) { uint64_t k = __atomic_fetch_add(&g_calln, 1, __ATOMIC_RELAXED); uint8_t *r = g_calls + (k & 0xfffff) * 64; *(uint64_t *)r = k; *(uint32_t *)(r + 8) = *(uint32_t *)(w64_teb() + 0x48); *(uint64_t *)(r + 16) = ret; const char *e = strchr(n, '!'); e = e ? e + 1 : n; int i = 0; for (; e[i] && i < 39; i++) r[24 + i] = e[i]; r[24 + i] = 0; }
+static WINAPI64 void calllog(const char *n, uint64_t ret) { uint64_t k = __atomic_fetch_add(&g_calln, 1, __ATOMIC_RELAXED); uint8_t *r = g_calls + (k & 0xfffff) * 64; *(uint64_t *)r = k; uint8_t *tb = w64_teb(); *(uint32_t *)(r + 8) = tb ? *(uint32_t *)(tb + 0x48) : 0;   /* Mac threads (main queue) have no thread block */ *(uint64_t *)(r + 16) = ret; const char *e = strchr(n, '!'); e = e ? e + 1 : n; int i = 0; for (; e[i] && i < 39; i++) r[24 + i] = e[i]; r[24 + i] = 0; }
 /* W64_REGS=1: every call is also checked for the registers a Windows call must keep */
 __asm__(".text\n.globl _w64_chk_in\n_w64_chk_in:\n"   /* r10 = name, r11 = function */
 " push %rax\n push %rcx\n push %rdx\n push %r8\n push %r9\n push %r11\n push %r15\n push %r14\n push %r13\n push %r12\n push %rdi\n push %rsi\n push %rbp\n push %rbx\n sub $0x80,%rsp\n movups %xmm4,0x60(%rsp)\n movups %xmm5,0x70(%rsp)\n movups %xmm0,0x20(%rsp)\n movups %xmm1,0x30(%rsp)\n movups %xmm2,0x40(%rsp)\n movups %xmm3,0x50(%rsp)\n"
@@ -97,6 +97,8 @@ static void *traced(const char *name, void *f) { static uint8_t *p, *end; if (p 
     B(0xff, 0xd0, 0x0f, 0x10, 0x44, 0x24, 0x20, 0x0f, 0x10, 0x4c, 0x24, 0x30, 0x0f, 0x10, 0x54, 0x24, 0x40, 0x0f, 0x10, 0x5c, 0x24, 0x50, 0x48, 0x83, 0xc4, 0x60, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58, 0x49, 0xba); memcpy(c, &f, 8); c += 8; B(0x41, 0xff, 0xe2); p = s + ((c - s + 15) & ~15); return s; }
 static void hooks(const w64_mod *m) { const char *h = getenv("W64_HOOKS"); if (!h) return; FILE *f = fopen(h, "r"); if (!f) return; char l[64]; int n = 0; while (fgets(l, 64, f)) { uint64_t ad; int k; if (sscanf(l, "%llx %d", &ad, &k) != 2 || ad < m->base || ad >= m->base + m->size) continue; static uint8_t *p, *end; if (p + 80 > end) { p = mmap(0, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0); end = p + (1 << 20); } uint8_t *s = p; p += 80; memcpy(s, (void *)ad, k); uint8_t *c = s + k; uint64_t back = ad + k; memcpy(c, "\xff\x25\0\0\0\0", 6); memcpy(c + 6, &back, 8); char *nm; asprintf(&nm, "%s+%#llx", m->name, ad - m->base); uint8_t *ck = checked(nm, s);
     mprotect((void *)(ad & ~4095ull), 8192, PROT_READ | PROT_WRITE | PROT_EXEC); uint8_t *d = (void *)ad; uint64_t to = (uint64_t)ck; d[0] = 0x50; d[1] = 0x48; d[2] = 0xb8; memcpy(d + 3, &to, 8); memcpy(d + 11, "\x48\x87\x04\x24\xc3", 5); n++; } fclose(f); if (n) fprintf(stderr, "w64: %d functions hooked in %s\n", n, m->name); }
+/* COM methods (Direct3D, DXGI) are not imports: their tables are built later, so the call log wraps them here too */
+void *w64_trace_method(const char *iface, const char *m, void *f) { if (!g_calls || !f) return f; char *w; asprintf(&w, "%s!%s.%s", iface, iface, m); return traced(w, f); }
 const w64_mod *w64_mod_at(uint64_t);
 int w64_load(const w64_mod *m) {
     uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], dly = nt[(24 + 112 + 104) / 4], miss = 0, n = 0;
@@ -112,7 +114,8 @@ int w64_load(const w64_mod *m) {
             for (int i = 0; !f && !from && i < g_nmods; i++) if (!strncasecmp(g_mods[i]->name, "vcruntime", 9)) f = w64_export(g_mods[i], fn);
             if (!f && !from && !strcmp(fn, "__CxxFrameHandler")) for (int i = 0; !f && i < g_nmods; i++) f = w64_export(g_mods[i], "__CxxFrameHandler3");
             if (!f) { char *w; asprintf(&w, "%s!%s", dll, fn); f = missing_stub(w); miss++; if (getenv("W64_MISSING")) fprintf(stderr, "w64: missing %s\n", w); }
-            if (f && g_calls && !from) { char *w; asprintf(&w, "%s!%s", dll, fn); f = traced(w, f); } static int rg = -1; if (rg < 0) rg = getenv("W64_REGS") != 0; if (f && rg && !strstr(fn, "Rtl") && !strstr(fn, "RaiseEx") && !strstr(fn, "jmp") && !strstr(fn, "@") && !strstr(fn, "Frame") && !strstr(fn, "_C_spec") && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "msvcp", 5) && (w64_mod_at((uint64_t)f) == 0) && *(uint8_t *)f != 0) { if (!strstr(fn, "_iob") && !strstr(fn, "_acmdln") && !strstr(fn, "_environ")) f = checked(strdup(fn), f); }
+            /* never wrap a placeholder: exception dispatch recognises some (__C_specific_handler) by their address */
+            if (f && g_calls && !from && !((uint8_t *)f >= (uint8_t *)w64_missing_tab && (uint8_t *)f < (uint8_t *)w64_missing_tab + 16 * 4096)) { char *w; asprintf(&w, "%s!%s", dll, fn); f = traced(w, f); } static int rg = -1; if (rg < 0) rg = getenv("W64_REGS") != 0; if (f && rg && !strstr(fn, "Rtl") && !strstr(fn, "RaiseEx") && !strstr(fn, "jmp") && !strstr(fn, "@") && !strstr(fn, "Frame") && !strstr(fn, "_C_spec") && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "msvcp", 5) && (w64_mod_at((uint64_t)f) == 0) && *(uint8_t *)f != 0) { if (!strstr(fn, "_iob") && !strstr(fn, "_acmdln") && !strstr(fn, "_environ")) f = checked(strdup(fn), f); }
             *iat = (uint64_t)f;
         }
     }

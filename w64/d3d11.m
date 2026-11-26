@@ -40,7 +40,8 @@ static void **vtfor(const char *iface) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static struct { const char *n; void **v; } cache[128]; pthread_mutex_lock(&mu);
     int i = 0; for (; cache[i].n; i++) if (!strcmp(cache[i].n, iface)) { void **v = cache[i].v; pthread_mutex_unlock(&mu); return v; }
     for (size_t k = 0; k < sizeof vt_all / sizeof *vt_all; k++) if (!strcmp(vt_all[k].iface, iface)) {
-        int n = 0; while (vt_all[k].m[n]) n++; void **v = calloc(n, 8); for (int j = 0; j < n; j++) v[j] = method(iface, vt_all[k].m[j]);
+        int n = 0; while (vt_all[k].m[n]) n++; void **v = calloc(n, 8); void *w64_trace_method(const char *, const char *, void *);
+        for (int j = 0; j < n; j++) v[j] = w64_trace_method(iface, vt_all[k].m[j], method(iface, vt_all[k].m[j]));
         cache[i].v = v; cache[i].n = iface; pthread_mutex_unlock(&mu); return v; }
     fprintf(stderr, "d3d11: no method table for %s\n", iface); abort(); }
 static obj *mk(int kind, const char *iface, const char *also) { obj *o = calloc(1, sizeof *o); o->ref = 1; o->kind = kind; o->iface = iface; o->also = also; o->vt = vtfor(iface); return o; }
@@ -66,6 +67,10 @@ static WINAPI64 uint32_t c_qi(obj *o, const uint8_t *iid, obj **out) {
         if (o->kind == K_DEV && strstr(iids[i].name, "IDXGIDevice")) { *out = mk(K_DXGIDEV, "IDXGIDevice1", "IDXGIObject IDXGIDevice"); return 0; }
         if (o->kind == K_DXGIDEV && !strcmp(iids[i].name, "ID3D11Device")) { *out = g_device; c_addref(g_device); return 0; }
     }
+    /* a refused interface is often why a program quietly gives up on Direct3D 11: name it once */
+    static uint32_t said[64]; static int ns; uint32_t h = *(uint32_t *)iid; int seen = 0; for (int i = 0; i < ns; i++) seen |= said[i] == h;
+    if (!seen && ns < 64) { said[ns++] = h; const char *nm = "?"; for (size_t i = 0; i < sizeof iids / sizeof *iids; i++) if (!memcmp(iids[i].g, iid, 16)) nm = iids[i].name;
+        fprintf(stderr, "d3d11: %s asked for %s {%08x-%04x-%04x-...}, not offered\n", o->iface, nm, h, *(uint16_t *)(iid + 4), *(uint16_t *)(iid + 6)); }
     *out = 0; return E_NOINTERFACE; }
 #define M(I, n, ret, ...) W64(I, n, ret, __VA_ARGS__)
 #define UNK(I) W64ADDR(I, QueryInterface, c_qi) W64ADDR(I, AddRef, c_addref) W64ADDR(I, Release, c_release)
@@ -355,15 +360,25 @@ W64ADDR(IDXGIDevice1, GetAdapter, d_adapter) W64ADDR(IDXGIAdapter1, GetParent, d
 /* ---- swap chain: the back buffer is an ordinary texture, copied to the window's drawable by Present */
 NSView *w64_view(void *);
 struct t12; static uint32_t present12(obj *s, uint32_t sync, uint32_t fl); static void sw12_make(obj *s, struct t12 *q, uint32_t n); static void swbufs(obj *s); static void *sw12_buf(obj *s, uint32_t i); static int is12(void *dev);
+/* a 0 width or height means "the window's size". Take the size the program gave its window first: the Mac view may not
+   be laid out yet and must not be read off the main thread. A 0 x 0 back buffer made SDL drop Direct3D 11 in 3 of 4
+   ScummVM starts. Never 0: a later ResizeBuffers brings the real size. */
+static void swsize(void *hwnd, uint32_t *w, uint32_t *h) {
+    if (!*w || !*h) { void *w64_native_fn(const char *, const char *); WINAPI64 int (*gcr)(void *, int32_t *) = w64_native_fn("USER32.dll", "GetClientRect"); int32_t r[4] = {0};
+        if (gcr && gcr(hwnd, r)) { if (!*w) *w = r[2] - r[0]; if (!*h) *h = r[3] - r[1]; } }
+    if (!*w || !*h) { NSView *v = w64_view(hwnd); __block NSSize z = {0, 0}; void (^g)(void) = ^{ z = v.bounds.size; }; if (pthread_main_np()) g(); else dispatch_sync(dispatch_get_main_queue(), g);
+        if (!*w) *w = z.width; if (!*h) *h = z.height; }
+    if (!*w) *w = 1; if (!*h) *h = 1; }
 static obj *mkswap(const uint32_t *d) { /* DXGI_SWAP_CHAIN_DESC: w h refresh(2) fmt order scaling samples qual usage bufs pad hwnd(8) windowed effect flags */
-    obj *s = mk(K_SWAP, "IDXGISwapChain1", "IDXGIObject IDXGIDeviceSubObject IDXGISwapChain"); memcpy(s->st, d, 72); void *h = *(void **)(d + 12); NSView *v = w64_view(h); if (!s->st[0]) s->st[0] = v.bounds.size.width; if (!s->st[1]) s->st[1] = v.bounds.size.height;
+    obj *s = mk(K_SWAP, "IDXGISwapChain1", "IDXGIObject IDXGIDeviceSubObject IDXGISwapChain"); memcpy(s->st, d, 72); void *h = *(void **)(d + 12); NSView *v = w64_view(h); uint32_t aw = s->st[0], ah = s->st[1]; swsize(h, &s->st[0], &s->st[1]);
+    fprintf(stderr, "d3d11: swap chain %ux%u (asked %ux%u), format %u, view %s\n", s->st[0], s->st[1], aw, ah, s->st[4], v ? "ok" : "MISSING");
     s->layer = [CAMetalLayer layer]; s->layer.device = g_dev; s->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; s->layer.framebufferOnly = NO; s->layer.drawableSize = CGSizeMake(s->st[0], s->st[1]); s->layer.frame = v.bounds; s->layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable; CAMetalLayer *ly = [s->layer retain]; __block NSWindow *wn = nil; void (^at)(void) = ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; v.layer = ly; [CATransaction commit]; wn = v.window; }; if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at); s->win = wn;
     uint32_t f = s->st[4] == 28 || s->st[4] == 29 ? s->st[4] : s->st[4]; mktex(2, s->st[0], s->st[1], 1, 1, 1, f, 1, 0, 0x28, 0, 0, 0, &s->back); return s; }
 M(IDXGIFactory1, CreateSwapChain, uint32_t, obj *t, void *dev, const uint32_t *d, obj **o) { @autoreleasepool { init(); *o = mkswap(d); if (is12(dev)) sw12_make(*o, dev, d[10]); return 0; } }
 W64(d3d11, D3D11CreateDeviceAndSwapChain, uint32_t, void *ad, uint32_t ty, void *sw, uint32_t fl, const uint32_t *lv, uint32_t nl, uint32_t sdk, const uint32_t *sd, obj **sc, obj **dev, uint32_t *flo, obj **ctx) { @autoreleasepool { uint32_t r = w_d3d11_D3D11CreateDevice(ad, ty, sw, fl, lv, nl, sdk, dev, flo, ctx); if (!r && sd && sc) *sc = mkswap(sd); return r; } }
 M(IDXGISwapChain, GetBuffer, uint32_t, obj *s, uint32_t i, const void *iid, obj **o) { if (s->priv) { *o = sw12_buf(s, i); return *o ? 0 : E_INVALIDARG; } *o = s->back; c_addref(s->back); return 0; }
 M(IDXGISwapChain, GetDesc, uint32_t, obj *s, uint32_t *d) { memcpy(d, s->st, 72); return 0; }
-M(IDXGISwapChain, ResizeBuffers, uint32_t, obj *s, uint32_t n, uint32_t w, uint32_t h, uint32_t f, uint32_t fl) { end_enc(); NSSize z = w64_view(*(void **)(s->st + 12)).bounds.size; if (!w) w = z.width; if (!h) h = z.height; s->st[0] = w; s->st[1] = h; if (f) s->st[4] = f; if (s->priv) { s->layer.drawableSize = CGSizeMake(w, h); swbufs(s); return 0; } c_release(s->back); s->layer.drawableSize = CGSizeMake(w, h); return mktex(2, w, h, 1, 1, 1, s->st[4], 1, 0, 0x28, 0, 0, 0, &s->back); }
+M(IDXGISwapChain, ResizeBuffers, uint32_t, obj *s, uint32_t n, uint32_t w, uint32_t h, uint32_t f, uint32_t fl) { end_enc(); swsize(*(void **)(s->st + 12), &w, &h); s->st[0] = w; s->st[1] = h; if (f) s->st[4] = f; if (s->priv) { s->layer.drawableSize = CGSizeMake(w, h); swbufs(s); return 0; } c_release(s->back); s->layer.drawableSize = CGSizeMake(w, h); return mktex(2, w, h, 1, 1, 1, s->st[4], 1, 0, 0x28, 0, 0, 0, &s->back); }
 W64ADDR(IDXGISwapChain, ResizeTarget, c_zero) W64ADDR(IDXGISwapChain, SetFullscreenState, c_zero)
 M(IDXGISwapChain, GetFullscreenState, uint32_t, obj *s, int *f, obj **t) { if (f) *f = 0; if (t) *t = 0; return 0; }
 static id<MTLRenderPipelineState> g_blitp;

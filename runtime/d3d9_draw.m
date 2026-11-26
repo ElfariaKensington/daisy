@@ -201,10 +201,12 @@ static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, i
     uint32_t want = 0;
     if (vs) { for (int v = 0; v < 16; v++) if (vs->info.vin_used[v]) { int sl = attr_slot_for(vs->info.vin_usage[v], vs->info.vin_index[v]); if (sl >= 0) want |= 1u << sl; } }
     else { want = 1; for (int i = 0; i < 8; i++) if (k->ff.attr_tex[i] >= 0) want |= 1u << (10 + i); if (k->ff.attr_diffuse >= 0) want |= 1u << 5; if (k->ff.attr_specular >= 0) want |= 1u << 6; }
+    int defaults = 0;
     for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(slots >> sl & 1)) {
-        vd.attributes[sl].format = MTLVertexFormatFloat4; vd.attributes[sl].offset = 0; vd.attributes[sl].bufferIndex = ATTR_DEFAULT_BUFFER;
+        vd.attributes[sl].format = MTLVertexFormatFloat4; vd.attributes[sl].offset = 0; vd.attributes[sl].bufferIndex = ATTR_DEFAULT_BUFFER; defaults = 1;
     }
-    vd.layouts[ATTR_DEFAULT_BUFFER].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[ATTR_DEFAULT_BUFFER].stepRate = 0; vd.layouts[ATTR_DEFAULT_BUFFER].stride = 16;
+    /* a layout no attribute reads is an error on Apple's drivers (assertion at pipeline creation on an M1) */
+    if (defaults) { vd.layouts[ATTR_DEFAULT_BUFFER].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[ATTR_DEFAULT_BUFFER].stepRate = 0; vd.layouts[ATTR_DEFAULT_BUFFER].stride = 16; }
     for (int s = 0; s < 16; s++) if (used_streams >> s & 1) {
         uint32_t st = k->strides[s];
         if (!st) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[16 + s].stepRate = 0; vd.layouts[16 + s].stride = 16; }

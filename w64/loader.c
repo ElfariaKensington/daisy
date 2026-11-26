@@ -16,6 +16,7 @@ static struct { const uint8_t *start; uint64_t len, zero; } g_tls[64];
 static const w64_mod *g_mods[64]; static int g_nmods;
 #define AT(m, rva, T) ((T *)(uintptr_t)((m)->base + (rva)))
 uint8_t *w64_teb(void) { return pthread_getspecific(g_key); }
+static void w64_thread_notify(uint32_t reason);
 
 static uint8_t w64_peb[0x1000];
 void w64_thread_attach(void) {
@@ -35,6 +36,7 @@ void w64_thread_attach(void) {
        so Windows code owns them. gs:[0x60] is NOT ours: libdispatch parks a pointer there on first use, so we
        never write it. The PEB stays reachable the ABI way, through the self-pointer: gs:[0x30] -> TEB, TEB+0x60 -> PEB. */
     pthread_setspecific(g_key, t); int w64_jit(void); if (w64_jit()) { __asm__ volatile("movq %0, %%gs:0x30; movq %1, %%gs:0x58" : : "r"(t), "r"(arr)); } w64_seh_thread();
+    w64_thread_notify(2);  /* DLL_THREAD_ATTACH: on the main thread g_nmods == 0 (modules load later), so only real new threads notify */
 }
 void w64_init(void) {
     if (pthread_key_create(&g_key, 0)) abort();
@@ -127,6 +129,17 @@ int w64_load(const w64_mod *m) {
     if (dll && m->entry) ok = ((WINAPI64 int (*)(void *, uint32_t, void *))(m->base + m->entry))((void *)m->base, 1, 0);
     fprintf(stderr, "w64: %s at %#llx, %u imports (%u missing), DllMain %s\n", m->name, m->base, n, miss, ok ? "ok" : "FAILED");
     return !ok;
+}
+static void w64_thread_notify(uint32_t reason) {
+    /* a new thread: Windows calls every loaded image's TLS callbacks, then its DllMain, with the reason.
+       Process attach (reason 1) is already done inline in w64_load; this is for DLL_THREAD_ATTACH (reason 2). */
+    for (int k = 0; k < g_nmods; k++) {
+        const w64_mod *m = g_mods[k];
+        uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), tls = nt[(24 + 112 + 72) / 4];
+        uint64_t *td = tls ? AT(m, tls, uint64_t) : 0;
+        if (td) for (uint64_t *cb = (uint64_t *)td[3]; cb && *cb; cb++) ((WINAPI64 void (*)(void *, uint32_t, void *))*cb)((void *)m->base, reason, 0);
+        if (((nt[22 / 4] >> 16) & 0x2000) && m->entry) ((WINAPI64 int (*)(void *, uint32_t, void *))(m->base + m->entry))((void *)m->base, reason, 0);
+    }
 }
 /* A handle to one of our own (native) DLLs is the address of its name; a built module's handle is its base. */
 void *w64_module(const char *name) {

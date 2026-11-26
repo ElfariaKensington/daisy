@@ -11,10 +11,18 @@ __declspec(allocate(".tls")) char _tls_start = 0;
 __declspec(allocate(".tls$ZZZ")) char _tls_end = 0;
 typedef struct { u64 a, b, c, d; u32 z, ch; } tlsdir;
 #pragma section(".rdata$T", read)
-__declspec(allocate(".rdata$T")) const tlsdir _tls_used = {(u64)&_tls_start, (u64)&_tls_end, (u64)&_tls_index, 0, 0, 0};
+/* a real TLS callback array: the loader must call these on process attach (reason 1) and on each new thread (reason 2) */
+typedef void (__stdcall *tlscb_t)(void *, u32, void *);
+static u32 cb_proc_n, cb_thr_n, dm_thr_n;
+static void __stdcall tlscb(void *h, u32 r, void *p) { if (r == 1) cb_proc_n++; else if (r == 2) cb_thr_n++; }
+__declspec(allocate(".rdata$T")) const tlscb_t _tls_cbs[2] = {tlscb, 0};
+__declspec(allocate(".rdata$T")) const tlsdir _tls_used = {(u64)&_tls_start, (u64)&_tls_end, (u64)&_tls_index, (u64)&_tls_cbs, 0, 0};
 __declspec(thread) int tv = 1234;
 typedef struct { double x, y, z; int n; } big;
-EX int __stdcall DllMain(void *h, u32 r, void *p) { return 1; }
+EX int __stdcall DllMain(void *h, u32 r, void *p) { if (r == 2) dm_thr_n++; return 1; }
+EX u32 cb_proc(void) { return cb_proc_n; }
+EX u32 cb_thread(void) { return cb_thr_n; }
+EX u32 dm_thread(void) { return dm_thr_n; }
 EX u64 teb_self(void) { return __readgsqword(0x30); }
 EX u32 teb_tid(void) { return __readgsdword(0x48); }
 EX u64 teb_stack(void) { return __readgsqword(0x08); }

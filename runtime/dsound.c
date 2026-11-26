@@ -33,7 +33,7 @@ static const char *D3L_M[] = {"QueryInterface", "AddRef", "Release", "GetAllPara
 static const char *NOT_M[] = {"QueryInterface", "AddRef", "Release", "SetNotificationPositions"};
 static uint32_t vt_ds, vt_dsb, vt_3db, vt_3dl, vt_not;
 
-typedef struct { uint32_t off, event; } notify_t;
+typedef struct { uint32_t off; gp event; } notify_t;
 typedef struct dsbuf {
     uint32_t obj, obj3d, objnot, ref;
     uint32_t flags, size; uint8_t *data;        /* data is shared by duplicates */
@@ -53,11 +53,11 @@ static float g_lpos[3], g_lfront[3] = {0, 0, 1}, g_ltop[3] = {0, 1, 0}, g_rollof
 static uint32_t g_l3d_obj;
 static AudioQueueRef g_aq;
 static int g_started;
-extern uint64_t pe2_set_event_native(uint32_t h);
+extern uint64_t pe2_set_event_native(gp h);
 
-static dsbuf *B(uint32_t obj) { uint64_t p; memcpy(&p, (uint8_t *)P(obj) + 8, 8); return (dsbuf *)(uintptr_t)p; }
+static dsbuf *B(uint32_t obj) { uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (dsbuf *)(uintptr_t)p; }
 static uint32_t wrap(uint32_t vt, void *native) {
-    uint32_t *o = com_new(vt, 32); uint64_t p = (uint64_t)(uintptr_t)native; memcpy(o + 2, &p, 8); return A32(o);
+    uint32_t *o = com_new(vt, 32); uint64_t p = (uint64_t)(uintptr_t)native; memcpy(o + CO_RES, &p, 8); return LO32(o);
 }
 static float db_gain(int32_t hundredths) { return hundredths <= -10000 ? 0.0f : powf(10.0f, hundredths / 2000.0f); }
 
@@ -143,7 +143,7 @@ static void audio_start(void) {
 }
 
 /* ---------------- IDirectSound8 ---------------- */
-static uint32_t ds_create(uint32_t pp) {
+static uint32_t ds_create(gp pp) {
     if (!vt_ds) {
         vt_ds = com_vtable("IDirectSound8", DS_M, 12); vt_dsb = com_vtable("IDirectSoundBuffer8", DSB_M, 24);
         vt_3db = com_vtable("IDirectSound3DBuffer", D3B_M, 21); vt_3dl = com_vtable("IDirectSound3DListener", D3L_M, 18);
@@ -151,7 +151,7 @@ static uint32_t ds_create(uint32_t pp) {
     }
     audio_start();
     dsdev *d = calloc(1, sizeof *d); d->obj = wrap(vt_ds, d);
-    *(uint32_t *)P(pp) = d->obj;
+    PUTOBJ(pp, d->obj);
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
@@ -159,17 +159,32 @@ NATIVE_ORD(dsound, DirectSoundCreate8, 11, 3) { return ds_create(a[1]); }
 NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
     /* one device: the default output (NULL GUID) */
     char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+#ifdef DAISY_W64
+    d9_callback4(a[0], 0, A32(desc), A32(mod), a[1]);
+#else
     uint32_t args[4] = {0, A32(desc), A32(mod), a[1]};
     pe2_callback(a[0], args, 4);
+#endif
+    return DS_OK;
+}
+NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
+    static const uint16_t desc[] = {'P','r','i','m','a','r','y',' ','S','o','u','n','d',' ','D','r','i','v','e','r',0};
+    uint16_t *d = lo_alloc(sizeof desc, 1), *mod = lo_alloc(2, 1); memcpy(d, desc, sizeof desc);
+#ifdef DAISY_W64
+    d9_callback4(a[0], 0, A32(d), A32(mod), a[1]);
+#else
+    uint32_t args[4] = {0, A32(d), A32(mod), a[1]};
+    pe2_callback(a[0], args, 4);
+#endif
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
 NATIVE_ORD(dsound, DirectSoundCaptureEnumerateA, 7, 2) { return DS_OK; }
 NATIVE_ORD(dsound, GetDeviceID, 9, 2) { memset(P(a[1]), 0, 16); return DS_OK; }
 
-COM(IDirectSound8, QueryInterface, 3) { *(uint32_t *)P(a[2]) = a[0]; return DS_OK; }
-COM(IDirectSound8, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
-COM(IDirectSound8, Release, 1) { uint32_t *o = P(a[0]); return o[1] ? --o[1] : 0; }
+COM(IDirectSound8, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return DS_OK; }
+COM(IDirectSound8, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
+COM(IDirectSound8, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
 COM(IDirectSound8, SetCooperativeLevel, 3) { return DS_OK; }
 COM(IDirectSound8, Compact, 1) { return DS_OK; }
 COM(IDirectSound8, GetSpeakerConfig, 2) { *(uint32_t *)P(a[1]) = 4; return DS_OK; }   /* DSSPEAKER_STEREO */
@@ -186,7 +201,7 @@ static dsbuf *buf_new(uint32_t flags, uint32_t size, const uint8_t *wfx) {
     dsbuf *b = calloc(1, sizeof *b);
     b->flags = flags; b->size = size; b->ref = 1; b->maxDist = 1e9f; b->minDist = 1.0f;
     if (wfx) { b->channels = *(uint16_t *)(wfx + 2); b->base_freq = b->freq = *(uint32_t *)(wfx + 4); b->bits = *(uint16_t *)(wfx + 14); }
-    if (size) b->data = lo_alloc(size, 1);
+    if (size) b->data = SH_ALLOC(size);
     b->obj = wrap(vt_dsb, b);
     pthread_mutex_lock(&g_mix); b->next = g_bufs; g_bufs = b; pthread_mutex_unlock(&g_mix);
     return b;
@@ -195,11 +210,11 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     uint32_t *desc = P(a[1]);                       /* DSBUFFERDESC: dwSize, dwFlags, dwBufferBytes, dwReserved, lpwfxFormat */
     uint32_t flags = desc[1], size = desc[2];
     int primary = flags & 1;
-    dsbuf *b = buf_new(flags, primary ? 0 : size, desc[4] ? P(desc[4]) : 0);
+    dsbuf *b = buf_new(flags, primary ? 0 : size, RDPTR(desc + 4) ? P(RDPTR(desc + 4)) : 0);
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
     if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
-    *(uint32_t *)P(a[2]) = b->obj;
+    PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
 COM(IDirectSound8, DuplicateSoundBuffer, 3) {
@@ -208,28 +223,28 @@ COM(IDirectSound8, DuplicateSoundBuffer, 3) {
     b->ref = 1; b->playing = 0; b->pos = 0; b->notes = 0; b->nnotes = 0; b->obj3d = b->objnot = 0;
     b->obj = wrap(vt_dsb, b);
     pthread_mutex_lock(&g_mix); b->next = g_bufs; g_bufs = b; pthread_mutex_unlock(&g_mix);
-    *(uint32_t *)P(a[2]) = b->obj;
+    PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
 
 /* ---------------- IDirectSoundBuffer8 ---------------- */
-static int guid_is(uint32_t g, uint32_t d0) { return *(uint32_t *)P(g) == d0; }
+static int guid_is(gp g, uint32_t d0) { return *(uint32_t *)P(g) == d0; }
 COM(IDirectSoundBuffer8, QueryInterface, 3) {
     dsbuf *b = B(a[0]);
     if (guid_is(a[1], 0x279AFA86)) {                       /* IID_IDirectSound3DBuffer */
         if (!b->obj3d) b->obj3d = wrap(vt_3db, b);
-        *(uint32_t *)P(a[2]) = b->obj3d; return DS_OK;
+        PUTOBJ(a[2], b->obj3d); return DS_OK;
     }
     if (guid_is(a[1], 0x279AFA84)) {                       /* IID_IDirectSound3DListener */
         if (!g_l3d_obj) g_l3d_obj = wrap(vt_3dl, b);
-        *(uint32_t *)P(a[2]) = g_l3d_obj; return DS_OK;
+        PUTOBJ(a[2], g_l3d_obj); return DS_OK;
     }
     if (guid_is(a[1], 0xB0210783)) {                       /* IID_IDirectSoundNotify */
         if (!b->objnot) b->objnot = wrap(vt_not, b);
-        *(uint32_t *)P(a[2]) = b->objnot; return DS_OK;
+        PUTOBJ(a[2], b->objnot); return DS_OK;
     }
-    if (guid_is(a[1], 0x6825A449) || guid_is(a[1], 0x279AFA85)) { *(uint32_t *)P(a[2]) = a[0]; b->ref++; return DS_OK; }  /* IDirectSoundBuffer8 / Buffer */
-    *(uint32_t *)P(a[2]) = 0;
+    if (guid_is(a[1], 0x6825A449) || guid_is(a[1], 0x279AFA85)) { PUTOBJ(a[2], a[0]); b->ref++; return DS_OK; }  /* IDirectSoundBuffer8 / Buffer */
+    PUTOBJ(a[2], 0);
     return DSERR_NOINTERFACE;                              /* IKsPropertySet (EAX) etc: the game falls back */
 }
 COM(IDirectSoundBuffer8, AddRef, 1) { return ++B(a[0])->ref; }
@@ -267,13 +282,13 @@ COM(IDirectSoundBuffer8, Initialize, 3) { return DS_OK; }
 COM(IDirectSoundBuffer8, Lock, 8) {
     dsbuf *b = B(a[0]);
     uint32_t off = a[1], n = a[2];
-    if (a[7] & 1) { uint32_t w; uint32_t args[3] = {a[0], 0, A32(&w)}; (void)args; off = b->size ? ((uint32_t)b->pos) % b->size : 0; }   /* FROMWRITECURSOR */
+    if (a[7] & 1) { off = b->size ? ((uint32_t)b->pos) % b->size : 0; }   /* FROMWRITECURSOR */
     if (a[7] & 2) n = b->size;                                                                                                          /* ENTIREBUFFER */
-    if (!b->size) { *(uint32_t *)P(a[3]) = 0; *(uint32_t *)P(a[4]) = 0; if (a[5]) *(uint32_t *)P(a[5]) = 0; if (a[6]) *(uint32_t *)P(a[6]) = 0; return DS_OK; }
+    if (!b->size) { PUTPTR(a[3], 0); *(uint32_t *)P(a[4]) = 0; if (a[5]) PUTPTR(a[5], 0); if (a[6]) *(uint32_t *)P(a[6]) = 0; return DS_OK; }
     off %= b->size; if (n > b->size) n = b->size;
     uint32_t first = off + n > b->size ? b->size - off : n;
-    *(uint32_t *)P(a[3]) = A32(b->data + off); *(uint32_t *)P(a[4]) = first;
-    if (a[5]) *(uint32_t *)P(a[5]) = n > first ? A32(b->data) : 0;
+    PUTPTR(a[3], b->data + off); *(uint32_t *)P(a[4]) = first;
+    if (a[5]) PUTPTR(a[5], n > first ? b->data : 0);
     if (a[6]) *(uint32_t *)P(a[6]) = n > first ? n - first : 0;
     return DS_OK;
 }
@@ -298,8 +313,8 @@ COM(IDirectSoundBuffer8, GetObjectInPath, 5) { return DSERR_NOINTERFACE; }
 COM(IDirectSound3DBuffer, QueryInterface, 3) { return DSERR_NOINTERFACE; }
 COM(IDirectSound3DBuffer, AddRef, 1) { return ++B(a[0])->ref; }
 COM(IDirectSound3DBuffer, Release, 1) { dsbuf *b = B(a[0]); return b->ref ? --b->ref : 0; }
-static void get3(uint32_t p, float *v) { memcpy(v, P(p), 12); }
-static void put3(uint32_t p, const float *v) { memcpy(P(p), v, 12); }
+static void get3(gp p, float *v) { memcpy(v, P(p), 12); }
+static void put3(gp p, const float *v) { memcpy(P(p), v, 12); }
 COM(IDirectSound3DBuffer, SetPosition, 5) { dsbuf *b = B(a[0]); float v[3]; memcpy(v, &a[1], 12); memcpy(b->p3, v, 12); return DS_OK; }
 COM(IDirectSound3DBuffer, GetPosition, 2) { put3(a[1], B(a[0])->p3); return DS_OK; }
 COM(IDirectSound3DBuffer, SetVelocity, 5) { return DS_OK; }
@@ -362,7 +377,8 @@ COM(IDirectSoundNotify, SetNotificationPositions, 3) {
     dsbuf *b = B(a[0]);
     pthread_mutex_lock(&g_mix);
     free(b->notes); b->nnotes = a[1]; b->notes = malloc(sizeof(notify_t) * (a[1] ? a[1] : 1));
-    memcpy(b->notes, P(a[2]), 8 * a[1]);
+    /* DSBPOSITIONNOTIFY: the offset, then the event handle at pointer alignment */
+    for (uint32_t i = 0; i < a[1]; i++) { const uint8_t *e = (const uint8_t *)P(a[2]) + i * 2 * sizeof(gp); b->notes[i].off = *(const uint32_t *)e; b->notes[i].event = RDPTR(e + sizeof(gp)); }
     pthread_mutex_unlock(&g_mix);
     return DS_OK;
 }

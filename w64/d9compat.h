@@ -32,6 +32,7 @@ typedef struct { const char *dll, *name; pe2_fn fn; } d9_body;
 #define CO_RES 4
 #define PUTOBJ(pp, v) (*(uint64_t *)P(pp) = (uint64_t)(v))
 #define PUTPTR(pp, v) (*(uint64_t *)P(pp) = (uint64_t)(v))
+static inline gp RDPTR(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }   /* a pointer field inside a program struct */
 
 void    *lo_alloc(uint32_t size, int zero);       /* below 4 GB: objects and vtables only */
 #define  SH_ALLOC(n) calloc(1, (n))               /* lock memory: anywhere */
@@ -51,3 +52,5 @@ void pe2_set_mode(gp hwnd, int w, int h);
 void pe2_pump_events(void);
 void pe2_autoclick_frame(uint64_t f);
 static inline void set_last_error(uint32_t e) { (void)e; }
+void d9_callback4(gp fn, gp a, gp b, gp c, gp d);   /* call a program function (Windows calling convention) */
+#define NATIVE_ORD(dll, nm, o, n) PE2_REG(dll, nm)

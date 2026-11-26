@@ -16,12 +16,12 @@ MAP = {'IDirect3D9': 'IDirect3D9', 'IDirect3DDevice9': 'IDirect3DDevice9', 'D3DS
 HEADERS = ['d3d9.h']
 EXPORTS = [('d3d9', 'Direct3DCreate9', 'ptr', ['u'])]
 if '--dsound' in sys.argv:
-    MAP = {'IDirectSound': 'IDirectSound', 'IDirectSound8': 'IDirectSound8', 'IDirectSoundBuffer': 'IDirectSoundBuffer',
-           'IDirectSoundBuffer8': 'IDirectSoundBuffer8', 'IDirectSoundNotify': 'IDirectSoundNotify',
+    MAP = {'IDirectSound8': 'IDirectSound8', 'IDirectSoundBuffer8': 'IDirectSoundBuffer8', 'IDirectSoundNotify': 'IDirectSoundNotify',
            'IDirectSound3DBuffer': 'IDirectSound3DBuffer', 'IDirectSound3DListener': 'IDirectSound3DListener'}
     HEADERS = ['dsound.h']
     EXPORTS = [('dsound', 'DirectSoundCreate', 'u', ['p', 'p', 'p']), ('dsound', 'DirectSoundCreate8', 'u', ['p', 'p', 'p']),
-               ('dsound', 'DirectSoundEnumerateA', 'u', ['p', 'p']), ('dsound', 'DirectSoundEnumerateW', 'u', ['p', 'p'])]
+               ('dsound', 'DirectSoundEnumerateA', 'u', ['p', 'p']), ('dsound', 'DirectSoundEnumerateW', 'u', ['p', 'p']),
+               ('dsound', 'DirectSoundCaptureCreate', 'u', ['p', 'p', 'p']), ('dsound', 'DirectSoundCaptureEnumerateA', 'u', ['p', 'p']), ('dsound', 'GetDeviceID', 'u', ['p', 'p'])]
 src = re.sub(r'/\*.*?\*/|//[^\n]*', '', ''.join(open(os.path.join(I, h), errors='replace').read() for h in HEADERS), flags=re.S)
 types = re.sub(r'/\*.*?\*/', '', ''.join(open(os.path.join(I, h), errors='replace').read() for h in ('d3d9types.h', 'd3d9caps.h', 'dsound.h') if os.path.exists(os.path.join(I, h))), flags=re.S)
 structs = set(re.findall(r'\}\s*(\w+)\s*(?:,[^;]*)?;', types))

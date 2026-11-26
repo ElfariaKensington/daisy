@@ -1,0 +1,14 @@
+#!/bin/bash
+# 64-bit DirectSound test: build the Windows program here, run it through DAISY on the test Mac, print its checks.
+cd "$(dirname "$0")/../.."; B=build/ds; rm -rf $B; mkdir -p $B; PY=".venv/bin/python -I"; W=/opt/homebrew/opt/llvm/bin; D=~/Work/pe2mac-data
+for d in "dsound:DirectSoundCreate8" "msvcrt:printf memcpy memset" "kernel32:CreateEventA WaitForSingleObject Sleep" "user32:GetDesktopWindow"; do n=${d%%:*}; { echo "LIBRARY $n.dll"; echo EXPORTS; for f in ${d#*:}; do echo $f; done; } > $B/$n.def; $W/llvm-lib /machine:x64 /def:$B/$n.def /out:$B/$n.lib >/dev/null; done
+$W/clang -target x86_64-w64-mingw32 -O1 -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe -D_UCRT_NO=1 -D__USE_MINGW_ANSI_STDIO=0 -D__MSVCRT__ -D_CRTIMP= -isystem $D/z64/mingw64/include -w -c tests/dsound/ds.c -o $B/ds.obj || exit 1
+printf '.globl __main\n__main: ret\n' > $B/m.s; $W/clang -target x86_64-w64-mingw32 -c $B/m.s -o $B/m.obj
+lld-link /subsystem:console /nodefaultlib /entry:main /out:$B/ds.exe $B/ds.obj $B/m.obj $B/dsound.lib $B/msvcrt.lib $B/kernel32.lib $B/user32.lib 2>&1 | head -20; [ -f $B/ds.exe ] || exit 1
+$PY pe2mac/pe64.py build $B/ds.exe dn $B/dn || exit 1; sed -i '' "s|$B/||" $B/dn.s
+R=pe2mac-run/ds; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/dn.s $B/*.bin $B/dn.flags daisy-host:$R/; rsync -aL w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c daisy-host:$R/
+ssh daisy-host bash -s <<'X'
+cd pe2mac-run/ds; sed -i '' 's|../../w64/w64.h|w64/w64.h|' exe_main.c; printf '#include "w64/w64.h"\nextern const w64_mod dn_mod;\nconst w64_mod *const app_mods[] = {&dn_mod, 0};\n' > m.c
+clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController -o ds exe_main.c m.c w64/*.c w64/*.s w64/*.m dn.s $(cat dn.flags) 2>&1 | head
+./ds 2>&1 | grep -v '^w64: .* at 0x' | tail -12
+X

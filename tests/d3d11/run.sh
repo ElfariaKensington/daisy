@@ -5,7 +5,7 @@ $W/clang -target x86_64-w64-mingw32 -O1 -ffreestanding -fno-stack-protector -fno
 printf '.globl __main\n__main: ret\n' > $B/m.s; $W/clang -target x86_64-w64-mingw32 -c $B/m.s -o $B/m.obj
 lld-link /subsystem:console /nodefaultlib /entry:main /out:$B/dx11.exe $B/dx11.obj $B/m.obj $B/d3d11.lib $B/msvcrt.lib 2>&1 | head -20; [ -f $B/dx11.exe ] || exit 1
 $PY pe2mac/pe64.py build $B/dx11.exe dxt $B/dxt || exit 1; sed -i '' "s|$B/||" $B/dxt.s; $PY tools/build_dx11lib.py $D/dxbc $B/lib
-R=pe2mac-run/dx11; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/dxt.s $B/*.bin $B/dxt.flags $B/lib $D/dxbc/*.dxbc daisy-host:$R/; rsync -a w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c daisy-host:$R/
+R=pe2mac-run/dx11; ssh daisy-host "rm -rf $R; mkdir -p $R/w64"; rsync -a $B/dxt.s $B/*.bin $B/dxt.flags $B/lib $D/dxbc/*.dxbc daisy-host:$R/; rsync -aL w64/ daisy-host:$R/w64/; rsync -a tests/w64/exe_main.c daisy-host:$R/
 ssh daisy-host bash -s <<'X'
 cd pe2mac-run/dx11; sed -i '' 's|../../w64/w64.h|w64/w64.h|' exe_main.c; printf '#include "w64/w64.h"\nextern const w64_mod dxt_mod;\nconst w64_mod *const app_mods[] = {&dxt_mod, 0};\n' > m.c
 clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController -o dx11 exe_main.c m.c w64/*.c w64/*.s w64/*.m dxt.s $(cat dxt.flags) 2>&1 | head; W64_SHADERS=$PWD/lib ./dx11 2>&1; echo "rc $?"

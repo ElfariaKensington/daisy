@@ -20,12 +20,12 @@ uint32_t pe2_d3d9_obj;
 NATIVE(d3d9, Direct3DCreate9, 1) {
     if (!g_d3d_vt) g_d3d_vt = com_vtable("IDirect3D9", D3D9_M, 17);
     if (!MTLCreateSystemDefaultDevice()) { fprintf(stderr, "pe2: no Metal device\n"); return 0; }
-    pe2_d3d9_obj = A32(com_new(g_d3d_vt, 16));
+    pe2_d3d9_obj = LO32(com_new(g_d3d_vt, 16));
     return pe2_d3d9_obj;
 }
 COM(IDirect3D9, QueryInterface, 3) { return 0x80004002; }
-COM(IDirect3D9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
-COM(IDirect3D9, Release, 1) { return --((uint32_t *)P(a[0]))[1]; }
+COM(IDirect3D9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
+COM(IDirect3D9, Release, 1) { return --((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3D9, GetAdapterCount, 1) { return 1; }
 COM(IDirect3D9, GetAdapterIdentifier, 4) {
     uint8_t *id = P(a[3]); memset(id, 0, 1100);

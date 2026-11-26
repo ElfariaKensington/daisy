@@ -1,6 +1,6 @@
 #!/bin/bash
 # relink64.sh <name>: put the current Mac code (w64/) into an app that is already built; the program's own modules are assembled once and kept
-n=$1; H=$(cd "$(dirname "$0")/.."; pwd); rsync -a --delete "$H/w64/" daisy-host:pe2mac-run/app_$n/src/w64/
+n=$1; H=$(cd "$(dirname "$0")/.."; pwd); rsync -aL --delete "$H/w64/" daisy-host:pe2mac-run/app_$n/src/w64/
 ssh daisy-host bash -s <<X
 cd pe2mac-run/app_$n; mkdir -p o; for f in src/m*.s src/w64/*.s; do b=o/\$(basename \$f).o; [ \$b -nt \$f ] || clang -c -Wa,-Isrc -I src -o \$b \$f; done
 for f in src/*.c src/*.m src/w64/*.c src/w64/*.m; do [ -f \$f ] || continue; (b=o/\$(echo \$f | tr / _).o; [ \$b -nt \$f ] && [ -z "\$(find src/w64 -name '*.h' -newer \$b)" ] || { rm -f \$b; clang -O1 -g -fdebug-prefix-map=\$PWD=. -ffile-prefix-map=\$PWD=. -Wno-everything -I src -c -o \$b \$f 2>&1 | grep error; }) & done; wait

@@ -33,7 +33,7 @@ struct res {
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
     void *sb;
 };
-static inline res *R(uint32_t obj) { if (!obj) return 0; uint64_t p; memcpy(&p, (uint8_t *)P(obj) + 8, 8); return (res *)(uintptr_t)p; }
+static inline res *R(uint32_t obj) { if (!obj) return 0; uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (res *)(uintptr_t)p; }
 
 typedef struct {
     uint32_t rs[256];
@@ -56,13 +56,29 @@ typedef struct {
 } smask;
 typedef struct { dstate s; smask m; } sblock;
 
+/* D3DPRESENT_PARAMETERS, kept as the 14 dwords of the 32-bit layout. On 64-bit the window handle (dword 7) is
+   8 bytes at offset 32, which moves the last six fields up two dwords. */
+static inline gp pp_in(uint32_t *d, const uint32_t *s) {
+#ifdef DAISY_W64
+    gp h; memcpy(d, s, 28); d[7] = 0; memcpy(&h, s + 8, 8); memcpy(d + 8, s + 10, 24); return h;
+#else
+    memcpy(d, s, 56); return d[7];
+#endif
+}
+static inline void pp_out(uint32_t *d, const uint32_t *s, gp hwnd) {
+#ifdef DAISY_W64
+    memcpy(d, s, 28); d[7] = 0; memcpy(d + 8, &hwnd, 8); memcpy(d + 10, s + 8, 24);
+#else
+    memcpy(d, s, 56); (void)hwnd;
+#endif
+}
 typedef struct {
     uint32_t obj;
     id<MTLDevice> dev; id<MTLCommandQueue> q; CAMetalLayer *layer;
     id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc;
     uint64_t submit; _Atomic uint64_t done; dispatch_semaphore_t inflight;
     dstate s; sblock *rec;
-    uint32_t pp[14]; uint32_t hwnd;
+    uint32_t pp[14]; gp hwnd;
     res *bb, *ds_auto, *rt[4], *ds;
     float clear_color[4]; float clear_z; uint32_t clear_stencil; int clear_flags;
     int in_scene;

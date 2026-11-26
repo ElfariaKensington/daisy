@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifdef DAISY_W64
+#include "../d9compat.h"
+#else
 /* Address layout (all game-visible memory is below 4 GB; the host binary is linked at 0xA0000000) */
 #define PE2_STUBS      0x1f000000u   /* import/native stubs, 32 bytes each */
 #define PE2_STUBS_SZ   0x00100000u
@@ -12,6 +15,14 @@
 
 #define P(x)   ((void *)(uintptr_t)(uint32_t)(x))
 #define A32(p) ((uint32_t)(uintptr_t)(p))
+typedef uint32_t gp;                         /* an argument, or an address the program can see */
+#define LO32(p) A32(p)
+#define CO_REF 1                             /* COM object layout (dword index): vtable, count, implementation, kind */
+#define CO_KIND 4
+#define CO_RES 2
+#define PUTOBJ(pp, v) (*(uint32_t *)P(pp) = (uint32_t)(v))
+#define PUTPTR(pp, v) (*(uint32_t *)P(pp) = A32(v))
+#define SH_ALLOC(n) lo_alloc((n), 1)
 
 typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
 typedef struct { uint32_t base, count; const pe2_entry *map, *fix; uint64_t nfix; } pe2_moddesc;      /* emitted by the rewriter */
@@ -98,3 +109,4 @@ uint32_t h_new(int type, void *obj);
 void    *h_get(uint32_t h, int type);
 int      h_type(uint32_t h);
 int      h_close(uint32_t h);
+#endif

@@ -9,6 +9,8 @@
 typedef struct { float pixofs[4], fogcolor[4], fogparams[4], alphatest[4], clip[6][4]; uint32_t misc[4]; float lodbias[4][4]; float bumpmat[16][4]; float ffmisc[4]; } drv_t;
 
 static id<MTLTexture> g_dummy[5];        /* by kind: 2 = 2D, 3 = cube, 4 = 3D; 1 = depth */
+static id<MTLTexture> g_white;           /* a fixed-function stage with no texture: its texture argument is opaque white,
+                                            so default stage states draw the vertex colour (as Windows does) */
 static id<MTLSamplerState> g_cmp_sampler;
 static void make_dummies(device *d) {
     if (g_dummy[2]) return;
@@ -16,6 +18,7 @@ static void make_dummies(device *d) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
     g_dummy[2] = [d->dev newTextureWithDescriptor:td];
     [g_dummy[2] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&px bytesPerRow:4];
+    { uint32_t w = 0xffffffffu; g_white = [d->dev newTextureWithDescriptor:td]; [g_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&w bytesPerRow:4]; }
     td = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm size:1 mipmapped:NO];
     g_dummy[3] = [d->dev newTextureWithDescriptor:td];
     for (int f = 0; f < 6; f++) [g_dummy[3] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:f withBytes:&px bytesPerRow:4 bytesPerImage:4];
@@ -318,6 +321,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     if (!count || prim < 1 || prim > 6) return D3D_OK;
     extern uint64_t pe2_frame_no(void);
     static long drawlog = -2; if (drawlog == -2) drawlog = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
+    static int trd = -1; if (trd < 0) trd = getenv("PE2_TRACE_D3D") != 0;
     make_dummies(d);
     dstate *s = &d->s;
     /* vertex layout */
@@ -390,6 +394,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     @autoreleasepool {
         begin_pass(d);
         id<MTLRenderPipelineState> p = pipeline(d, &k, el, nel, vs, ps);
+        if (trd) fprintf(stderr, "d3d: draw prim %u count %u fvf %#x vs %u ps %u pipeline %s rt %ux%u\n", prim, count, s->fvf, k.vs, k.ps, p ? "ok" : "NONE", d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0);
         if (!p) return D3D_OK;
         id<MTLRenderCommandEncoder> e = d->enc;
         [e setRenderPipelineState:p];
@@ -480,7 +485,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             int tk = t ? (t->kind == K_CUBE ? 3 : t->kind == K_VOL ? 4 : 2) : 0;
             id<MTLTexture> tx;
             if (t && tk == kind) tx = t->fi->depth ? t->tex : t->view;
-            else tx = (k.pk.depth_mask >> i & 1) ? g_dummy[1] : g_dummy[kind];
+            else tx = (k.pk.depth_mask >> i & 1) ? g_dummy[1] : !ps && !t && kind == 2 ? g_white : g_dummy[kind];
             if (!(t && tk == kind) && drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)
                 fprintf(stderr, "texmiss: ps %u(%d.%d) s%d wants kind %d, bound %s kind %d fmt %#x\n", ps ? ps->sh_id : 0, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, i, kind, t ? "tex" : "nothing", tk, t ? t->fmt : 0);
             [e setFragmentTexture:tx atIndex:i];

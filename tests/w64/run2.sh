@@ -11,7 +11,7 @@ b $D/py/vcruntime140.dll vcrt 0x200000000; b $B/eh.dll eh 0x210000000
 b $D/mingw64/bin/libzstd.dll lzstd 0x220000000; b $D/mingw64/bin/zstd.exe zstd 0x140000000
 b $D/mingw64/bin/lua55.dll llua 0x230000000; b $D/mingw64/bin/lua.exe lua 0x140000000
 sed -i '' "s|$B/||" $B/*.s
-R=pe2mac-run/w64b; ssh daisy-host "rm -rf $R; mkdir -p $R/tests/w64 $R/w64"; rsync -a $B/*.s $B/*.bin $B/*.flags daisy-host:$R/ && rsync -a w64/ daisy-host:$R/w64/ && rsync -a tests/w64/*.c tests/w64/*.lua daisy-host:$R/tests/w64/ || exit 1
+R=pe2mac-run/w64b; ssh daisy-host "rm -rf $R; mkdir -p $R/tests/w64 $R/w64"; rsync -a $B/*.s $B/*.bin $B/*.flags daisy-host:$R/ && rsync -aL w64/ daisy-host:$R/w64/ && rsync -a tests/w64/*.c tests/w64/*.lua daisy-host:$R/tests/w64/ || exit 1
 cat > $B/remote.sh <<REMOTE
 cd $R; rm -f ti.s; CC='clang -O1 -g -Wno-everything -Wl,-no_pie -Wl,-w -Wl,-no_compact_unwind'
 app() { printf '#include "w64/w64.h"\n' > \$1_m.c; for m in \$2; do echo "extern const w64_mod \${m}_mod;" >> \$1_m.c; done; printf 'const w64_mod *const app_mods[] = {' >> \$1_m.c; for m in \$2; do printf "&\${m}_mod," >> \$1_m.c; done; echo '0};' >> \$1_m.c; }

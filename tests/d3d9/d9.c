@@ -1,11 +1,12 @@
-/* 64-bit Direct3D 9 test program (Windows x86_64). Each line it prints is one named check; the last line is the count.
+/* 64-bit Direct3D 9 test program (Windows x86_64). Each line it prints is one named check (8 in all); the last line is the count.
    1. Direct3DCreate9 gives an adapter that reports a HAL device.
    2. CreateDevice on a real window, windowed, with a depth buffer.
    3. Clear to a known colour, read the back buffer back through GetRenderTargetData: centre pixel = that colour.
    4. A pre-transformed (XYZRHW | DIFFUSE) triangle by DrawPrimitiveUP covers the centre: centre pixel = vertex colour,
       a corner stays the clear colour.
    5. The same triangle from a vertex buffer (CreateVertexBuffer, Lock, SetStreamSource, DrawPrimitive).
-   6. Present succeeds.
+   6. A Shader Model 2 pixel shader (mov oC0, c0) draws its constant colour over the same triangle.
+   7. Present succeeds.
    Negative control: with no 64-bit Direct3D 9 the program prints "FAIL create" and stops. */
 #define COBJMACROS
 #include <windows.h>
@@ -13,8 +14,9 @@
 #include <stdio.h>
 
 typedef struct { float x, y, z, rhw; DWORD c; } V;
-static int fails;
-static void check(const char *name, int ok, unsigned got) { printf("%s %s (0x%08x)\n", ok ? "ok  " : "FAIL", name, got); if (!ok) fails++; }
+static int fails, passes;
+#define NCHECK 8
+static void check(const char *name, int ok, unsigned got) { printf("%s %s (0x%08x)\n", ok ? "ok  " : "FAIL", name, got); if (ok) passes++; else fails++; }
 
 static unsigned pixel(IDirect3DDevice9 *d, IDirect3DSurface9 *rt, IDirect3DSurface9 *sys, int x, int y) {
     D3DLOCKED_RECT lr;
@@ -31,7 +33,7 @@ int main(void) {
     HWND w = CreateWindowA("d9", "d9", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 256, 256, NULL, NULL, wc.hInstance, NULL);
 
     IDirect3D9 *d3 = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3) { printf("FAIL create\n0 of 6\n"); return 1; }
+    if (!d3) { printf("FAIL create\n0 of %d\n", NCHECK); return 1; }
     D3DCAPS9 caps; HRESULT hr = IDirect3D9_GetDeviceCaps(d3, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps);
     check("adapter reports a HAL device", hr == D3D_OK, (unsigned)hr);
 
@@ -42,7 +44,7 @@ int main(void) {
     IDirect3DDevice9 *d = NULL;
     hr = IDirect3D9_CreateDevice(d3, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, w, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &d);
     check("CreateDevice", hr == D3D_OK && d, (unsigned)hr);
-    if (!d) { printf("%d of 6\n", 6 - fails - 4); return 1; }
+    if (!d) { printf("%d of %d\n", passes, NCHECK); return 1; }
 
     IDirect3DSurface9 *rt = NULL, *sys = NULL;
     IDirect3DDevice9_GetRenderTarget(d, 0, &rt);
@@ -75,8 +77,19 @@ int main(void) {
     in = pixel(d, rt, sys, 64, 80);
     check("vertex buffer triangle", vb && in == 0x00ff00, in);
 
+    static const DWORD ps_mov[] = {0xFFFF0200, 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF};   /* ps_2_0: mov oC0, c0 */
+    IDirect3DPixelShader9 *psh = NULL; float blue[4] = {0, 0, 1, 1};
+    hr = IDirect3DDevice9_CreatePixelShader(d, ps_mov, &psh);
+    IDirect3DDevice9_SetPixelShader(d, psh); IDirect3DDevice9_SetPixelShaderConstantF(d, 0, blue, 1);
+    IDirect3DDevice9_BeginScene(d);
+    IDirect3DDevice9_DrawPrimitive(d, D3DPT_TRIANGLELIST, 0, 1);
+    IDirect3DDevice9_EndScene(d);
+    IDirect3DDevice9_SetPixelShader(d, NULL);
+    in = pixel(d, rt, sys, 64, 80);
+    check("pixel shader draws its constant colour", hr == D3D_OK && in == 0x0000ff, in);
+
     hr = IDirect3DDevice9_Present(d, NULL, NULL, NULL, NULL);
     check("Present", hr == D3D_OK, (unsigned)hr);
-    printf("%d of 6\n", 6 - fails);
+    printf("%d of %d\n", passes, NCHECK);
     return fails != 0;
 }

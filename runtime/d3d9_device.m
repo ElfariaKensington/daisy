@@ -12,8 +12,8 @@
 
 static int g_tr = -1;
 #define TR(...) do { if (g_tr < 0) g_tr = getenv("PE2_TRACE_D3D") != 0; if (g_tr) fprintf(stderr, __VA_ARGS__); } while (0)
-CAMetalLayer *pe2_window_layer(uint32_t h);
-void pe2_window_size(uint32_t h, int *cw, int *ch);
+CAMetalLayer *pe2_window_layer(gp h);
+void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
 
@@ -98,8 +98,8 @@ res *res_new(int kind) {
     vtables();
     res *r = calloc(1, sizeof *r); r->kind = kind; r->ref = 1;
     uint32_t *o = lo_alloc(32, 1);
-    o[0] = g_vt[kind]; o[1] = 1; uint64_t p = (uint64_t)(uintptr_t)r; memcpy(o + 2, &p, 8); o[4] = kind;
-    r->obj = A32(o);
+    o[0] = g_vt[kind]; o[CO_REF] = 1; uint64_t p = (uint64_t)(uintptr_t)r; memcpy(o + CO_RES, &p, 8); o[CO_KIND] = kind;
+    r->obj = LO32(o);
     return r;
 }
 float f_of(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -208,7 +208,7 @@ static void readback(device *d, res *t, uint32_t l, uint32_t face) {
 static uint8_t *lock_sub(device *d, res *t, uint32_t l, uint32_t face, uint32_t *pitch_out, uint32_t *slice_out) {
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
-    if (!t->shadow[i]) { t->shadow[i] = lo_alloc(pitch * rows * dd, 1); t->pitch[i] = pitch; t->slice[i] = pitch * rows; }
+    if (!t->shadow[i]) { t->shadow[i] = SH_ALLOC(pitch * rows * dd); t->pitch[i] = pitch; t->slice[i] = pitch * rows; }
     if (t->gpu_dirty) readback(d, t, l, face);
     *pitch_out = pitch; if (slice_out) *slice_out = pitch * rows;
     return t->shadow[i];
@@ -311,17 +311,17 @@ static void make_backbuffer(device *d) {
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
     d->layer.drawableSize = CGSizeMake(w, h);
-    extern void pe2_set_mode(uint32_t, int, int);
+    extern void pe2_set_mode(gp, int, int);
     if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
     set_default_viewport(d);
 }
 COM(IDirect3D9, CreateDevice, 7) {
     @autoreleasepool {
-        uint32_t *pp = P(a[5]);
+        uint32_t ppv[14]; gp ph = pp_in(ppv, P(a[5])); uint32_t *pp = ppv;
         fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10]);
         device *d = calloc(1, sizeof *d); g_dev = d;
         d->dev = MTLCreateSystemDefaultDevice(); d->q = [d->dev newCommandQueue];
-        memcpy(d->pp, pp, 56); d->hwnd = pp[7] ? pp[7] : a[3];
+        memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
         d->layer = [pe2_window_layer(d->hwnd) retain];
         if (!d->layer) { fprintf(stderr, "d3d: no window layer\n"); return D3DERR_INVALIDCALL; }
         d->layer.device = d->dev; d->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; d->layer.framebufferOnly = NO;
@@ -333,26 +333,27 @@ COM(IDirect3D9, CreateDevice, 7) {
         cmd_begin(d);
         make_backbuffer(d);
         state_defaults(d);
+        set_default_viewport(d);   /* state_defaults clears the state, and the default viewport is the whole back buffer */
         if (!g_dev_vt) g_dev_vt = com_vtable("IDirect3DDevice9", DEV_M, 119);
-        uint32_t *o = com_new(g_dev_vt, 16); d->obj = A32(o);
-        *(uint32_t *)P(a[6]) = d->obj;
+        uint32_t *o = com_new(g_dev_vt, 16); d->obj = LO32(o);
+        PUTOBJ(a[6], d->obj);
         fprintf(stderr, "d3d: Metal device %s\n", d->dev.name.UTF8String);
         return D3D_OK;
     }
 }
 
 #define DEV device *d = g_dev; (void)d
-COM(IDirect3DDevice9, QueryInterface, 3) { *(uint32_t *)P(a[2]) = a[0]; return 0; }
-COM(IDirect3DDevice9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
-COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[1] ? --o[1] : 0; }
+COM(IDirect3DDevice9, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return 0; }
+COM(IDirect3DDevice9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
+COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
 COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return D3D_OK; }
 COM(IDirect3DDevice9, GetAvailableTextureMem, 1) { return 256u << 20; }
 COM(IDirect3DDevice9, EvictManagedResources, 1) { return D3D_OK; }
 extern uint32_t pe2_d3d9_obj;
-COM(IDirect3DDevice9, GetDirect3D, 2) { *(uint32_t *)P(a[1]) = pe2_d3d9_obj; if (pe2_d3d9_obj) ((uint32_t *)P(pe2_d3d9_obj))[1]++; return pe2_d3d9_obj ? D3D_OK : D3DERR_INVALIDCALL; }
+COM(IDirect3DDevice9, GetDirect3D, 2) { PUTOBJ(a[1], pe2_d3d9_obj); if (pe2_d3d9_obj) ((uint32_t *)P(pe2_d3d9_obj))[CO_REF]++; return pe2_d3d9_obj ? D3D_OK : D3DERR_INVALIDCALL; }
 COM(IDirect3DDevice9, GetDeviceCaps, 2) { pe2_d3d_caps(P(a[1])); return D3D_OK; }
 COM(IDirect3DDevice9, GetDisplayMode, 3) { DEV; uint32_t *m = P(a[2]); m[0] = d->pp[0]; m[1] = d->pp[1]; m[2] = 60; m[3] = 22; return D3D_OK; }
-COM(IDirect3DDevice9, GetCreationParameters, 2) { DEV; uint32_t *c = P(a[1]); c[0] = 0; c[1] = 1; c[2] = d->hwnd; c[3] = 0x40; return D3D_OK; }
+COM(IDirect3DDevice9, GetCreationParameters, 2) { DEV; uint32_t *c = P(a[1]); c[0] = 0; c[1] = 1; PUTPTR(A32(c + 2), d->hwnd); c[2 + sizeof(gp) / 4] = 0x40; return D3D_OK; }
 COM(IDirect3DDevice9, SetCursorProperties, 4) { return D3D_OK; }
 COM(IDirect3DDevice9, SetCursorPosition, 4) { return 0; }
 COM(IDirect3DDevice9, ShowCursor, 2) { return 0; }
@@ -382,15 +383,15 @@ COM(IDirect3DDevice9, DeletePatch, 2) { return D3D_OK; }
 
 /* ---------------- swap chain / present ---------------- */
 static uint32_t swapchain(device *d) { if (!d->swap) { res *r = res_new(K_SWAP); d->swap = r->obj; } return d->swap; }
-COM(IDirect3DDevice9, GetSwapChain, 3) { DEV; uint32_t s = swapchain(d); ((uint32_t *)P(s))[1]++; *(uint32_t *)P(a[2]) = s; return D3D_OK; }
-COM(D3DSwap, QueryInterface, 3) { *(uint32_t *)P(a[2]) = a[0]; return 0; }
-COM(D3DSwap, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
-COM(D3DSwap, Release, 1) { uint32_t *o = P(a[0]); return o[1] ? --o[1] : 0; }
-COM(D3DSwap, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; ((uint32_t *)P(g_dev->obj))[1]++; return D3D_OK; }
-COM(D3DSwap, GetPresentParameters, 2) { memcpy(P(a[1]), g_dev->pp, 56); return D3D_OK; }
+COM(IDirect3DDevice9, GetSwapChain, 3) { DEV; uint32_t s = swapchain(d); ((uint32_t *)P(s))[CO_REF]++; PUTOBJ(a[2], s); return D3D_OK; }
+COM(D3DSwap, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return 0; }
+COM(D3DSwap, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
+COM(D3DSwap, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
+COM(D3DSwap, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); ((uint32_t *)P(g_dev->obj))[CO_REF]++; return D3D_OK; }
+COM(D3DSwap, GetPresentParameters, 2) { pp_out(P(a[1]), g_dev->pp, g_dev->hwnd); return D3D_OK; }
 COM(D3DSwap, GetDisplayMode, 2) { DEV; uint32_t *m = P(a[1]); m[0] = d->pp[0]; m[1] = d->pp[1]; m[2] = 60; m[3] = 22; return D3D_OK; }
 COM(D3DSwap, GetRasterStatus, 2) { memset(P(a[1]), 0, 8); return D3D_OK; }
-COM(D3DSwap, GetBackBuffer, 4) { DEV; d->bb->ref++; *(uint32_t *)P(a[3]) = d->bb->obj; return D3D_OK; }
+COM(D3DSwap, GetBackBuffer, 4) { DEV; d->bb->ref++; PUTOBJ(a[3], d->bb->obj); return D3D_OK; }
 COM(D3DSwap, GetFrontBufferData, 2) { return D3D_OK; }
 static int g_frames; static double g_t0;
 /* Frame dump: with PE2_SHOT_DIR set, the back buffer is written as PNG every PE2_SHOT_EVERY frames (default 300).
@@ -453,9 +454,9 @@ static uint32_t present(device *d) {
 }
 COM(IDirect3DDevice9, Present, 5) { return present(g_dev); }
 COM(D3DSwap, Present, 6) { return present(g_dev); }
-COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; *(uint32_t *)P(a[4]) = d->bb->obj; return D3D_OK; }
+COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
-    @autoreleasepool { DEV; uint32_t *pp = P(a[1]);
+    @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;
     fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", pp[0], pp[1], pp[2], pp[8]);
     cmd_commit(d, 1);
     memcpy(d->pp, pp, 56);
@@ -468,7 +469,7 @@ COM(IDirect3DDevice9, Reset, 2) {
 }
 
 /* ---------------- resource creation ---------------- */
-static uint32_t out_obj(uint32_t pp, res *r) { if (!r) return D3DERR_INVALIDCALL; *(uint32_t *)P(pp) = r->obj; return D3D_OK; }
+static uint32_t out_obj(gp pp, res *r) { if (!r) return D3DERR_INVALIDCALL; PUTOBJ(pp, r->obj); return D3D_OK; }
 COM(IDirect3DDevice9, CreateTexture, 9) { @autoreleasepool { DEV; TR("d3d: CreateTexture %ux%u lv %u usage %#x fmt %#x pool %u\n", a[1], a[2], a[3], a[4], a[5], a[6]); return out_obj(a[7], tex_create(d, K_TEX, a[1], a[2], 1, a[3], a[4], a[5], a[6])); } }
 COM(IDirect3DDevice9, CreateVolumeTexture, 10) { @autoreleasepool { DEV; return out_obj(a[8], tex_create(d, K_VOL, a[1], a[2], a[3], a[4], a[5], a[6], a[7])); } }
 COM(IDirect3DDevice9, CreateCubeTexture, 8) { @autoreleasepool { DEV; return out_obj(a[6], tex_create(d, K_CUBE, a[1], a[1], 1, a[2], a[3], a[4], a[5])); } }
@@ -485,10 +486,10 @@ COM(IDirect3DDevice9, CreateVertexBuffer, 7) { @autoreleasepool { DEV; return ou
 COM(IDirect3DDevice9, CreateIndexBuffer, 7) { @autoreleasepool { DEV; return out_obj(a[5], buf_create(d, K_IB, a[1], a[2], a[3], a[4])); } }
 
 #define RESCOMMON(I) \
-    COM(I, QueryInterface, 3) { *(uint32_t *)P(a[2]) = a[0]; R(a[0])->ref++; return 0; } \
+    COM(I, QueryInterface, 3) { PUTOBJ(a[2], a[0]); R(a[0])->ref++; return 0; } \
     COM(I, AddRef, 1) { return ++R(a[0])->ref; } \
     COM(I, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; } \
-    COM(I, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return D3D_OK; } \
+    COM(I, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return D3D_OK; } \
     COM(I, SetPrivateData, 5) { return D3D_OK; } \
     COM(I, GetPrivateData, 4) { return 0x88760866u; } \
     COM(I, FreePrivateData, 2) { return D3D_OK; } \
@@ -516,15 +517,15 @@ static void level_desc(res *t, uint32_t l, uint32_t *o) {
 COM(D3DTexture, GetLevelDesc, 3) { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; level_desc(t, a[1], P(a[2])); return D3D_OK; }
 COM(D3DCube, GetLevelDesc, 3) { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; level_desc(t, a[1], P(a[2])); return D3D_OK; }
 COM(D3DVolTex, GetLevelDesc, 3) { res *t = R(a[0]); uint32_t w, h, dd; level_dims(t, a[1], &w, &h, &dd); uint32_t *o = P(a[2]); o[0] = t->fmt; o[1] = 2; o[2] = t->usage; o[3] = t->pool; o[4] = w; o[5] = h; o[6] = dd; return D3D_OK; }
-COM(D3DTexture, GetSurfaceLevel, 3) { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; res *s = surface_for(t, a[1], 0); s->ref++; *(uint32_t *)P(a[2]) = s->obj; return D3D_OK; }
-COM(D3DCube, GetCubeMapSurface, 4) { res *t = R(a[0]); res *s = surface_for(t, a[2], a[1]); s->ref++; *(uint32_t *)P(a[3]) = s->obj; return D3D_OK; }
-COM(D3DVolTex, GetVolumeLevel, 3) { res *t = R(a[0]); res *s = surface_for(t, a[1], 0); s->ref++; *(uint32_t *)P(a[2]) = s->obj; return D3D_OK; }
-static uint32_t lock_rect(res *t, uint32_t l, uint32_t face, uint32_t lr, uint32_t rect) {
+COM(D3DTexture, GetSurfaceLevel, 3) { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; res *s = surface_for(t, a[1], 0); s->ref++; PUTOBJ(a[2], s->obj); return D3D_OK; }
+COM(D3DCube, GetCubeMapSurface, 4) { res *t = R(a[0]); res *s = surface_for(t, a[2], a[1]); s->ref++; PUTOBJ(a[3], s->obj); return D3D_OK; }
+COM(D3DVolTex, GetVolumeLevel, 3) { res *t = R(a[0]); res *s = surface_for(t, a[1], 0); s->ref++; PUTOBJ(a[2], s->obj); return D3D_OK; }
+static uint32_t lock_rect(res *t, uint32_t l, uint32_t face, gp lr, gp rect) {
     uint32_t pitch; device *d = g_dev;
     @autoreleasepool {
         uint8_t *p = lock_sub(d, t, l, face, &pitch, 0);
         if (rect) { int32_t *rc = P(rect); p += t->fi->block == 4 ? (rc[1] / 4) * pitch + (rc[0] / 4) * t->fi->bpp : rc[1] * pitch + rc[0] * t->fi->bpp; }
-        uint32_t *o = P(lr); o[0] = pitch; o[1] = A32(p);
+        uint32_t *o = P(lr); o[0] = pitch; PUTPTR(lr + sizeof(gp), p);   /* D3DLOCKED_RECT: pBits follows at pointer alignment */
         return D3D_OK;
     }
 }
@@ -534,25 +535,25 @@ COM(D3DTexture, AddDirtyRect, 2) { return D3D_OK; }
 COM(D3DCube, LockRect, 6) { res *t = R(a[0]); t->locked_off = a[5]; return lock_rect(t, a[2], a[1], a[3], a[4]); }
 COM(D3DCube, UnlockRect, 3) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[2], a[1]); return D3D_OK; } }
 COM(D3DCube, AddDirtyRect, 3) { return D3D_OK; }
-COM(D3DVolTex, LockBox, 5) { @autoreleasepool { res *t = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, t, a[1], 0, &pitch, &slice); uint32_t *o = P(a[2]); o[0] = pitch; o[1] = slice; o[2] = A32(p); return D3D_OK; } }
+COM(D3DVolTex, LockBox, 5) { @autoreleasepool { res *t = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, t, a[1], 0, &pitch, &slice); uint32_t *o = P(a[2]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return D3D_OK; } }
 COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { upload_sub(g_dev, R(a[0]), a[1], 0); return D3D_OK; } }
 COM(D3DVolTex, AddDirtyBox, 2) { return D3D_OK; }
 COM(D3DVolume, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DVolume, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DVolume, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
-COM(D3DVolume, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return 0; }
+COM(D3DVolume, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DVolume, SetPrivateData, 5) { return 0; }
 COM(D3DVolume, GetPrivateData, 4) { return 0x88760866u; }
 COM(D3DVolume, FreePrivateData, 2) { return 0; }
-COM(D3DVolume, GetContainer, 3) { res *s = R(a[0]); *(uint32_t *)P(a[2]) = s->parent->obj; return 0; }
+COM(D3DVolume, GetContainer, 3) { res *s = R(a[0]); PUTOBJ(a[2], s->parent->obj); return 0; }
 COM(D3DVolume, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 3; o[2] = s->usage; o[3] = s->pool; o[4] = s->w; o[5] = s->h; o[6] = s->d; return 0; }
-COM(D3DVolume, LockBox, 4) { @autoreleasepool { res *s = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, s->parent, s->level, 0, &pitch, &slice); uint32_t *o = P(a[1]); o[0] = pitch; o[1] = slice; o[2] = A32(p); return 0; } }
+COM(D3DVolume, LockBox, 4) { @autoreleasepool { res *s = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, s->parent, s->level, 0, &pitch, &slice); uint32_t *o = P(a[1]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return 0; } }
 COM(D3DVolume, UnlockBox, 1) { @autoreleasepool { res *s = R(a[0]); upload_sub(g_dev, s->parent, s->level, 0); return 0; } }
 COM(D3DSurface, GetContainer, 3) {
     res *s = R(a[0]);
-    if (s->parent && s->parent->sub_obj[0] != s->obj) { *(uint32_t *)P(a[2]) = s->parent->obj; return 0; }
-    if (s->parent && s->parent->levels > 1) { *(uint32_t *)P(a[2]) = s->parent->obj; return 0; }
-    *(uint32_t *)P(a[2]) = g_dev->obj; return 0;
+    if (s->parent && s->parent->sub_obj[0] != s->obj) { PUTOBJ(a[2], s->parent->obj); return 0; }
+    if (s->parent && s->parent->levels > 1) { PUTOBJ(a[2], s->parent->obj); return 0; }
+    PUTOBJ(a[2], g_dev->obj); return 0;
 }
 COM(D3DSurface, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 1; o[2] = s->usage; o[3] = s->pool; o[4] = 0; o[5] = 0; o[6] = s->w; o[7] = s->h; return 0; }
 COM(D3DSurface, LockRect, 4) { res *s = R(a[0]); s->locked_off = a[3]; return lock_rect(s->parent, s->level, s->face, a[1], a[2]); }
@@ -560,14 +561,14 @@ COM(D3DSurface, UnlockRect, 1) { @autoreleasepool { res *s = R(a[0]); if (!(s->l
 COM(D3DSurface, GetDC, 2) { *(uint32_t *)P(a[1]) = 0x00060001; return 0; }
 COM(D3DSurface, ReleaseDC, 2) { return 0; }
 
-static uint32_t buf_lock(res *b, uint32_t off, uint32_t pp, uint32_t flags) {
+static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
     device *d = g_dev;
     if (flags & 0x2000) {
         if (b->bk->last_use > atomic_load(&d->done)) { backing *nb = bk_new(d, b->size); if (nb) { bk_retire(d, b->bk); b->bk = nb; } }
     } else if (!(flags & 0x1000) && !(flags & 0x10)) {
         if (b->bk->last_use > atomic_load(&d->done)) wait_for(d, b->bk->last_use);
     }
-    *(uint32_t *)P(pp) = A32(b->bk->mem + off);
+    PUTPTR(pp, b->bk->mem + off);
     return D3D_OK;
 }
 COM(D3DVB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[3], a[4]); }
@@ -643,9 +644,9 @@ COM(IDirect3DDevice9, SetRenderTarget, 3) {
       if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "setrt: %u -> %s %ux%u\n", a[1], s ? (s == d->bb ? "BB" : "offscreen") : "none", s ? s->w : 0, s ? s->h : 0); }
     return D3D_OK;
 }
-COM(IDirect3DDevice9, GetRenderTarget, 3) { DEV; res *s = a[1] < 4 ? d->rt[a[1]] : 0; if (!s) return 0x8876086Cu; s->ref++; *(uint32_t *)P(a[2]) = s->obj; return 0; }
+COM(IDirect3DDevice9, GetRenderTarget, 3) { DEV; res *s = a[1] < 4 ? d->rt[a[1]] : 0; if (!s) return 0x8876086Cu; s->ref++; PUTOBJ(a[2], s->obj); return 0; }
 COM(IDirect3DDevice9, SetDepthStencilSurface, 2) { DEV; res *s = R(a[1]); if (d->ds != s) { enc_end(d); d->ds = s; } return 0; }
-COM(IDirect3DDevice9, GetDepthStencilSurface, 2) { DEV; if (!d->ds) { *(uint32_t *)P(a[1]) = 0; return 0x8876086Cu; } d->ds->ref++; *(uint32_t *)P(a[1]) = d->ds->obj; return 0; }
+COM(IDirect3DDevice9, GetDepthStencilSurface, 2) { DEV; if (!d->ds) { *(uint32_t *)P(a[1]) = 0; return 0x8876086Cu; } d->ds->ref++; PUTOBJ(a[1], d->ds->obj); return 0; }
 void begin_pass(device *d) {
     if (d->enc) return;
     cmd_begin(d);
@@ -699,7 +700,7 @@ static int samp_idx(uint32_t s) { return s < 16 ? (int)s : s >= 257 && s <= 260 
 COM(IDirect3DDevice9, SetSamplerState, 4) { DEV; int i = samp_idx(a[1]); if (i >= 0 && a[2] < 14) { ST(d)->samp[i][a[2]] = a[3]; if (MK(d)) MK(d)->samp[i][a[2]] = 1; } return 0; }
 COM(IDirect3DDevice9, GetSamplerState, 4) { DEV; int i = samp_idx(a[1]); *(uint32_t *)P(a[3]) = i >= 0 && a[2] < 14 ? d->s.samp[i][a[2]] : 0; return 0; }
 COM(IDirect3DDevice9, SetTexture, 3) { DEV; int i = samp_idx(a[1]); if (i >= 0) { ST(d)->tex[i] = a[2]; if (MK(d)) MK(d)->tex[i] = 1; } return 0; }
-COM(IDirect3DDevice9, GetTexture, 3) { DEV; int i = samp_idx(a[1]); uint32_t t = i >= 0 ? d->s.tex[i] : 0; if (t) R(t)->ref++; *(uint32_t *)P(a[2]) = t; return 0; }
+COM(IDirect3DDevice9, GetTexture, 3) { DEV; int i = samp_idx(a[1]); uint32_t t = i >= 0 ? d->s.tex[i] : 0; if (t) R(t)->ref++; PUTOBJ(a[2], t); return 0; }
 COM(IDirect3DDevice9, SetTransform, 3) { DEV; if (a[1] < 512) { memcpy(ST(d)->xf[a[1]], P(a[2]), 64); if (MK(d)) MK(d)->xf[a[1]] = 1; } return 0; }
 COM(IDirect3DDevice9, GetTransform, 3) { DEV; if (a[1] < 512) memcpy(P(a[2]), d->s.xf[a[1]], 64); return 0; }
 COM(IDirect3DDevice9, MultiplyTransform, 3) {
@@ -723,19 +724,19 @@ COM(IDirect3DDevice9, SetStreamSource, 5) {
     DEV; if (a[1] >= 16) return D3DERR_INVALIDCALL;
     dstate *s = ST(d); s->stream[a[1]] = a[2]; s->stream_off[a[1]] = a[3]; s->stream_stride[a[1]] = a[4]; if (MK(d)) MK(d)->stream[a[1]] = 1; return 0;
 }
-COM(IDirect3DDevice9, GetStreamSource, 5) { DEV; uint32_t i = a[1] & 15; *(uint32_t *)P(a[2]) = d->s.stream[i]; if (d->s.stream[i]) R(d->s.stream[i])->ref++; *(uint32_t *)P(a[3]) = d->s.stream_off[i]; *(uint32_t *)P(a[4]) = d->s.stream_stride[i]; return 0; }
+COM(IDirect3DDevice9, GetStreamSource, 5) { DEV; uint32_t i = a[1] & 15; PUTOBJ(a[2], d->s.stream[i]); if (d->s.stream[i]) R(d->s.stream[i])->ref++; *(uint32_t *)P(a[3]) = d->s.stream_off[i]; *(uint32_t *)P(a[4]) = d->s.stream_stride[i]; return 0; }
 COM(IDirect3DDevice9, SetStreamSourceFreq, 3) { DEV; if (a[1] < 16) { ST(d)->stream_freq[a[1]] = a[2]; if (MK(d)) MK(d)->streamfreq[a[1]] = 1; } return 0; }
 COM(IDirect3DDevice9, GetStreamSourceFreq, 3) { DEV; *(uint32_t *)P(a[2]) = d->s.stream_freq[a[1] & 15]; return 0; }
 COM(IDirect3DDevice9, SetIndices, 2) { DEV; ST(d)->indices = a[1]; if (MK(d)) MK(d)->indices = 1; return 0; }
-COM(IDirect3DDevice9, GetIndices, 2) { DEV; if (d->s.indices) R(d->s.indices)->ref++; *(uint32_t *)P(a[1]) = d->s.indices; return 0; }
+COM(IDirect3DDevice9, GetIndices, 2) { DEV; if (d->s.indices) R(d->s.indices)->ref++; PUTOBJ(a[1], d->s.indices); return 0; }
 COM(IDirect3DDevice9, SetVertexDeclaration, 2) { DEV; ST(d)->decl = a[1]; ST(d)->fvf = 0; if (MK(d)) MK(d)->decl = 1; return 0; }
-COM(IDirect3DDevice9, GetVertexDeclaration, 2) { DEV; *(uint32_t *)P(a[1]) = d->s.decl; return 0; }
+COM(IDirect3DDevice9, GetVertexDeclaration, 2) { DEV; PUTOBJ(a[1], d->s.decl); return 0; }
 COM(IDirect3DDevice9, SetFVF, 2) { DEV; ST(d)->fvf = a[1]; ST(d)->decl = 0; if (MK(d)) MK(d)->fvf = 1; return 0; }
 COM(IDirect3DDevice9, GetFVF, 2) { DEV; *(uint32_t *)P(a[1]) = d->s.fvf; return 0; }
 COM(IDirect3DDevice9, SetVertexShader, 2) { DEV; ST(d)->vs = a[1]; if (MK(d)) MK(d)->vs = 1; return 0; }
-COM(IDirect3DDevice9, GetVertexShader, 2) { DEV; *(uint32_t *)P(a[1]) = d->s.vs; if (d->s.vs) R(d->s.vs)->ref++; return 0; }
+COM(IDirect3DDevice9, GetVertexShader, 2) { DEV; PUTOBJ(a[1], d->s.vs); if (d->s.vs) R(d->s.vs)->ref++; return 0; }
 COM(IDirect3DDevice9, SetPixelShader, 2) { DEV; ST(d)->ps = a[1]; if (MK(d)) MK(d)->ps = 1; return 0; }
-COM(IDirect3DDevice9, GetPixelShader, 2) { DEV; *(uint32_t *)P(a[1]) = d->s.ps; if (d->s.ps) R(d->s.ps)->ref++; return 0; }
+COM(IDirect3DDevice9, GetPixelShader, 2) { DEV; PUTOBJ(a[1], d->s.ps); if (d->s.ps) R(d->s.ps)->ref++; return 0; }
 #define CONSTS(NAME, field, lim, width) \
     COM(IDirect3DDevice9, Set##NAME, 4) { DEV; if (a[1] + a[3] > lim) return D3DERR_INVALIDCALL; memcpy(ST(d)->field[a[1]], P(a[2]), a[3] * width); if (MK(d)) memset(MK(d)->field + a[1], 1, a[3]); return 0; } \
     COM(IDirect3DDevice9, Get##NAME, 4) { DEV; if (a[1] + a[3] > lim) return D3DERR_INVALIDCALL; memcpy(P(a[2]), d->s.field[a[1]], a[3] * width); return 0; }
@@ -779,16 +780,16 @@ COM(IDirect3DDevice9, CreateStateBlock, 3) {
     DEV; res *r = res_new(K_SB); sblock *b = calloc(1, sizeof *b); r->sb = b;
     memset(&b->m, 1, sizeof b->m);
     sb_apply(d, b, 1);
-    *(uint32_t *)P(a[2]) = r->obj; return 0;
+    PUTOBJ(a[2], r->obj); return 0;
 }
 /* As in D3D9: a BeginStateBlock while already recording is refused and the outer recording continues (replacing
    it lost the outer block, so its End restored nothing and an effect pass's COLORWRITEENABLE 0 stuck) */
 COM(IDirect3DDevice9, BeginStateBlock, 1) { DEV; if (d->rec) return D3DERR_INVALIDCALL; sblock *b = calloc(1, sizeof *b); b->s = d->s; d->rec = b; return 0; }
-COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; *(uint32_t *)P(a[1]) = r->obj; return 0; }
+COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; PUTOBJ(a[1], r->obj); return 0; }
 COM(D3DStateBlock, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DStateBlock, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DStateBlock, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
-COM(D3DStateBlock, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return 0; }
+COM(D3DStateBlock, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DStateBlock, Capture, 1) { sb_apply(g_dev, R(a[0])->sb, 1); return 0; }
 COM(D3DStateBlock, Apply, 1) { sb_apply(g_dev, R(a[0])->sb, 0); return 0; }
 
@@ -798,14 +799,14 @@ COM(IDirect3DDevice9, CreateVertexDeclaration, 3) {
     while (*(uint16_t *)(e + 8 * n) != 0xff && n < 64) n++;
     res *r = res_new(K_DECL); r->nelem = n; r->elems = malloc(8 * (n + 1)); memcpy(r->elems, e, 8 * (n + 1));
     r->decl_id = ++d->next_id;
-    *(uint32_t *)P(a[2]) = r->obj; return 0;
+    PUTOBJ(a[2], r->obj); return 0;
 }
 COM(D3DDecl, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DDecl, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DDecl, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
-COM(D3DDecl, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return 0; }
+COM(D3DDecl, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DDecl, GetDeclaration, 3) { res *r = R(a[0]); if (a[1]) memcpy(P(a[1]), r->elems, 8 * (r->nelem + 1)); *(uint32_t *)P(a[2]) = r->nelem + 1; return 0; }
-static uint32_t create_shader(device *d, int kind, uint32_t code, uint32_t pp) {
+static uint32_t create_shader(device *d, int kind, gp code, gp pp) {
     const uint32_t *t = P(code); uint32_t n = 1;
     while (t[n] != 0x0000FFFF && n < 1u << 20) { uint32_t op = t[n] & 0xffff; if (op == 0xFFFE) n += 1 + ((t[n] >> 16) & 0x7fff); else n++; }
     n++;
@@ -814,26 +815,26 @@ static uint32_t create_shader(device *d, int kind, uint32_t code, uint32_t pp) {
     if (shader_info(r->code, n, &r->info, err, sizeof err)) fprintf(stderr, "d3d: shader parse: %s\n", err);
     extern void d3d_harvest_shader(res *sh); d3d_harvest_shader(r);
     TR("d3d: Create%sShader %d.%d id %u (%u tokens)\n", kind == K_VS ? "Vertex" : "Pixel", r->info.major, r->info.minor, r->sh_id, n);
-    *(uint32_t *)P(pp) = r->obj; return 0;
+    PUTOBJ(pp, r->obj); return 0;
 }
 COM(IDirect3DDevice9, CreateVertexShader, 3) { DEV; return create_shader(d, K_VS, a[1], a[2]); }
 COM(IDirect3DDevice9, CreatePixelShader, 3) { DEV; return create_shader(d, K_PS, a[1], a[2]); }
 COM(D3DShader, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DShader, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DShader, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
-COM(D3DShader, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return 0; }
+COM(D3DShader, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DShader, GetFunction, 3) { res *r = R(a[0]); if (a[1]) memcpy(P(a[1]), r->code, 4 * r->ncode); *(uint32_t *)P(a[2]) = 4 * r->ncode; return 0; }
 
 /* ---------------- queries ---------------- */
 COM(IDirect3DDevice9, CreateQuery, 3) {
     if (a[1] != 8 && a[1] != 9) return D3DERR_NOTAVAILABLE;
     if (!a[2]) return D3D_OK;
-    res *r = res_new(K_QUERY); r->qtype = a[1]; *(uint32_t *)P(a[2]) = r->obj; return 0;
+    res *r = res_new(K_QUERY); r->qtype = a[1]; PUTOBJ(a[2], r->obj); return 0;
 }
 COM(D3DQuery, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DQuery, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DQuery, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
-COM(D3DQuery, GetDevice, 2) { *(uint32_t *)P(a[1]) = g_dev->obj; return 0; }
+COM(D3DQuery, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DQuery, GetType, 1) { return R(a[0])->qtype; }
 COM(D3DQuery, GetDataSize, 1) { return 4; }
 COM(D3DQuery, Issue, 2) { res *r = R(a[0]); if (a[1] & 1) { r->qsubmit = g_dev->submit; r->qissued = 1; } return 0; }

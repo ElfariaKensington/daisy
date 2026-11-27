@@ -34,6 +34,7 @@ f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ]
 [ "$bits" = 64 ] || { echo "FAILED: $exe is a $bits-bit program; this version converts 64-bit programs"; exit 1; }
 
 t="${DAISY_TITLE:-$(basename "${top%/}")}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
+case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
 D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1   # the compile step needs a path with no spaces in it
 echo "Building $t ($exe)..."
 DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" > "$B/build.log" 2>&1

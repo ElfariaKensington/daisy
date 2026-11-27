@@ -25,7 +25,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (NSString *)script { return [[NSBundle mainBundle] pathForResource:@"convert" ofType:@"sh"]; }
 - (void)call:(NSString *)s { if (self.loaded) [self.web evaluateJavaScript:s completionHandler:nil]; }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 780)
+    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, MIN(880, NSScreen.mainScreen.visibleFrame.size.height - 40))
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
         backing:NSBackingStoreBuffered defer:NO];
     self.win.title = @"DAISY"; self.win.titlebarAppearsTransparent = YES; self.win.titleVisibility = NSWindowTitleHidden;
@@ -44,7 +44,12 @@ static NSString *js(NSString *s) {   // a JSON string literal
     [self run:@[@"--check"] line:^(NSString *l) {} then:^(int rc) { me.checkRc = rc; me.checked = YES; [me sendReady];
         if (!rc) { [me.poll invalidate]; me.poll = nil; } }];
 }
-- (void)sendReady { if (self.loaded && self.checked) [self call:[NSString stringWithFormat:@"daisy.tools(%@)", self.checkRc ? @"false" : @"true"]]; }
+- (void)sendReady {
+    if (!self.loaded || !self.checked) return;
+    [self call:[NSString stringWithFormat:@"daisy.tools(%@)", self.checkRc ? @"false" : @"true"]];
+    static BOOL autoDone;   // DAISY_AUTOCONVERT=1 with a game opened on the app presses Convert itself (unattended tests)
+    if (!autoDone && !self.checkRc && self.src && getenv("DAISY_AUTOCONVERT")) { autoDone = YES; [self chosen:self.src]; [self call:@"document.getElementById('convert').click()"]; }
+}
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
     NSString *cmd = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"cmd"] : nil;
     if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
@@ -75,12 +80,15 @@ static NSString *js(NSString *s) {   // a JSON string literal
 }
 - (void)convert {
     if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
-    [self run:@[self.src.path] line:^(NSString *l) {
+    NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
+    [self run:@[self.src.path] line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
         else if ([l hasPrefix:@"STAGE "]) [me call:[NSString stringWithFormat:@"daisy.stage(%@)", js([l substringFromIndex:6])]];
         else if ([l hasPrefix:@"PROGRESS "]) [me call:[NSString stringWithFormat:@"daisy.progress(%d)", [l substringFromIndex:9].intValue]];
     } then:^(int rc) { me.converting = NO;
+        [all appendFormat:@"exit %d\n", rc];
+        [all writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/DAISY/last-run.log"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSString *msg = me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];

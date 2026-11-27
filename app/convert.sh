@@ -5,7 +5,7 @@
 # Python, capstone and 7-Zip ship inside the app; only Apple's compiler (Command Line Tools) comes from the system.
 # Output the app reads: "STAGE <text>", "PROGRESS <0-100>", and last "DONE <folder>" or "FAILED: <reason>".
 R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY"; OUT="${DAISY_GAMES:-$HOME/Applications/DAISY Games}"
-PY="${DAISY_PY:-$R/py/$(uname -m)/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:$PATH"
+PY="${DAISY_PY:-$R/py/$(uname -m)/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # system tools only, as on any Mac
 
 check() {
     local rc=0
@@ -33,17 +33,24 @@ f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ]
 [ "$bits" = 64 ] || { echo "FAILED: $exe is a $bits-bit program; this version converts 64-bit programs"; exit 1; }
 echo "PROGRESS 12"
 
-t="${DAISY_TITLE:-$(basename "${top%/}")}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
+# the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder
+in="${1%/}"
+if [ -d "$in" ]; then in=$(basename "$in")
+else n0=$(basename "$in"); n0="${n0%.*}"; in=$(basename "$(dirname "$in")")
+     case "$1" in *.[eE][xX][eE]) case "$in" in Downloads|Desktop|Documents|bin|x64|x86_64|Win64|Binaries|tmp|'') in="$n0";; esac;; *) in="$n0";; esac
+fi
+t="${DAISY_TITLE:-$in}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
 case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
 D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1
 echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
 MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" 2>&1 \
-  | awk -v log="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
+  | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }
                     print "PROGRESS " int(lo[$2] + (hi[$2] - lo[$2]) * $3); fflush(); next }
-       { print > log; fflush(log) }'
+       { print > lf; fflush(lf) }'
+cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversion
 [ -x "$B/$n.app/Contents/MacOS/$n" ] || { grep -E "error|Undefined|failed" "$B/build.log" | head -8; echo "FAILED: the build did not make an app"; exit 1; }
 echo "STAGE Finishing"
 rm -rf "$B"/{src,bin,bin.dSYM,obj,learn,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"

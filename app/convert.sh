@@ -45,8 +45,10 @@ D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1
 echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
+# libraries in sub-folders (add-ins the program loads by name: "plugins", Qt "platforms"...) are built in too
+plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -400 | wc -l); [ "$np" -gt 0 ] && [ "$np" -lt 400 ] && plug="--plugins"
 if [ "$bits" = 64 ]; then
-MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" ${known:+--args "$known"} 2>&1 \
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" ${known:+--args "$known"} $plug 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }

@@ -35,8 +35,9 @@ void m32_libc_init(void) {
 
 /* ---- printf with the arguments on a 32-bit stack ---- */
 int m32_format(char *out, size_t cap, const char *fmt, const uint32_t *a) {
-    size_t n = 0; char tmp[512], spec[40];
+    size_t n = 0; char tmp[512], spec[80];   /* spec: at most 30 flag/width/precision characters, two 11-digit '*' values, the conversion */
 #define PUT(s, l) do { size_t L = (l); if (n < cap) memcpy(out + n, (s), L < cap - n ? L : cap - n); n += L; } while (0)
+#define PUTTMP(l) do { int T = (l); if (T < 0) T = 0; if (T >= (int)sizeof tmp) T = (int)sizeof tmp - 1; PUT(tmp, T); } while (0)   /* a field wider than tmp is cut, never read past it */
     while (*fmt) {
         if (*fmt != '%') { const char *e = strchr(fmt, '%'); size_t l = e ? (size_t)(e - fmt) : strlen(fmt); PUT(fmt, l); fmt += l; continue; }
         const char *p = fmt + 1; size_t k = 0; spec[k++] = '%'; int ll = 0;
@@ -50,15 +51,15 @@ int m32_format(char *out, size_t cap, const char *fmt, const uint32_t *a) {
         char c = *p ? *p++ : 0; int l;
         switch (c) {
         case 'd': case 'i': spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = 'd'; spec[k] = 0;
-            l = snprintf(tmp, sizeof tmp, spec, ll ? (long long)arg_u64(a, 0) : (long long)(int32_t)a[0]); a += ll ? 2 : 1; PUT(tmp, l); break;
+            l = snprintf(tmp, sizeof tmp, spec, ll ? (long long)arg_u64(a, 0) : (long long)(int32_t)a[0]); a += ll ? 2 : 1; PUTTMP(l); break;
         case 'u': case 'x': case 'X': case 'o': spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
-            l = snprintf(tmp, sizeof tmp, spec, ll ? (unsigned long long)arg_u64(a, 0) : (unsigned long long)a[0]); a += ll ? 2 : 1; PUT(tmp, l); break;
-        case 'c': spec[k++] = 'c'; spec[k] = 0; l = snprintf(tmp, sizeof tmp, spec, (int)*a++); PUT(tmp, l); break;
-        case 'p': l = snprintf(tmp, sizeof tmp, "0x%x", *a++); PUT(tmp, l); break;
+            l = snprintf(tmp, sizeof tmp, spec, ll ? (unsigned long long)arg_u64(a, 0) : (unsigned long long)a[0]); a += ll ? 2 : 1; PUTTMP(l); break;
+        case 'c': spec[k++] = 'c'; spec[k] = 0; l = snprintf(tmp, sizeof tmp, spec, (int)*a++); PUTTMP(l); break;
+        case 'p': l = snprintf(tmp, sizeof tmp, "0x%x", *a++); PUTTMP(l); break;
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': spec[k++] = c; spec[k] = 0;
-            l = snprintf(tmp, sizeof tmp, spec, arg_double(a, 0)); a += 2; PUT(tmp, l < (int)sizeof tmp ? l : (int)sizeof tmp - 1); break;
+            l = snprintf(tmp, sizeof tmp, spec, arg_double(a, 0)); a += 2; PUTTMP(l); break;
         case 's': { spec[k++] = 's'; spec[k] = 0; const char *s = *a ? P(*a) : "(null)"; a++;
-            if (k == 2) PUT(s, strlen(s)); else { char *big = malloc(strlen(s) + 600); l = sprintf(big, spec, s); PUT(big, l); free(big); } break; }
+            if (k == 2) PUT(s, strlen(s)); else { l = snprintf(0, 0, spec, s); if (l > 0) { char *big = malloc((size_t)l + 1); if (big) { snprintf(big, (size_t)l + 1, spec, s); PUT(big, l); free(big); } } } break; }
         case 'n': *(int *)P(*a++) = (int)n; break;
         case '%': PUT("%", 1); break;
         default: PUT(fmt, p - fmt); break;
@@ -68,6 +69,7 @@ int m32_format(char *out, size_t cap, const char *fmt, const uint32_t *a) {
     if (cap) out[n < cap ? n : cap - 1] = 0;
     return (int)n;
 #undef PUT
+#undef PUTTMP
 }
 static char *fmt_alloc(const char *fmt, const uint32_t *a, int *len) { int n = m32_format(0, 0, fmt, a); char *b = malloc(n + 1); m32_format(b, n + 1, fmt, a); *len = n; return b; }
 static int fmt_file(FILE *f, const char *fmt, const uint32_t *a) { int n; char *b = fmt_alloc(fmt, a, &n); fwrite(b, 1, n, f); free(b); return n; }

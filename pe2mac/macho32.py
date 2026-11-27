@@ -1,0 +1,416 @@
+"""Rewrite a 32-bit x86 Mach-O (an old Mac program or one of its libraries) into x86-64 assembly, ahead of time.
+
+Same model as rewrite.py: the original image stays mapped at its own addresses and is the data the program sees; its
+code is re-emitted as 64-bit code with 32-bit register semantics. What differs from a Windows module:
+
+  * Mac code is position independent: it takes its own address (call to the next instruction then pop, or a call to a
+    tiny "mov reg, [esp]; ret" helper) and reaches data relative to it. Those sites yield the ORIGINAL address, so every
+    data reference still lands in the original image.
+  * Code pointers are therefore original addresses too (computed, or stored in data). Each indirect call or jump
+    looks its target up in a table indexed by original address.
+  * Imports are symbol stubs and pointer slots named through the indirect symbol table; the loader binds them by name.
+
+  macho32.py <mach-o> <prefix> <out.s> [--imports]     --imports: only list what the image imports, by library
+"""
+import struct
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pe2mac.rewrite import Rewriter, JCC, LOOPS, X   # noqa: E402
+
+S_NON_LAZY, S_LAZY, S_STUBS = 6, 7, 8
+INDIRECT_LOCAL, INDIRECT_ABS = 0x80000000, 0x40000000
+
+
+class MachO:
+    """A thin 32-bit Mach-O image with the interface rewrite.Rewriter expects (addresses are the file's own: base 0)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.b = b = bytearray(open(path, 'rb').read())
+        magic, cpu, _, ftype, ncmds, _, self.flags = struct.unpack_from('<IiiIIII', b, 0)
+        if magic != 0xfeedface or cpu != 7:
+            raise SystemExit(f'{path}: not a 32-bit x86 Mach-O')
+        self.is_dylib = ftype == 6
+        self.base = self.orig_base = 0
+        self.sections, self.msects, self.dylibs = [], [], []
+        self.entry_rva = None
+        sym = dys = None
+        o = 28
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from('<II', b, o)
+            if cmd == 1:                                              # LC_SEGMENT
+                seg = b[o + 8:o + 24].rstrip(b'\0').decode()
+                vmaddr, vmsize, fileoff, filesize, _, initprot, nsects, _ = struct.unpack_from('<IIIIiiII', b, o + 24)
+                for i in range(nsects):
+                    s = o + 56 + 68 * i
+                    name = b[s:s + 16].rstrip(b'\0').decode()
+                    addr, ssize, off, _, reloff, nreloc, fl, r1, r2 = struct.unpack_from('<IIIIIIIII', b, s + 32)
+                    zero = (fl & 0xff) in (1, 12)                    # zero-fill: no bytes in the file
+                    code = seg == '__TEXT' and (fl & 0x80000400) and (fl & 0xff) == 0
+                    self.sections.append((f'{seg},{name}', addr, ssize, 0 if zero else ssize, off, 0x20000000 if code else 0))
+                    self.msects.append(dict(seg=seg, name=name, addr=addr, size=ssize, type=fl & 0xff, r1=r1, r2=r2))
+                if seg == '__TEXT':
+                    self.text_fileoff, self.text_vmaddr = fileoff, vmaddr
+            elif cmd == 2:
+                sym = struct.unpack_from('<IIII', b, o + 8)           # symoff nsyms stroff strsize
+            elif cmd == 0xb:
+                dys = struct.unpack_from('<18I', b, o + 8)
+            elif cmd == 5:                                            # LC_UNIXTHREAD: eip is the 11th register
+                self.entry_rva = struct.unpack_from('<I', b, o + 16 + 4 * 10)[0]
+            elif cmd == 0x80000028:                                   # LC_MAIN: file offset of main
+                self.entry_rva = struct.unpack_from('<Q', b, o + 8)[0] - self.text_fileoff + self.text_vmaddr
+            elif cmd in (0xc, 0x80000018, 0x8000001f):                # the libraries it loads
+                self.dylibs.append(b[o + struct.unpack_from('<I', b, o + 8)[0]:o + size].split(b'\0')[0].decode())
+            o += size
+        self.syms = []
+        if sym:
+            symoff, nsyms, stroff, _ = sym
+            for i in range(nsyms):
+                strx, ntype, nsect, desc, value = struct.unpack_from('<IBBHI', b, symoff + 12 * i)
+                self.syms.append((b[stroff + strx:].split(b'\0')[0].decode('latin1'), ntype, nsect, desc, value))
+        self.indirect = list(struct.unpack_from(f'<{dys[13]}I', b, dys[12])) if dys and dys[13] else []
+        # pointers the image holds to its own addresses (present when it can be loaded at any address)
+        self.relocs = set()
+        if dys:
+            for off, n in ((dys[16], dys[17]),):
+                for i in range(n):
+                    addr, info = struct.unpack_from('<II', b, off + 8 * i)
+                    if addr & 0x80000000:
+                        continue                                      # scattered: a difference of two addresses
+                    if (info >> 25) & 3 == 2 and not (info >> 24) & 1 and (info >> 28) == 0:
+                        self.relocs.add(addr)
+        # defined symbols in code: what other images and the loader may call by name
+        code_sects = {i + 1 for i, s in enumerate(self.sections) if s[5]}
+        self.exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and s in code_sects and not t & 0xe0}
+        # import stubs and pointer slots: address -> symbol name
+        self.stubs, self.slots = {}, {}
+        for s in self.msects:
+            if s['type'] == S_STUBS and s['r2']:
+                for k in range(s['size'] // s['r2']):
+                    self.stubs[s['addr'] + k * s['r2']] = self._indirect_name(s['r1'] + k)
+            elif s['type'] in (S_NON_LAZY, S_LAZY):
+                for k in range(s['size'] // 4):
+                    n = self._indirect_name(s['r1'] + k)
+                    if n:
+                        self.slots[s['addr'] + 4 * k] = (n, s['type'] == S_LAZY)
+
+    def _indirect_name(self, i):
+        if i >= len(self.indirect) or self.indirect[i] & (INDIRECT_LOCAL | INDIRECT_ABS):
+            return None
+        return self.syms[self.indirect[i]][0]
+
+    def library_of(self, name):
+        """Two-level namespace: the symbol's description names the library (by its load order) it comes from."""
+        for n, t, _, desc, _ in self.syms:
+            if n == name and t & 0x0e == 0:
+                k = (desc >> 8) & 0xff
+                return os.path.basename(self.dylibs[k - 1]) if 0 < k <= len(self.dylibs) else '?'
+        return '?'
+
+    def off(self, rva):
+        for _, va, vs, rs, rp, _ in self.sections:
+            if va <= rva < va + vs:
+                return rva - va + rp if rva - va < rs else None
+        return None
+
+    def u32(self, rva):
+        o = self.off(rva)
+        return None if o is None else struct.unpack_from('<I', self.b, o)[0]
+
+    def is_exec(self, rva):
+        return any(va <= rva < va + vs and ch for _, va, vs, _, _, ch in self.sections)
+
+    def code_bytes(self, rva):
+        for _, va, vs, rs, rp, ch in self.sections:
+            if va <= rva < va + rs and ch:
+                return self.b[rp + (rva - va):rp + rs], va + rs
+        return None, None
+
+    def text_range(self):
+        lo = min(va for _, va, vs, _, _, ch in self.sections if ch)
+        hi = max(va + vs for _, va, vs, _, _, ch in self.sections if ch)
+        return lo, hi
+
+
+class MRewriter(Rewriter):
+    def __init__(self, img, prefix):
+        super().__init__(img, prefix)
+        self.pc_thunks = {}           # address of a "mov reg, [esp]; ret" helper -> the register it loads
+
+    def is_pc_thunk(self, rva):
+        if rva in self.pc_thunks:
+            return self.pc_thunks[rva]
+        code, _ = self.pe.code_bytes(rva)
+        reg = None
+        if code is not None and len(code) >= 4 and code[0] == 0x8b and code[2] == 0x24 and code[3] == 0xc3 and code[1] & 0xc7 == 0x04:
+            reg = ('eax', 'ecx', 'edx', 'ebx', None, 'ebp', 'esi', 'edi')[(code[1] >> 3) & 7]
+        self.pc_thunks[rva] = reg
+        return reg
+
+    ODD = {'enter', 'bound', 'les', 'lds', 'aam', 'aad', 'aaa', 'aas', 'daa', 'das', 'into', 'in', 'out', 'insb', 'insd', 'outsb',
+           'outsd', 'hlt', 'iretd', 'retf', 'lcall', 'ljmp', 'int', 'int1', 'cli', 'sti', 'salc', 'arpl', 'xlatb'}
+
+    def sane(self, new):
+        """Bytes guessed to be code must look like what a compiler writes: none of the instructions below, no 16-bit
+        stack operations, no segment overrides, no far pointers, and no overlap with code already known."""
+        for rva, insn in new.items():
+            if insn.mnemonic == 'nop' and rva not in self.covered:
+                continue                                               # alignment padding comes with any prefix
+            if rva in self.covered or insn.mnemonic in self.ODD or insn.mnemonic.startswith('bnd'):
+                return False
+            if insn.mnemonic in ('push', 'pop') and insn.operands[0].size != 4:
+                return False
+            if insn.prefix[1] or (insn.prefix[2] == 0x66 and insn.mnemonic in ('push', 'pop', 'call', 'jmp', 'ret')) or insn.prefix[3] == 0x67:
+                return False
+            if insn.bytes[0] == 0xf2 and insn.mnemonic in JCC | {'jmp', 'call', 'ret'}:
+                return False
+            if any(o.size == 6 for o in insn.operands if o.type == X.X86_OP_MEM) or any(k in self.insns for k in range(rva + 1, rva + insn.size)):
+                return False
+        return True
+
+    def guess(self, c):
+        """Try an address that may start code. True if it was accepted (with everything it calls)."""
+        if c in self.insns:
+            return True
+        if c in self.covered or not self.pe.is_exec(c):
+            return False
+        keep = set(self.pending_calls); self.why = ''
+        new = self.decode_from(c, speculative=True)
+        if new is None or not self.sane(new):
+            self.pending_calls = keep
+            return False
+        self.commit(new); self.entries.add(c)
+        while self.pending_calls:
+            more = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+            for t in more:
+                self.guess(t)
+        return True
+
+    def discover(self):
+        img = self.pe
+        seeds = ([img.entry_rva] if img.entry_rva is not None else []) + list(img.exports.values())
+        self.entries.update(seeds)
+        for s in seeds:
+            self.commit(self.decode_from(s))
+        kept = 0
+        # Candidates: pointers the image holds into its own code (relocations), then the code position-independent
+        # sequences name: jump tables and function addresses formed from the function's own address.
+        cands = {img.u32(r) for r in img.relocs if img.u32(r) is not None}
+        # Images linked for a fixed address list no such pointers, so every aligned word of data that holds a code
+        # address is tried too. A wrong guess only decodes bytes nobody runs: data is never changed by this.
+        lo, hi = img.text_range()
+        for name, va, vs, rs, rp, ch in img.sections:
+            if ch or not rs or va in img.stubs:
+                continue
+            for k in range(0, rs - 3, 4):
+                v = struct.unpack_from('<I', img.b, rp + k)[0]
+                if lo <= v < hi:
+                    cands.add(v)
+        for _pass in range(12):
+            cands |= self.pic_targets()
+            progress = False
+            for c in sorted(c for c in cands if c not in self.insns):
+                if self.guess(c):
+                    kept += 1; progress = True
+            if not progress:
+                break
+        # What is still undecoded and starts like a function (push ebp; mov ebp, esp) is one: a function reached only
+        # through an address the passes above could not form.
+        swept = 0
+        for _pass in range(6):
+            got = False
+            for _n, sva, _vs, srs, _rp, sch in img.sections:
+                if not sch or srs < 4:
+                    continue
+                code, _ = img.code_bytes(sva)
+                for o in range(srs - 3):
+                    a = sva + o
+                    if code[o] != 0x55 or a in self.insns or a in self.covered:
+                        continue
+                    if not ((code[o + 1] == 0x89 and code[o + 2] == 0xe5) or (code[o + 1] == 0x8b and code[o + 2] == 0xec)):
+                        continue
+                    if self.guess(a):
+                        swept += 1; got = True
+            for c in sorted(self.pic_targets()):
+                if c not in self.insns and self.guess(c):
+                    got = True
+            if not got:
+                break
+        for c in cands:
+            if c in self.insns:
+                self.entries.add(c)
+        self.stats = dict(by_prologue=swept, instructions=len(self.insns), entries=len(self.entries), found_by_pointer=kept, pc_sites=self.npc)
+
+    def pic_targets(self):
+        """Walk decoded code in address order tracking which register holds the function's own address, and collect
+        code addresses formed from it: lea reg, [pic + d] and jump tables (mov/add reg, [pic + idx*4 + d])."""
+        img, out, pic = self.pe, set(), {}
+        self.npc = 0
+        order = sorted(self.insns)
+        for i, rva in enumerate(order):
+            insn = self.insns[rva]
+            m, ops = insn.mnemonic, insn.operands
+            nxt = rva + insn.size
+            if i and order[i - 1] + self.insns[order[i - 1]].size != rva:
+                pic = {}                                               # a gap: not the same function
+            if m == 'call' and ops[0].type == X.X86_OP_IMM:
+                t = ops[0].imm
+                reg = self.is_pc_thunk(t)
+                if reg:
+                    pic = {reg: nxt}; self.npc += 1
+                    continue
+                if t == nxt and nxt in self.insns and self.insns[nxt].mnemonic == 'pop' and self.insns[nxt].operands[0].type == X.X86_OP_REG:
+                    pic = {self.cs.reg_name(self.insns[nxt].operands[0].reg): nxt}; self.npc += 1
+                continue
+            if m == 'ret':
+                pic = {}
+                continue
+            if not pic or len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
+                continue
+            mem = ops[1].mem
+            base = self.cs.reg_name(mem.base) if mem.base else None
+            idx = self.cs.reg_name(mem.index) if mem.index else None
+            if base in pic and not idx and m == 'lea':
+                a = (pic[base] + mem.disp) & 0xffffffff
+                if img.is_exec(a):
+                    out.add(a)
+            elif m in ('mov', 'add') and ((base in pic and idx and mem.scale == 4) or (idx in pic and mem.scale == 1 and base)):
+                b0 = pic[base] if base in pic else pic[idx]
+                tbl = (b0 + mem.disp) & 0xffffffff
+                for k in range(4096):                                  # entries are offsets from the function's address
+                    e = img.u32(tbl + 4 * k)
+                    if e is None:
+                        break
+                    a = (b0 + e) & 0xffffffff
+                    if not img.is_exec(a) or abs(a - rva) > 0x20000:
+                        break
+                    out.add(a)
+        return out
+
+    def emit_insn(self, rva, insn, nxt):
+        m, ops = insn.mnemonic, insn.operands
+        img = self.pe
+        push = lambda v: [f'mov r11d, {v}', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
+        ret_new = [f'lea r11, [rip + {self.L(nxt)}]', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
+        if m == 'nop':
+            return ['nop']
+        if m in ('call', 'jmp') and ops and ops[0].type == X.X86_OP_IMM:
+            t = ops[0].imm
+            if m == 'call' and t == nxt:
+                return push(f'{nxt:#x}')                               # takes its own address: the original one
+            if m == 'call' and self.is_pc_thunk(t):
+                return [f'mov {self.is_pc_thunk(t)}, {nxt:#x}']
+            if t in img.stubs:                                        # an import: bound by name when the image loads
+                slot = f'qword ptr [rip + {self.prefix}_imp_{t:08x}]'
+                return (ret_new if m == 'call' else []) + [f'jmp {slot}']
+        if m in ('call', 'jmp') and ops and ops[0].type != X.X86_OP_IMM:
+            look = [f'mov r9d, {self.operand(ops[0])}'] + (ret_new if m == 'call' else []) + [f'jmp {self.prefix}_ind']
+            return look
+        return super().emit_insn(rva, insn, nxt)
+
+    def emit(self, out):
+        img, w = self.pe, out.write
+        self.code_imm = None
+        lo, hi = img.text_range()
+        w('# generated by pe2mac/macho32.py - do not edit\n.intel_syntax noprefix\n.text\n.p2align 4\n')
+        order = sorted(self.insns)
+        for i, rva in enumerate(order):
+            insn = self.insns[rva]
+            nxt = rva + insn.size
+            w(f'{self.L(rva)}:  # {insn.mnemonic} {insn.op_str}\n')
+            try:
+                lines = self.emit_insn(rva, insn, nxt)
+            except ValueError as e:
+                self.problems[f'emit:{e}'].append(rva)
+                lines = ['ud2']
+            for ln in lines:
+                w(f'    {ln}\n')
+            falls = insn.mnemonic not in ('ret', 'jmp', 'int3', 'hlt', 'ud2')
+            if falls and not (insn.mnemonic == 'call'):
+                following = order[i + 1] if i + 1 < len(order) else None
+                if nxt not in self.insns:
+                    w('    ud2\n')
+                elif following != nxt:
+                    w(f'    jmp {self.L(nxt)}\n')
+            elif insn.mnemonic == 'call' and lines and not lines[-1].startswith('jmp'):
+                following = order[i + 1] if i + 1 < len(order) else None   # a call rewritten to straight-line code
+                if nxt not in self.insns:
+                    w('    ud2\n')
+                elif following != nxt:
+                    w(f'    jmp {self.L(nxt)}\n')
+        # An indirect call or jump arrives here with the target in r9d. Inside this image's original code range the
+        # table gives the new code; anything else (another image, a native function) is for the loader's lookup.
+        w(f'{self.prefix}_ind:\n    lea r11d, [r9 - {lo:#x}]\n    cmp r11d, {hi - lo:#x}\n    jae 1f\n'
+          f'    lea r10, [rip + {self.prefix}_map]\n    mov r10d, dword ptr [r10 + r11*4]\n    test r10d, r10d\n    jz 1f\n    jmp r10\n'
+          f'1:  jmp _m32_indirect\n')
+        w(f'\n.data\n.p2align 2\n{self.prefix}_map:\n')
+        want = {r for r in self.insns}
+        run = 0
+        for a in range(lo, hi):
+            if a in want:
+                if run:
+                    w(f'    .fill {run}, 4, 0\n'); run = 0
+                w(f'    .long {self.L(a)}\n')
+            else:
+                run += 1
+        if run:
+            w(f'    .fill {run}, 4, 0\n')
+        # imports: one slot per stub (calls go through it) and the pointer slots in the image's own data
+        w('.p2align 3\n')
+        for a in sorted(img.stubs):
+            w(f'{self.prefix}_imp_{a:08x}: .quad 0\n')
+        names = sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()})
+        w('.section __TEXT,__cstring\n')
+        for k, n in enumerate(names):
+            w(f'{self.prefix}_n{k}: .asciz "{n}"\n')
+        idx = {n: k for k, n in enumerate(names)}
+        w(f'.data\n.p2align 3\n{self.prefix}_stubs:\n')
+        ns = 0
+        for a in sorted(img.stubs):
+            if img.stubs[a]:
+                w(f'    .quad {self.prefix}_n{idx[img.stubs[a]]}, {self.prefix}_imp_{a:08x}\n'); ns += 1
+        w(f'{self.prefix}_slots:\n')
+        for a in sorted(img.slots):
+            w(f'    .quad {self.prefix}_n{idx[img.slots[a][0]]}, {a:#x}\n')
+        w(f'{self.prefix}_exports:\n')
+        for n in sorted(img.exports):
+            if img.exports[n] in self.insns:
+                w(f'    .quad 0, {self.L(img.exports[n])}\n')
+        entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
+        w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {entry}\n'
+          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n')
+        self.stats['stubs'] = ns
+        self.stats['slots'] = len(img.slots)
+
+
+def main():
+    img = MachO(sys.argv[1])
+    if '--imports' in sys.argv:
+        by = {}
+        for n in sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()}):
+            by.setdefault(img.library_of(n), []).append(n)
+        for lib in sorted(by):
+            print(f'{lib} ({len(by[lib])}): ' + ' '.join(by[lib]))
+        return
+    prefix, out = sys.argv[2], sys.argv[3]
+    rw = MRewriter(img, prefix)
+    rw.discover()
+    with open(out, 'w') as f:
+        rw.emit(f)
+    lo, hi = img.text_range()
+    cov = sum(i.size for i in rw.insns.values())
+    print(f'{sys.argv[1]}: code {lo:#x}-{hi:#x}, {100 * cov // (hi - lo)}% decoded', ' '.join(f'{k}={v}' for k, v in rw.stats.items()))
+    bad = 0
+    rw.problems['branch-out-of-code'] = [x for x in rw.problems['branch-out-of-code'] if x not in img.stubs]   # calls to import stubs are bound by name
+    for k, v in sorted(rw.problems.items()):
+        if not v:
+            continue
+        print(f'  PROBLEM {k}: {len(v)} e.g. ' + ' '.join(f'{x:#x}' for x in v[:6]))
+        bad += len(v)
+    print(f'  problems total: {bad}')
+
+
+if __name__ == '__main__':
+    main()

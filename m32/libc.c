@@ -1,0 +1,244 @@
+/* The C library a 32-bit Mac program imports from libSystem, on the 64-bit one. Pointers the program holds are low
+   addresses, so strings and buffers pass straight through; what differs is handled here: FILE objects (a small
+   low-memory record stands for each), variable arguments (read from the 32-bit stack), and 4-byte long/time_t. */
+#include "m32.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <runetype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { FILE *f; } fproxy;
+static uint32_t g_errno;                                   /* address of the program's errno */
+#define FP(x) (((fproxy *)P(x))->f)
+#define ERR(r) (*(int *)P(g_errno) = errno, (r))
+static uint32_t wrap(FILE *f) { if (!f) return 0; fproxy *p = lo_alloc(sizeof *p, 1); p->f = f; return A32(p); }
+
+void m32_libc_init(void) {
+    g_errno = m32_data("_errno", 4);
+    *(uint32_t *)P(m32_data("___stdoutp", 4)) = wrap(stdout);
+    *(uint32_t *)P(m32_data("___stderrp", 4)) = wrap(stderr);
+    *(uint32_t *)P(m32_data("___stdinp", 4)) = wrap(stdin);
+    /* the character tables the ctype macros read directly: 32-bit layout = magic 8, encoding 32, three 4-byte
+       fields, then runetype, maplower, mapupper (256 words each) */
+    uint8_t *r = P(m32_data("__DefaultRuneLocale", 4096));
+    memcpy(r, "RuneMagA", 8); memcpy(r + 8, "NONE", 5);
+    memcpy(r + 52, _DefaultRuneLocale.__runetype, 1024); memcpy(r + 1076, _DefaultRuneLocale.__maplower, 1024); memcpy(r + 2100, _DefaultRuneLocale.__mapupper, 1024);
+}
+
+/* ---- printf with the arguments on a 32-bit stack ---- */
+int m32_format(char *out, size_t cap, const char *fmt, const uint32_t *a) {
+    size_t n = 0; char tmp[512], spec[40];
+#define PUT(s, l) do { size_t L = (l); if (n < cap) memcpy(out + n, (s), L < cap - n ? L : cap - n); n += L; } while (0)
+    while (*fmt) {
+        if (*fmt != '%') { const char *e = strchr(fmt, '%'); size_t l = e ? (size_t)(e - fmt) : strlen(fmt); PUT(fmt, l); fmt += l; continue; }
+        const char *p = fmt + 1; size_t k = 0; spec[k++] = '%'; int ll = 0;
+        while (*p && strchr("-+ #0", *p) && k < 30) spec[k++] = *p++;
+        for (int part = 0; part < 2; part++) {                    /* width, then .precision; * takes an argument */
+            if (part && *p == '.') spec[k++] = *p++; else if (part) break;
+            if (*p == '*') { k += snprintf(spec + k, 12, "%d", (int)*a++); p++; }
+            else while (*p >= '0' && *p <= '9' && k < 30) spec[k++] = *p++;
+        }
+        while (*p == 'h' || *p == 'l' || *p == 'L' || *p == 'q' || *p == 'z' || *p == 'j' || *p == 't') { if (*p == 'l' && p[1] == 'l') ll = 1; if (*p == 'q' || *p == 'j') ll = 1; p++; }
+        char c = *p ? *p++ : 0; int l;
+        switch (c) {
+        case 'd': case 'i': spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = 'd'; spec[k] = 0;
+            l = snprintf(tmp, sizeof tmp, spec, ll ? (long long)arg_u64(a, 0) : (long long)(int32_t)a[0]); a += ll ? 2 : 1; PUT(tmp, l); break;
+        case 'u': case 'x': case 'X': case 'o': spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
+            l = snprintf(tmp, sizeof tmp, spec, ll ? (unsigned long long)arg_u64(a, 0) : (unsigned long long)a[0]); a += ll ? 2 : 1; PUT(tmp, l); break;
+        case 'c': spec[k++] = 'c'; spec[k] = 0; l = snprintf(tmp, sizeof tmp, spec, (int)*a++); PUT(tmp, l); break;
+        case 'p': l = snprintf(tmp, sizeof tmp, "0x%x", *a++); PUT(tmp, l); break;
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': spec[k++] = c; spec[k] = 0;
+            l = snprintf(tmp, sizeof tmp, spec, arg_double(a, 0)); a += 2; PUT(tmp, l < (int)sizeof tmp ? l : (int)sizeof tmp - 1); break;
+        case 's': { spec[k++] = 's'; spec[k] = 0; const char *s = *a ? P(*a) : "(null)"; a++;
+            if (k == 2) PUT(s, strlen(s)); else { char *big = malloc(strlen(s) + 600); l = sprintf(big, spec, s); PUT(big, l); free(big); } break; }
+        case 'n': *(int *)P(*a++) = (int)n; break;
+        case '%': PUT("%", 1); break;
+        default: PUT(fmt, p - fmt); break;
+        }
+        fmt = p;
+    }
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+    return (int)n;
+#undef PUT
+}
+static char *fmt_alloc(const char *fmt, const uint32_t *a, int *len) { int n = m32_format(0, 0, fmt, a); char *b = malloc(n + 1); m32_format(b, n + 1, fmt, a); *len = n; return b; }
+static int fmt_file(FILE *f, const char *fmt, const uint32_t *a) { int n; char *b = fmt_alloc(fmt, a, &n); fwrite(b, 1, n, f); free(b); return n; }
+MAC(printf)    { return (uint32_t)fmt_file(stdout, S(0), a + 1); }
+MAC(fprintf)   { return (uint32_t)fmt_file(FP(a[0]), S(1), a + 2); }
+MAC(vprintf)   { return (uint32_t)fmt_file(stdout, S(0), P(a[1])); }
+MAC(vfprintf)  { return (uint32_t)fmt_file(FP(a[0]), S(1), P(a[2])); }
+MAC(sprintf)   { return (uint32_t)m32_format(P(a[0]), 1u << 30, S(1), a + 2); }
+MAC(vsprintf)  { return (uint32_t)m32_format(P(a[0]), 1u << 30, S(1), P(a[2])); }
+MAC(snprintf)  { return (uint32_t)m32_format(P(a[0]), a[1], S(2), a + 3); }
+MAC(vsnprintf) { return (uint32_t)m32_format(P(a[0]), a[1], S(2), P(a[3])); }
+
+/* ---- scanf: results go to the program's own variables, sized as 32-bit code expects ---- */
+static int scan32(const char *in0, const char *fmt, const uint32_t *a, long *used) {
+    const char *in = in0; int got = 0, any = 0;
+    for (; *fmt; fmt++) {
+        if (isspace((unsigned char)*fmt)) { while (isspace((unsigned char)*in)) in++; continue; }
+        if (*fmt != '%') { if (*in != *fmt) break; in++; continue; }
+        fmt++; int skip = 0, width = 0, lng = 0, half = 0;
+        if (*fmt == '*') { skip = 1; fmt++; }
+        while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+        for (; *fmt == 'l' || *fmt == 'h' || *fmt == 'L' || *fmt == 'q'; fmt++) { if (*fmt == 'h') half++; else lng++; }
+        char c = *fmt; if (!c) break;
+        if (c == '%') { if (*in != '%') break; in++; continue; }
+        if (c == 'n') { if (!skip) *(int *)P(*a++) = (int)(in - in0); continue; }
+        if (c != 'c' && c != '[') while (isspace((unsigned char)*in)) in++;
+        if (!*in) { if (!any) got = -1; break; }
+        any = 1;
+        if (strchr("diuxXo", c)) {
+            char buf[80]; int w = width && width < 79 ? width : 79; strncpy(buf, in, w); buf[w] = 0; char *e;
+            long long v = c == 'd' ? strtoll(buf, &e, 10) : c == 'i' ? strtoll(buf, &e, 0) : (long long)strtoull(buf, &e, c == 'o' ? 8 : c == 'u' ? 10 : 16);
+            if (e == buf) break; in += e - buf;
+            if (!skip) { void *d = P(*a++); if (lng > 1) memcpy(d, &v, 8); else if (half > 1) *(int8_t *)d = (int8_t)v; else if (half) *(int16_t *)d = (int16_t)v; else *(int32_t *)d = (int32_t)v; got++; }
+        } else if (strchr("feEgG", c)) {
+            char buf[80]; int w = width && width < 79 ? width : 79; strncpy(buf, in, w); buf[w] = 0; char *e; double v = strtod(buf, &e);
+            if (e == buf) break; in += e - buf;
+            if (!skip) { void *d = P(*a++); if (lng) memcpy(d, &v, 8); else { float f = (float)v; memcpy(d, &f, 4); } got++; }
+        } else if (c == 's' || c == 'c' || c == '[') {
+            char set[256]; memset(set, c == 's', 256); int w = width ? width : c == 'c' ? 1 : 1 << 30;
+            if (c == 's') set[' '] = set['\t'] = set['\n'] = set['\r'] = set['\f'] = set['\v'] = 0;
+            if (c == 'c') memset(set, 1, 256);
+            if (c == '[') { int neg = 0; fmt++; if (*fmt == '^') { neg = 1; fmt++; } memset(set, neg, 256);
+                if (*fmt == ']') { set[']'] = !neg; fmt++; }
+                for (; *fmt && *fmt != ']'; fmt++) { if (fmt[1] == '-' && fmt[2] && fmt[2] != ']') { for (int x = (unsigned char)fmt[0]; x <= (unsigned char)fmt[2]; x++) set[x] = !neg; fmt += 2; } else set[(unsigned char)*fmt] = !neg; }
+                if (!*fmt) break; }
+            char *d = skip ? 0 : P(*a++); int k = 0;
+            while (*in && k < w && set[(unsigned char)*in]) { if (d) d[k] = *in; k++; in++; }
+            if (!k) break;
+            if (d && c != 'c') d[k] = 0;
+            if (!skip) got++;
+        } else break;
+    }
+    if (used) *used = in - in0;
+    return got;
+}
+MAC(sscanf) { return (uint32_t)scan32(S(0), S(1), a + 2, 0); }
+MAC(fscanf) {
+    FILE *f = FP(a[0]); long at = ftell(f); char *buf = malloc(65536); size_t n = fread(buf, 1, 65535, f); buf[n] = 0; long used = 0;
+    int r = n ? scan32(buf, S(1), a + 2, &used) : -1; fseek(f, at + used, SEEK_SET); free(buf); return (uint32_t)r;
+}
+
+/* ---- files ---- */
+MAC(fopen)   { return ERR(wrap(fopen(S(0), S(1)))); }
+MAC(fclose)  { fproxy *p = P(a[0]); int r = fclose(p->f); lo_free(p); return (uint32_t)r; }
+MAC(fread)   { return (uint32_t)fread(P(a[0]), a[1], a[2], FP(a[3])); }
+MAC(fwrite)  { return (uint32_t)fwrite(P(a[0]), a[1], a[2], FP(a[3])); }
+MAC(fseek)   { return (uint32_t)fseek(FP(a[0]), (int32_t)a[1], (int)a[2]); }
+MAC(ftell)   { return (uint32_t)ftell(FP(a[0])); }
+MAC(rewind)  { rewind(FP(a[0])); return 0; }
+MAC(feof)    { return (uint32_t)feof(FP(a[0])); }
+MAC(ferror)  { return (uint32_t)ferror(FP(a[0])); }
+MAC(fflush)  { return (uint32_t)fflush(a[0] ? FP(a[0]) : 0); }
+MAC(fgetc)   { return (uint32_t)fgetc(FP(a[0])); }
+MAC(getc)    { return (uint32_t)fgetc(FP(a[0])); }
+MAC(ungetc)  { return (uint32_t)ungetc((int)a[0], FP(a[1])); }
+MAC(fputc)   { return (uint32_t)fputc((int)a[0], FP(a[1])); }
+MAC(putc)    { return (uint32_t)fputc((int)a[0], FP(a[1])); }
+MAC(fputs)   { return (uint32_t)fputs(S(0), FP(a[1])); }
+MAC(fgets)   { return fgets(P(a[0]), (int)a[1], FP(a[2])) ? a[0] : 0; }
+MAC(fileno)  { return (uint32_t)fileno(FP(a[0])); }
+MAC(puts)    { return (uint32_t)puts(S(0)); }
+MAC(putchar) { return (uint32_t)putchar((int)a[0]); }
+MAC(perror)  { errno = *(int *)P(g_errno); perror(S(0)); return 0; }
+MAC(open)    { return ERR((uint32_t)open(S(0), (int)a[1], (int)a[2])); }
+MAC(close)   { return ERR((uint32_t)close((int)a[0])); }
+MAC(read)    { return ERR((uint32_t)read((int)a[0], P(a[1]), a[2])); }
+MAC(write)   { return ERR((uint32_t)write((int)a[0], P(a[1]), a[2])); }
+MAC(lseek)   { return ERR((uint64_t)lseek((int)a[0], (off_t)arg_u64(a, 1), (int)a[3])); }
+MAC(isatty)  { return (uint32_t)isatty((int)a[0]); }
+MAC(chdir)   { return ERR((uint32_t)chdir(S(0))); }
+MAC(mkdir)   { return ERR((uint32_t)mkdir(S(0), (mode_t)a[1])); }
+MAC(remove)  { return ERR((uint32_t)remove(S(0))); }
+MAC(unlink)  { return ERR((uint32_t)unlink(S(0))); }
+MAC(rename)  { return ERR((uint32_t)rename(S(0), S(1))); }
+MAC(access)  { return ERR((uint32_t)access(S(0), (int)a[1])); }
+MAC(mmap) {   /* (addr, len, prot, flags, fd, 64-bit offset): low pages; a file is read in */
+    uint32_t len = (a[1] + 0xfff) & ~0xfffu, m = pages_alloc(len); if (!m) return 0xffffffffu;
+    if (!(a[3] & 0x1000) && (int)a[4] >= 0 && pread((int)a[4], P(m), a[1], (off_t)arg_u64(a, 5)) < 0) { pages_free(m, len); return ERR(0xffffffffu); }
+    return m;
+}
+MAC(munmap)  { pages_free(a[0], (a[1] + 0xfff) & ~0xfffu); return 0; }
+
+/* ---- memory and strings ---- */
+MAC(malloc)  { return A32(lo_alloc(a[0] ? a[0] : 1, 0)); }
+MAC(calloc)  { uint64_t n = (uint64_t)a[0] * a[1]; return n > 0x7fff0000u ? 0 : A32(lo_alloc(n ? (uint32_t)n : 1, 1)); }
+MAC(realloc) { return A32(lo_realloc(a[0] ? P(a[0]) : 0, a[1] ? a[1] : 1, 0)); }
+MAC(free)    { if (a[0]) lo_free(P(a[0])); return 0; }
+MAC(memcpy)  { memmove(P(a[0]), P(a[1]), a[2]); return a[0]; }
+MAC(memmove) { memmove(P(a[0]), P(a[1]), a[2]); return a[0]; }
+MAC(memset)  { memset(P(a[0]), (int)a[1], a[2]); return a[0]; }
+MAC(memcmp)  { return (uint32_t)memcmp(P(a[0]), P(a[1]), a[2]); }
+MAC(memchr)  { return A32(memchr(P(a[0]), (int)a[1], a[2])); }
+MAC(strlen)  { return (uint32_t)strlen(S(0)); }
+MAC(strcpy)  { strcpy(P(a[0]), S(1)); return a[0]; }
+MAC(strncpy) { strncpy(P(a[0]), S(1), a[2]); return a[0]; }
+MAC(strlcpy) { return (uint32_t)strlcpy(P(a[0]), S(1), a[2]); }
+MAC(strlcat) { return (uint32_t)strlcat(P(a[0]), S(1), a[2]); }
+MAC(strcat)  { strcat(P(a[0]), S(1)); return a[0]; }
+MAC(strncat) { strncat(P(a[0]), S(1), a[2]); return a[0]; }
+MAC(strcmp)  { return (uint32_t)strcmp(S(0), S(1)); }
+MAC(strncmp) { return (uint32_t)strncmp(S(0), S(1), a[2]); }
+MAC(strcasecmp)  { return (uint32_t)strcasecmp(S(0), S(1)); }
+MAC(strncasecmp) { return (uint32_t)strncasecmp(S(0), S(1), a[2]); }
+MAC(strchr)  { return A32(strchr(S(0), (int)a[1])); }
+MAC(strrchr) { return A32(strrchr(S(0), (int)a[1])); }
+MAC(strstr)  { return A32(strstr(S(0), S(1))); }
+MAC(strdup)  { return A32(lo_strdup(S(0))); }
+MAC(strerror){ static uint32_t b; if (!b) b = A32(lo_alloc(256, 1)); strlcpy(P(b), strerror((int)a[0]), 256); return b; }
+MAC(atoi)    { return (uint32_t)atoi(S(0)); }
+MAC(atol)    { return (uint32_t)atol(S(0)); }
+MAC(strtol)  { char *e; long v = strtol(S(0), &e, (int)a[2]); if (a[1]) *(uint32_t *)P(a[1]) = A32(e); return (uint32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v); }
+MAC(strtoul) { char *e; unsigned long v = strtoul(S(0), &e, (int)a[2]); if (a[1]) *(uint32_t *)P(a[1]) = A32(e); return (uint32_t)(v > UINT32_MAX ? UINT32_MAX : v); }
+MAC(atof)    { return ret_double(atof(S(0))); }
+MAC(strtod)  { char *e; double v = strtod(S(0), &e); if (a[1]) *(uint32_t *)P(a[1]) = A32(e); return ret_double(v); }
+MAC(toupper) { return (uint32_t)toupper((int)a[0]); }
+MAC(tolower) { return (uint32_t)tolower((int)a[0]); }
+MAC(__toupper) { return (uint32_t)toupper((int)a[0]); }
+MAC(__tolower) { return (uint32_t)tolower((int)a[0]); }
+MAC(__maskrune) { return (uint32_t)__maskrune((__darwin_ct_rune_t)a[0], a[1]); }
+MAC(abs)     { return (uint32_t)abs((int)a[0]); }
+MAC(rand)    { return (uint32_t)rand(); }
+MAC(srand)   { srand(a[0]); return 0; }
+
+/* ---- maths (results come back on the x87 stack) ---- */
+#define M1(n) MAC(n) { return ret_double(n(arg_double(a, 0))); }
+M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sqrt) M1(floor) M1(ceil) M1(fabs) M1(exp) M1(exp2) M1(log) M1(log10)
+MAC(pow)   { return ret_double(pow(arg_double(a, 0), arg_double(a, 2))); }
+MAC(atan2) { return ret_double(atan2(arg_double(a, 0), arg_double(a, 2))); }
+MAC(fmod)  { return ret_double(fmod(arg_double(a, 0), arg_double(a, 2))); }
+MAC(__divdi3)  { int64_t d = (int64_t)arg_u64(a, 2); return d ? (uint64_t)((int64_t)arg_u64(a, 0) / d) : 0; }
+MAC(__moddi3)  { int64_t d = (int64_t)arg_u64(a, 2); return d ? (uint64_t)((int64_t)arg_u64(a, 0) % d) : 0; }
+MAC(__udivdi3) { uint64_t d = arg_u64(a, 2); return d ? arg_u64(a, 0) / d : 0; }
+MAC(__umoddi3) { uint64_t d = arg_u64(a, 2); return d ? arg_u64(a, 0) % d : 0; }
+
+/* ---- process ---- */
+MAC(__error) { return g_errno; }
+MAC(getenv)  { const char *v = getenv(S(0)); return v ? A32(lo_strdup(v)) : 0; }
+MAC(putenv)  { return (uint32_t)putenv(strdup(S(0))); }
+MAC(time)    { time_t t = time(0); if (a[0]) *(uint32_t *)P(a[0]) = (uint32_t)t; return (uint32_t)t; }
+MAC(atexit)  { return 0; }                                  /* the program's exit handlers are not run: exit ends the process */
+MAC(exit)    { fflush(0); _exit((int)a[0]); }
+MAC(_exit)   { _exit((int)a[0]); }
+MAC(abort)   { fflush(0); fprintf(stderr, "m32: the program called abort\n"); _exit(134); }
+MAC(usleep)  { usleep(a[0]); return 0; }
+MAC(sleep)   { return sleep(a[0]); }
+MAC(qsort) {  /* the comparison function is program code */
+    uint32_t base = a[0], n = a[1], sz = a[2], cmp = a[3]; uint8_t *t = malloc(sz ? sz : 1);
+    for (uint32_t i = 1; i < n; i++) {                       /* insertion sort: stable, and calls out only with low addresses */
+        uint32_t j = i;
+        while (j > 0) { uint32_t args[2] = {base + (j - 1) * sz, base + j * sz}; if ((int32_t)m32_call(cmp, args, 2) <= 0) break;
+            memcpy(t, P(args[0]), sz); memcpy(P(args[0]), P(args[1]), sz); memcpy(P(args[1]), t, sz); j--; }
+    }
+    free(t); return 0;
+}

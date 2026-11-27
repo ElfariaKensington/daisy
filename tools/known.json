@@ -1,6 +1,7 @@
 {
-  "_": "Start-up settings for programs that default to OpenGL (not supported yet): exe name (lower case) -> arguments, comma separated.",
+  "_": "Start-up settings a known program needs (a renderer other than OpenGL, or the settings its own launcher would pass): exe name (lower case) -> arguments, comma separated.",
   "scummvm.exe": "--gfx-mode=surfacesdl",
   "openttd.exe": "-v,win32",
-  "supertux2.exe": "--renderer,sdl"
+  "supertux2.exe": "--renderer,sdl",
+  "ffxiv_dx11.exe": "SYS.Language=1,SYS.ScreenMode=0,SYS.ScreenWidth=1920,SYS.ScreenHeight=1080,SYS.Fps=0"
 }

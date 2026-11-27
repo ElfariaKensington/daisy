@@ -187,9 +187,34 @@ M(ID3D11Device, CreateDepthStencilView, uint32_t, obj *t, obj *r, const uint32_t
     if (!out) return 1; obj *o = view(K_DSV, "ID3D11DepthStencilView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = 1; if (d) { if (d[1] == 3) o->vmip = d[3]; if (d[1] == 4) { o->vmip = d[3]; o->vslice = d[4]; o->vcount = d[5]; } if (d[1] == 6) { o->vslice = d[3]; o->vcount = d[4]; } } o->tex = [r->tex retain]; *out = o; return 0; }
 /* ---- shaders: found by the hash of their bytecode */
 static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *p++; h *= 0x100000001b3ull; } return h; }
+/* A shader the app's library lacks is made the first time the program creates it: its bytecode goes to the learn
+   folder beside the app, the converter's shader tool (Contents/Helpers/dxshader, left in the app by the converter)
+   rewrites it to Metal source, and the system compiles that. The program holds no shader rewriter. */
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+static void made_shader(const char *name, const void *code, uint64_t n, const void *gs, uint64_t gn, const char *gsname, id<MTLFunction> *fn, id *bi) {
+    const char *dir = getenv("W64_LEARN_DIR"); if (!dir) return;
+    NSString *tool = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/dxshader"]; if (access(tool.fileSystemRepresentation, X_OK)) return;
+    char base[1100], p[1200], g[1200] = ""; snprintf(base, sizeof base, "%s/%s", dir, name);
+    snprintf(p, sizeof p, "%s.json", base);
+    if (access(p, R_OK)) {
+        snprintf(p, sizeof p, "%s.dxbc", base); if (access(p, R_OK)) { FILE *f = fopen(p, "wb"); if (!f) return; fwrite(code, 1, n, f); fclose(f); }
+        if (gs) { snprintf(g, sizeof g, "%s/%s.dxbc", dir, gsname); if (access(g, R_OK)) { FILE *f = fopen(g, "wb"); if (!f) return; fwrite(gs, 1, gn, f); fclose(f); } }
+        char *argv[] = {(char *)tool.fileSystemRepresentation, p, base, gs ? g : 0, 0}; pid_t pid; int st = 0;
+        if (posix_spawn(&pid, argv[0], 0, 0, argv, environ) || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) return;
+    }
+    NSData *j = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.json", base]]; if (!j) return;
+    *bi = [[NSJSONSerialization JSONObjectWithData:j options:0 error:nil] retain];
+    NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%s.metal", base] encoding:NSUTF8StringEncoding error:nil]; if (!src) return;
+    MTLCompileOptions *o = [[MTLCompileOptions new] autorelease]; o.fastMathEnabled = NO; NSError *e = nil;
+    id<MTLLibrary> l = [g_dev newLibraryWithSource:src options:o error:&e]; *fn = [l newFunctionWithName:[NSString stringWithUTF8String:name]]; [l release];
+    if (!*fn) fprintf(stderr, "d3d11: shader source %s did not compile: %s\n", name, e.localizedDescription.UTF8String ?: "no such function");
+}
 static uint32_t mkshader(const char *k, const char *iface, const void *code, uint64_t n, obj **out) {
     if (!out) return 1; obj *o = mk(K_SH, iface, "ID3D11DeviceChild"); snprintf(o->name, 40, "%s_%016llx", k, fnv(code, n)); NSString *s = [NSString stringWithUTF8String:o->name];
     o->code = memcpy(malloc(n), code, n); o->ncode = n; o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain];
+    if (!o->fn && !o->bi) made_shader(o->name, code, n, 0, 0, 0, &o->fn, &o->bi);
     if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); const char *dir = getenv("W64_LEARN_DIR"); if (dir) { char p[1024]; snprintf(p, 1024, "%s/%s.dxbc", dir, o->name); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, n, f); fclose(f); } } }
     else if (o->fn && !strcmp(k, "cs")) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
     *out = o; return 0; }
@@ -331,7 +356,8 @@ static void bindstage(int s, id enc) {
     for (NSArray *a in b[@"samp"]) { obj *o = g->samp[[a[0] intValue]]; id<MTLSamplerState> ss = o ? o->ss : g_defsamp; int ix = [a[1] intValue]; if (s == VS) [enc setVertexSamplerState:ss atIndex:ix]; else if (s == PS) [enc setFragmentSamplerState:ss atIndex:ix]; else [enc setSamplerState:ss atIndex:ix]; }
     int li = [b[@"lens"] intValue]; if (li >= 0) { if (s == VS) [enc setVertexBytes:lens length:sizeof lens atIndex:li]; else if (s == PS) [enc setFragmentBytes:lens length:sizeof lens atIndex:li]; else [enc setBytes:lens length:sizeof lens atIndex:li]; } }
 /* a geometry shader that only passes vertices on and picks the slice is built into a second form of each vertex shader it fits */
-static obj *slice_vs(obj *vs, obj *gs) { for (int i = 0; i < 8; i++) if (vs->vgs[i] == gs) return vs->var[i]; NSString *s = [NSString stringWithFormat:@"%s__%s", vs->name, gs->name]; obj *o = 0; if (g_bind[s]) { o = mk(K_SH, "ID3D11VertexShader", "ID3D11DeviceChild"); snprintf(o->name, 64, "%s", s.UTF8String); o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain]; } else fprintf(stderr, "d3d11: no form of %s for %s\n", vs->name, gs->name); for (int i = 0; i < 8; i++) if (!vs->vgs[i]) { vs->vgs[i] = gs; vs->var[i] = o; break; } return o; }
+static obj *slice_vs(obj *vs, obj *gs) { for (int i = 0; i < 8; i++) if (vs->vgs[i] == gs) return vs->var[i]; NSString *s = [NSString stringWithFormat:@"%s__%s", vs->name, gs->name]; obj *o = 0; id<MTLFunction> mf = nil; id mb = nil; if (!g_bind[s] && vs->code && gs->code) made_shader(s.UTF8String, vs->code, vs->ncode, gs->code, gs->ncode, gs->name, &mf, &mb);
+    if (g_bind[s] || mb) { o = mk(K_SH, "ID3D11VertexShader", "ID3D11DeviceChild"); snprintf(o->name, 64, "%s", s.UTF8String); o->fn = mf ?: [g_lib newFunctionWithName:s]; o->bi = mb ?: [g_bind[s] retain]; } else fprintf(stderr, "d3d11: no form of %s for %s\n", vs->name, gs->name); for (int i = 0; i < 8; i++) if (!vs->vgs[i]) { vs->vgs[i] = gs; vs->var[i] = o; break; } return o; }
 static int predraw_(void); static int d11state(id<MTLRenderCommandEncoder> e); static int d11vb(id<MTLRenderCommandEncoder> e);
 static void d11x(int indexed, uint32_t n, uint32_t ni, uint32_t first, int32_t base, uint32_t si);
 /* tessellation, or a geometry shader that is more than a pass-through, runs through the Direct3D 12 path (d3d12.h d11x) */

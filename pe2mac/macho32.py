@@ -34,7 +34,7 @@ class MachO:
             raise SystemExit(f'{path}: not a 32-bit x86 Mach-O')
         self.is_dylib = ftype == 6
         self.base = self.orig_base = 0
-        self.sections, self.msects, self.dylibs = [], [], []
+        self.sections, self.msects, self.dylibs, self.segments = [], [], [], []
         self.entry_rva = None
         sym = dys = None
         o = 28
@@ -53,6 +53,8 @@ class MachO:
                     self.msects.append(dict(seg=seg, name=name, addr=addr, size=ssize, type=fl & 0xff, r1=r1, r2=r2))
                 if seg == '__TEXT':
                     self.text_fileoff, self.text_vmaddr = fileoff, vmaddr
+                if seg not in ('__PAGEZERO', '__LINKEDIT') and vmsize:
+                    self.segments.append((seg, vmaddr, vmsize, fileoff, filesize))
             elif cmd == 2:
                 sym = struct.unpack_from('<IIII', b, o + 8)           # symoff nsyms stroff strsize
             elif cmd == 0xb:
@@ -137,6 +139,7 @@ class MachO:
 class MRewriter(Rewriter):
     def __init__(self, img, prefix):
         super().__init__(img, prefix)
+        self.import_targets = set(img.stubs)
         self.pc_thunks = {}           # address of a "mov reg, [esp]; ret" helper -> the register it loads
 
     def is_pc_thunk(self, rva):
@@ -208,10 +211,17 @@ class MRewriter(Rewriter):
                 v = struct.unpack_from('<I', img.b, rp + k)[0]
                 if lo <= v < hi:
                     cands.add(v)
+        pointed = set()                 # addresses the code itself forms: trusted without a function start
+        late = set()                    # data words that look like code addresses but not like function starts
         for _pass in range(12):
-            cands |= self.pic_targets()
+            pointed |= self.pic_targets(); cands |= pointed
             progress = False
             for c in sorted(c for c in cands if c not in self.insns):
+                # a data word that merely looks like a code address must also start the way a function does;
+                # one wrong guess would claim bytes of a real function and get that function refused later
+                code, _ = img.code_bytes(c)
+                if c not in pointed and not (code is not None and len(code) > 2 and code[0] == 0x55 and code[1] in (0x89, 0x8b)):
+                    late.add(c); continue
                 if self.guess(c):
                     kept += 1; progress = True
             if not progress:
@@ -238,6 +248,15 @@ class MRewriter(Rewriter):
                     got = True
             if not got:
                 break
+        # Last, with every recognisable function already decoded (so a wrong guess is refused for overlapping one):
+        # data words that point at a 16-byte boundary, where compilers start functions that keep no frame pointer.
+        for _pass in range(4):
+            got = False
+            for c in sorted(late | self.pic_targets()):
+                if c not in self.insns and (c % 16 == 0 or c not in late) and self.guess(c):
+                    kept += 1; got = True
+            if not got:
+                break
         for c in cands:
             if c in self.insns:
                 self.entries.add(c)
@@ -253,8 +272,10 @@ class MRewriter(Rewriter):
             insn = self.insns[rva]
             m, ops = insn.mnemonic, insn.operands
             nxt = rva + insn.size
-            if i and order[i - 1] + self.insns[order[i - 1]].size != rva:
-                pic = {}                                               # a gap: not the same function
+            # The register is known from where the function takes its address until the next function begins. A
+            # function has several returns and undecoded padding inside it, so neither of those ends the knowledge.
+            if m == 'push' and insn.op_str == 'ebp' and nxt in self.insns and self.insns[nxt].mnemonic == 'mov' and self.insns[nxt].op_str == 'ebp, esp':
+                pic = {}
             if m == 'call' and ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm
                 reg = self.is_pc_thunk(t)
@@ -264,9 +285,18 @@ class MRewriter(Rewriter):
                 if t == nxt and nxt in self.insns and self.insns[nxt].mnemonic == 'pop' and self.insns[nxt].operands[0].type == X.X86_OP_REG:
                     pic = {self.cs.reg_name(self.insns[nxt].operands[0].reg): nxt}; self.npc += 1
                 continue
-            if m == 'ret':
-                pic = {}
+            if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in pic:
+                pic[self.cs.reg_name(ops[0].reg)] = pic[self.cs.reg_name(ops[1].reg)]      # the address is kept in another register
                 continue
+            # code linked for a fixed address: a table of absolute code addresses indexed by a register
+            for op in ops:
+                if op.type == X.X86_OP_MEM and op.mem.index and op.mem.scale == 4 and not op.mem.base and img.off(op.mem.disp & 0xffffffff) is not None:
+                    tbl = op.mem.disp & 0xffffffff
+                    for k in range(4096):
+                        e = img.u32(tbl + 4 * k)
+                        if e is None or not img.is_exec(e):
+                            break
+                        out.add(e)
             if not pic or len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
                 continue
             mem = ops[1].mem
@@ -314,7 +344,7 @@ class MRewriter(Rewriter):
         img, w = self.pe, out.write
         self.code_imm = None
         lo, hi = img.text_range()
-        w('# generated by pe2mac/macho32.py - do not edit\n.intel_syntax noprefix\n.text\n.p2align 4\n')
+        w(f'# generated by pe2mac/macho32.py - do not edit\n.intel_syntax noprefix\n.text\n.p2align 4\n{self.prefix}_text0:\n    nop\n')
         order = sorted(self.insns)
         for i, rva in enumerate(order):
             insn = self.insns[rva]
@@ -343,7 +373,8 @@ class MRewriter(Rewriter):
         # An indirect call or jump arrives here with the target in r9d. Inside this image's original code range the
         # table gives the new code; anything else (another image, a native function) is for the loader's lookup.
         w(f'{self.prefix}_ind:\n    lea r11d, [r9 - {lo:#x}]\n    cmp r11d, {hi - lo:#x}\n    jae 1f\n'
-          f'    lea r10, [rip + {self.prefix}_map]\n    mov r10d, dword ptr [r10 + r11*4]\n    test r10d, r10d\n    jz 1f\n    jmp r10\n'
+          f'    lea r10, [rip + {self.prefix}_map]\n    mov r10d, dword ptr [r10 + r11*4]\n    test r10d, r10d\n    jz 1f\n'
+          f'    lea r11, [rip + {self.prefix}_text0]\n    add r10, r11\n    jmp r10\n'
           f'1:  jmp _m32_indirect\n')
         w(f'\n.data\n.p2align 2\n{self.prefix}_map:\n')
         want = {r for r in self.insns}
@@ -352,7 +383,7 @@ class MRewriter(Rewriter):
             if a in want:
                 if run:
                     w(f'    .fill {run}, 4, 0\n'); run = 0
-                w(f'    .long {self.L(a)}\n')
+                w(f'    .long {self.L(a)} - {self.prefix}_text0\n')
             else:
                 run += 1
         if run:
@@ -379,10 +410,38 @@ class MRewriter(Rewriter):
             if img.exports[n] in self.insns:
                 w(f'    .quad 0, {self.L(img.exports[n])}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
-        w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {entry}\n'
+        w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
           f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n')
         self.stats['stubs'] = ns
         self.stats['slots'] = len(img.slots)
+
+
+def find_sdl_main(img, rw):
+    """An SDL 1.2 Mac program starts in a small Objective-C stub whose applicationDidFinishLaunching: calls the
+    program's real main (SDL_main) and then exit. That call is found here; the stub itself is not used."""
+    exits = {a for a, n in img.stubs.items() if n == '_exit'}
+    for name, va, vs, rs, rp, _ in img.sections:
+        if not name.startswith('__OBJC,') or 'meth' not in name:
+            continue
+        for k in range(0, rs - 11, 4):
+            sel, _types, imp = struct.unpack_from('<III', img.b, rp + k)
+            o = img.off(sel)
+            if o is None or not img.is_exec(imp) or img.b[o:o + 31] != b'applicationDidFinishLaunching:\0':
+                continue
+            calls, a = [], imp
+            for _ in range(400):
+                insn = rw.insns.get(a)
+                if insn is None or insn.mnemonic == 'ret':
+                    break
+                if insn.mnemonic == 'call' and insn.operands[0].type == X.X86_OP_IMM:
+                    calls.append(insn.operands[0].imm)
+                a += insn.size
+            for i, t in enumerate(calls):
+                if t in exits:
+                    own = [c for c in calls[:i] if c not in img.stubs and not rw.is_pc_thunk(c)]
+                    if own:
+                        return own[-1]
+    return None
 
 
 def main():
@@ -410,6 +469,8 @@ def main():
         print(f'  PROBLEM {k}: {len(v)} e.g. ' + ' '.join(f'{x:#x}' for x in v[:6]))
         bad += len(v)
     print(f'  problems total: {bad}')
+    m = find_sdl_main(img, rw)
+    print(f'  main: {m:#x} (SDL_main)' if m else f'  main: {img.entry_rva:#x} (entry)')
 
 
 if __name__ == '__main__':

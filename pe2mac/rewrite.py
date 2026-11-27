@@ -159,6 +159,7 @@ class Rewriter:
         self.problems = defaultdict(list)
         self.drop_why = {}
         self.pending_calls = set()
+        self.import_targets = ()    # branch targets that are import stubs, not code (32-bit Mac images)
 
     # ---------- discovery ----------
     def decode_from(self, start, speculative=False):
@@ -201,7 +202,9 @@ class Rewriter:
                 m = insn.mnemonic
                 if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
-                    if op.type == X.X86_OP_IMM:
+                    if op.type == X.X86_OP_IMM and op.imm - pe.base in self.import_targets:
+                        pass                                   # an import stub: bound by name, there is nothing to decode
+                    elif op.type == X.X86_OP_IMM:
                         if m == 'call':
                             self.entries.add(op.imm - pe.base)
                         if m == 'call' and speculative:

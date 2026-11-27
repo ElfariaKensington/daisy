@@ -74,6 +74,13 @@ cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversi
 mkdir -p "$B/learn/d3d9" "$B/$n.app/Contents/Helpers"; [ -d "$D/learn" ] && cp -R "$D/learn/." "$B/learn/" 2>/dev/null
 clang -arch x86_64 -arch arm64 -O1 -w -DDAISY_BUILDER -o "$B/$n.app/Contents/Helpers/shtool" "$K/kit/tools/shtool.c" "$K/kit/runtime/d3d9_shader.c" "$K/kit/runtime/d3d9_ff.c" 2>>"$B/build.log" \
     || { echo "FAILED: could not build the shader tool"; exit 1; }
+# Direct3D 11: the same idea. Its shader rewriter is a Python tool, so a program that uses Direct3D 11 also gets the
+# interpreter (the Intel one: the converted program is Intel code) and the tool; "dxshader" runs them.
+if [ "$bits" = 64 ] && grep -qail 'd3d11\.dll' "$f"/*.[eE][xX][eE] "$f"/*.[dD][lL][lL] 2>/dev/null; then
+    H11="$B/$n.app/Contents/Helpers"; mkdir -p "$H11/dx/tools" "$H11/dx/pe2mac"
+    cp -R "$R/py/x86_64" "$H11/dx/py" && cp "$K/kit/tools/dxone.py" "$H11/dx/tools/" && cp "$K/kit/pe2mac/dxbc.py" "$H11/dx/pe2mac/" || { echo "FAILED: could not add the Direct3D 11 shader tool"; exit 1; }
+    printf '#!/bin/sh\nd=$(dirname "$0")/dx\nPYTHONDONTWRITEBYTECODE=1 exec "$d/py/bin/python3" -I -B "$d/tools/dxone.py" "$@"\n' > "$H11/dxshader"; chmod 755 "$H11/dxshader"
+fi
 echo "PROGRESS 99"
 echo "STAGE Finishing"
 rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
@@ -81,5 +88,5 @@ cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
-strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f "$t.app/Contents/Helpers/shtool" >/dev/null 2>&1; codesign -s - -f "$t.app" >/dev/null 2>&1
+strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f --deep "$t.app" >/dev/null 2>&1 || codesign -s - -f "$t.app" >/dev/null 2>&1
 echo "PROGRESS 100"; echo "DONE $D"

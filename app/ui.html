@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DAISY — Win to Mac</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1022;--panel:#151b35;--panel2:#1b2140;--text:#f5f3fb;--muted:#a2a5c0;--line:#343b61;--gold:#f2c65f;--lav:#dcd5ff}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -15%,#29245a 0%,#111831 43%,#090e1e 100%);color:var(--text);font:15px -apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",sans-serif;display:flex;flex-direction:column;align-items:center;padding:52px 18px 32px}
+.app{width:min(100%,620px);margin:auto 0}.top{display:flex;align-items:center;gap:12px;margin-bottom:56px}.brandmark{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#172955,#33245d);border:1px solid #59618c;display:grid;place-items:center;box-shadow:0 8px 25px #05091c88}.brandmark svg{width:29px;height:29px}.brand{font-weight:750;letter-spacing:.08em;font-size:16px}.brand small{display:block;color:#a7a4c7;font-size:9px;letter-spacing:.22em;margin-top:3px}
+.kicker{text-align:center;color:#b4b1d4;font-size:10px;letter-spacing:.22em;font-weight:700}h1{text-align:center;font-size:clamp(38px,7vw,54px);letter-spacing:-.055em;line-height:1.02;margin:14px 0 13px;font-weight:680}.intro{text-align:center;color:var(--muted);line-height:1.6;font-size:14px;max-width:390px;margin:0 auto 34px}
+.drop{border:1px dashed #59618c;border-radius:19px;background:linear-gradient(145deg,#171e3a,#15172e);min-height:218px;padding:28px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;transition:.18s}.drop.over,.drop:hover{border-color:#b5a5ff;background:linear-gradient(145deg,#20264a,#1c1b3c)}
+.fileglyph{height:48px;width:42px;border:1.5px solid #b9b7d6;border-radius:8px;display:grid;place-items:center;color:#eeeaff;background:#262b4b;margin-bottom:15px}.drop strong{font-size:16px}.hint{color:var(--muted);font-size:12px;margin-top:7px}
+button{font:inherit;cursor:pointer}.choose{margin-top:18px;border:0;border-radius:9px;padding:10px 19px;background:#eeeaff;color:#19162d;font-weight:700;font-size:13px}.choose:hover{background:white}
+.file{display:none;align-items:center;gap:12px;margin-top:15px;padding:13px;border:1px solid var(--line);border-radius:12px;background:#1a203b}.exe{width:36px;height:36px;border-radius:9px;background:#30385e;color:#e5ddff;display:grid;place-items:center;font-size:10px;font-weight:800}.filename{font-size:13px;font-weight:650;overflow-wrap:anywhere}.filesize{font-size:11px;color:var(--muted);margin-top:3px}.remove{margin-left:auto;background:none;border:0;color:#b5b5ca;font-size:22px}
+.output{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:21px 2px 18px;border-bottom:1px solid #303653}.output strong{font-size:13px}.output p{margin:4px 0 0;color:var(--muted);font-size:11px}.format{font-size:12px;padding:8px 12px;border-radius:9px;background:#292545;border:1px solid #49416b;color:#e8e1ff}
+.convert{width:100%;border:0;border-radius:11px;margin-top:23px;padding:15px;background:linear-gradient(105deg,#eeeaff,#c7baff);color:#17142c;font-weight:750;font-size:14px}.convert:disabled{opacity:.38;cursor:not-allowed}.status{display:none;margin-top:15px;padding:13px 14px;border-radius:10px;background:#202744;color:#dedcf0;font-size:12px;line-height:1.55}.status pre{margin:9px 0 0;max-height:150px;overflow:auto;font:10.5px ui-monospace,Menlo,monospace;color:#a2a5c0;white-space:pre-wrap}.status.err{background:#3a1f33}.status.ok{background:#1f3a33}.reveal{margin-top:10px;border:0;border-radius:8px;padding:7px 13px;background:#eeeaff;color:#19162d;font-weight:700;font-size:12px}.foot{text-align:center;color:#777d9b;font-size:11px;margin-top:30px}.foot b{color:var(--gold)}
+@media(max-width:480px){body{padding:24px 16px}.top{margin-bottom:44px}.drop{min-height:200px}}
+</style>
+</head>
+<body>
+<main class="app">
+<header class="top">
+  <div class="brandmark" aria-hidden="true">
+    <svg viewBox="0 0 40 40" fill="none"><g fill="#f5f0ff"><ellipse cx="20" cy="8.5" rx="4.1" ry="7"/><ellipse cx="20" cy="31.5" rx="4.1" ry="7"/><ellipse cx="8.5" cy="20" rx="7" ry="4.1"/><ellipse cx="31.5" cy="20" rx="7" ry="4.1"/><ellipse cx="11.9" cy="11.9" rx="4.1" ry="7" transform="rotate(-45 11.9 11.9)"/><ellipse cx="28.1" cy="11.9" rx="4.1" ry="7" transform="rotate(45 28.1 11.9)"/><ellipse cx="11.9" cy="28.1" rx="4.1" ry="7" transform="rotate(45 11.9 28.1)"/><ellipse cx="28.1" cy="28.1" rx="4.1" ry="7" transform="rotate(-45 28.1 28.1)"/></g><circle cx="20" cy="20" r="5.1" fill="#f2c65f"/></svg>
+  </div><div class="brand">DAISY<small>WIN TO MAC</small></div>
+</header>
+<div class="kicker">WINDOWS <span aria-hidden="true">→</span> macOS</div>
+<h1>Your games.<br>Native on Mac.</h1>
+<p class="intro">Convert Windows games into macOS applications, locally on your machine.</p>
+<section class="drop" id="drop" tabindex="0" role="button" aria-label="Choose a Windows executable">
+  <div class="fileglyph" aria-hidden="true"><svg width="24" height="29" viewBox="0 0 24 28" fill="none"><path d="M4 1.5h10l6 6V25a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 25V1.5Z" stroke="currentColor" stroke-width="1.5"/><path d="M14 2v6h6M8 14h8M8 18h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></div>
+  <strong id="dropTitle">Drop your game here</strong><div class="hint" id="dropHint">Its .exe, folder, installer or archive</div>
+  <button class="choose" id="choose" type="button">Choose file</button>
+</section>
+<div class="file" id="fileRow"><div class="exe">EXE</div><div style="min-width:0"><div class="filename" id="fileName"></div><div class="filesize" id="fileSize"></div></div><button class="remove" id="remove" aria-label="Remove file">×</button></div>
+<section class="output"><div><strong>Output format</strong><p>Native macOS application bundle</p></div><div class="format">.app</div></section>
+<button class="convert" id="convert" disabled>Convert to Mac <span aria-hidden="true">→</span></button>
+<div class="status" id="status" role="status" aria-live="polite"></div>
+<footer class="foot"><svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true" style="vertical-align:-1px"><circle cx="5" cy="5" r="4" fill="#f2c65f"/></svg> DAISY <span aria-hidden="true">·</span> Local-first by design</footer>
+</main>
+<script>
+(()=>{const $=id=>document.getElementById(id);const drop=$('drop'),row=$('fileRow'),convert=$('convert'),status=$('status');let busy=false,ready=false,picked=false,log=[];
+const post=c=>window.webkit.messageHandlers.daisy.postMessage(c);
+function show(t,cls){status.className='status'+(cls?' '+cls:'');status.style.display='block';status.textContent=t;if(log.length){const p=document.createElement('pre');p.textContent=log.join('\n');status.appendChild(p);p.scrollTop=p.scrollHeight}}
+function lock(){convert.disabled=busy||!ready||!picked;$('choose').disabled=busy}
+function clear(){if(busy)return;picked=false;row.style.display='none';status.style.display='none';log=[];$('dropTitle').textContent='Drop your game here';$('dropHint').textContent='Its .exe, folder, installer or archive';lock()}
+window.daisy={
+ ready(ok,lines){ready=ok;log=ok?[]:lines.split('\n');if(!ok)show('This Mac is missing tools DAISY needs:','err');else status.style.display='none';log=[];lock()},
+ chosen(name,sz,kind){if(busy)return;picked=true;log=[];$('fileName').textContent=name;$('fileSize').textContent=sz;document.querySelector('.exe').textContent=kind;row.style.display='flex';if(ready)status.style.display='none';$('dropTitle').textContent='Game selected';$('dropHint').textContent=ready?'Ready to convert':'Install the missing tools first';lock()},
+ line(l){log.push(l);if(log.length>200)log.shift();if(busy)show(/^(Unpacking|Building)/.test(l)?l:(status.firstChild&&status.firstChild.nodeValue||'Converting…'))},
+ finish(ok,msg){busy=false;lock();show(msg,ok?'ok':'err');if(ok){const b=document.createElement('button');b.className='reveal';b.textContent='Show in Finder';b.onclick=()=>post({cmd:'reveal'});status.insertBefore(b,status.querySelector('pre'))}}
+};
+$('choose').addEventListener('click',e=>{e.stopPropagation();if(!busy)post({cmd:'choose'})});drop.addEventListener('click',e=>{if(e.target.id!=='choose'&&!busy)post({cmd:'choose'})});drop.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&!busy){e.preventDefault();post({cmd:'choose'})}});$('remove').addEventListener('click',clear);
+['dragenter','dragover'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.add('over')}));['dragleave','drop'].forEach(n=>drop.addEventListener(n,e=>{e.preventDefault();drop.classList.remove('over')}));
+convert.addEventListener('click',()=>{if(convert.disabled)return;busy=true;log=[];lock();show('Converting… this can take several minutes');post({cmd:'convert'})});
+lock();post({cmd:'loaded'});
+})();
+</script>
+</body>
+</html>

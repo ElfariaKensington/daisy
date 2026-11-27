@@ -2,8 +2,8 @@
 # app/build_app.sh [out dir]: build DAISY.app, the converter, with the conversion tools inside it
 set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; O="${1:-$H/build}/DAISY.app"; rm -rf "$O"
 C="$O/Contents"; mkdir -p "$C/MacOS" "$C/Resources/kit/tests/d3d11"
-clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-prefix-map="$H"=. -framework Cocoa "$H/app/main.m" -o "$C/MacOS/DAISY"
-cp "$H/app/convert.sh" "$H/assets/daisy.icns" "$C/Resources/"
+clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-prefix-map="$H"=. -framework Cocoa -framework WebKit "$H/app/main.m" -o "$C/MacOS/DAISY"
+cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/tools" "$H/pe2mac" "$H/runtime" "$H/w64" "$C/Resources/kit/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$C/Resources/kit/tests/w64/"
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"

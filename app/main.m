@@ -1,70 +1,106 @@
-// DAISY.app: drop a Windows game (folder, installer or archive) on the window; convert.sh does the work.
+// DAISY.app: the window is ui.html (WebKit); this file picks the game, runs convert.sh, and feeds its output to the page.
 #import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
 
-@interface Drop : NSView @property (copy) void (^got)(NSURL *); @end
-@implementation Drop
-- (instancetype)initWithFrame:(NSRect)r { if ((self = [super initWithFrame:r])) [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; return self; }
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s { return NSDragOperationCopy; }
+@class App;
+@interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate>
+@property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done, *checkOut; @property int checkRc;
+@property BOOL loaded, checked;
+- (void)chosen:(NSURL *)u;
+@end
+
+// Drops anywhere on the window go to the app (the page cannot see a dropped file's path); hover effects stay in the page.
+@interface Web : WKWebView @property (weak) App *app; @end
+@implementation Web
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)s { return YES; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)s {
-    NSURL *u = [NSURL URLFromPasteboard:s.draggingPasteboard]; if (u && self.got) self.got(u); return u != nil; }
-- (void)drawRect:(NSRect)r {
-    [[NSColor tertiaryLabelColor] setStroke]; NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 6, 6) xRadius:12 yRadius:12];
-    CGFloat d[] = {6, 4}; [p setLineDash:d count:2 phase:0]; p.lineWidth = 2; [p stroke]; }
+    NSURL *u = [NSURL URLFromPasteboard:s.draggingPasteboard]; [super draggingExited:s]; if (u.isFileURL) [self.app chosen:u]; return u != nil; }
 @end
 
-@interface App : NSObject <NSApplicationDelegate>
-@property NSWindow *win; @property NSTextField *pick, *status; @property NSTextView *log;
-@property NSButton *convert, *choose; @property NSURL *src; @property NSTask *task; @property NSString *done;
-@end
+static NSString *js(NSString *s) {   // a JSON string literal
+    NSData *d = [NSJSONSerialization dataWithJSONObject:@[s ?: @""] options:0 error:nil];
+    NSString *a = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; return [a substringWithRange:NSMakeRange(1, a.length - 2)]; }
+
 @implementation App
-- (NSTextField *)label:(NSString *)s frame:(NSRect)r size:(CGFloat)z {
-    NSTextField *t = [NSTextField labelWithString:s]; t.frame = r; t.font = [NSFont systemFontOfSize:z]; t.alignment = NSTextAlignmentCenter;
-    t.lineBreakMode = NSLineBreakByTruncatingMiddle; return t; }
 - (NSString *)script { return [[NSBundle mainBundle] pathForResource:@"convert" ofType:@"sh"]; }
+- (void)call:(NSString *)s { if (self.loaded) [self.web evaluateJavaScript:s completionHandler:nil]; }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 480) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-                                             backing:NSBackingStoreBuffered defer:NO];
-    self.win.title = @"DAISY"; [self.win center]; NSView *v = self.win.contentView;
-    Drop *d = [[Drop alloc] initWithFrame:NSMakeRect(20, 300, 600, 160)]; __weak App *w = self; d.got = ^(NSURL *u) { [w chosen:u]; }; [v addSubview:d];
-    NSImageView *icon = [NSImageView imageViewWithImage:[NSApp applicationIconImage]]; icon.frame = NSMakeRect(288, 390, 64, 64); [v addSubview:icon];
-    self.pick = [self label:@"Drop a Windows game here: its folder, installer or archive" frame:NSMakeRect(40, 352, 560, 22) size:14]; [v addSubview:self.pick];
-    self.choose = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(choosePressed)]; self.choose.frame = NSMakeRect(220, 312, 96, 32); [v addSubview:self.choose];
-    self.convert = [NSButton buttonWithTitle:@"Convert" target:self action:@selector(convertPressed)]; self.convert.frame = NSMakeRect(324, 312, 96, 32);
-    self.convert.keyEquivalent = @"\r"; self.convert.enabled = NO; [v addSubview:self.convert];
-    self.status = [self label:@"Checking this Mac's tools…" frame:NSMakeRect(20, 270, 600, 20) size:12]; [v addSubview:self.status];
-    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 20, 600, 240)]; sv.hasVerticalScroller = YES; sv.borderType = NSBezelBorder;
-    self.log = [[NSTextView alloc] initWithFrame:sv.bounds]; self.log.editable = NO; self.log.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    self.log.autoresizingMask = NSViewWidthSizable; sv.documentView = self.log; [v addSubview:sv];
-    [self.win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
-    [self run:@[@"--check"] then:^(int rc) { w.status.stringValue = rc ? @"Some tools are missing: see below" : @"Ready"; }];
+    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 860)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    self.win.title = @"DAISY"; self.win.titlebarAppearsTransparent = YES; self.win.titleVisibility = NSWindowTitleHidden;
+    self.win.backgroundColor = [NSColor colorWithSRGBRed:0x11/255.0 green:0x18/255.0 blue:0x31/255.0 alpha:1]; self.win.minSize = NSMakeSize(520, 700);
+    self.win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    WKWebViewConfiguration *c = [WKWebViewConfiguration new]; [c.userContentController addScriptMessageHandler:self name:@"daisy"];
+    Web *w = [[Web alloc] initWithFrame:self.win.contentView.bounds configuration:c]; w.app = self; w.navigationDelegate = self;
+    w.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [w setValue:@NO forKey:@"drawsBackground"];
+    self.web = w; self.win.contentView = w;
+    NSURL *ui = [[NSBundle mainBundle] URLForResource:@"ui" withExtension:@"html"]; [w loadFileURL:ui allowingReadAccessToURL:ui.URLByDeletingLastPathComponent];
+    [self.win center]; [self.win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+    __weak App *me = self; NSMutableString *out = [NSMutableString new];
+    [self run:@[@"--check"] line:^(NSString *l) { [out appendFormat:@"%@\n", l]; } then:^(int rc) { me.checkRc = rc; me.checkOut = out; me.checked = YES; [me sendReady]; }];
 }
+- (void)sendReady { if (self.loaded && self.checked) [self call:[NSString stringWithFormat:@"daisy.ready(%@,%@)", self.checkRc ? @"false" : @"true", js(self.checkOut)]]; }
+- (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
+    NSString *cmd = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"cmd"] : nil;
+    if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
+    else if ([cmd isEqual:@"choose"]) [self choose];
+    else if ([cmd isEqual:@"convert"]) [self convert];
+    else if ([cmd isEqual:@"reveal"] && self.done) [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:self.done];
+}
+- (void)webView:(WKWebView *)v decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))h {
+    h(a.request.URL.isFileURL ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel); }   // the page never leaves the bundle
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }
 - (void)applicationWillTerminate:(NSNotification *)n { if (self.task.running) [self.task terminate]; }
-- (void)chosen:(NSURL *)u { if (self.task.running) return; self.src = u; self.pick.stringValue = u.path; self.convert.enabled = YES; }
-- (void)choosePressed {
-    NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game folder, installer or archive";
-    if ([p runModal] == NSModalResponseOK) [self chosen:p.URL]; }
-- (void)convertPressed {
-    if (!self.src || self.task.running) return; self.log.string = @""; self.done = nil;
-    self.convert.enabled = self.choose.enabled = NO; self.status.stringValue = @"Converting… this can take several minutes";
-    __weak App *w = self;
-    [self run:@[self.src.path] then:^(int rc) {
-        w.convert.enabled = w.choose.enabled = YES;
-        if (w.done) { w.status.stringValue = [@"Done: " stringByAppendingString:w.done]; [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:w.done]; }
-        else w.status.stringValue = @"Conversion failed: see the log"; }];
+- (void)application:(NSApplication *)a openURLs:(NSArray<NSURL *> *)urls { if (urls.firstObject.isFileURL) [self chosen:urls.firstObject]; }
+- (void)chosen:(NSURL *)u {
+    if (self.task.running && self.checked) return; self.src = u;
+    NSNumber *dir = nil; [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
+    NSString *ext = u.pathExtension.uppercaseString, *kind = dir.boolValue ? @"DIR" : (ext.length && ext.length <= 4 ? ext : @"FILE"), *size;
+    if (dir.boolValue) size = @"Folder";
+    else { NSNumber *b = nil; [u getResourceValue:&b forKey:NSURLFileSizeKey error:nil]; size = [NSByteCountFormatter stringFromByteCount:b.longLongValue countStyle:NSByteCountFormatterCountStyleFile]; }
+    [self call:[NSString stringWithFormat:@"daisy.chosen(%@,%@,%@)", js(u.lastPathComponent), js(size), js(kind)]];
 }
-- (void)append:(NSString *)s {
-    for (NSString *l in [s componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"DONE "]) self.done = [l substringFromIndex:5];
-    [self.log.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{NSFontAttributeName: self.log.font, NSForegroundColorAttributeName: NSColor.textColor}]];
-    [self.log scrollToEndOfDocument:nil]; }
-- (void)run:(NSArray *)args then:(void (^)(int))fin {
+- (void)choose {
+    NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game: its .exe, folder, installer or archive";
+    [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];
+}
+- (void)convert {
+    if (!self.src || self.task.running) return; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
+    [self run:@[self.src.path] line:^(NSString *l) {
+        if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
+        if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
+        [me call:[NSString stringWithFormat:@"daisy.line(%@)", js(l)]];
+    } then:^(int rc) {
+        NSString *msg = me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
+                                : [@"Conversion failed: " stringByAppendingString:fail ?: [NSString stringWithFormat:@"exit %d", rc]];
+        [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
+        if (me.done) [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:me.done];
+    }];
+}
+// Runs convert.sh; each output line goes to `line` on the main thread, then `fin` with the exit code.
+- (void)run:(NSArray *)args line:(void (^)(NSString *))line then:(void (^)(int))fin {
     NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/bin/bash"]; t.arguments = [@[self.script] arrayByAddingObjectsFromArray:args];
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy]; env[@"PATH"] = @"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"; t.environment = env;
-    NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = p; __weak App *w = self;
-    p.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) { NSData *d = h.availableData; if (!d.length) { h.readabilityHandler = nil; return; }
-        NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @""; dispatch_async(dispatch_get_main_queue(), ^{ [w append:s]; }); };
-    t.terminationHandler = ^(NSTask *tt) { int rc = tt.terminationStatus; dispatch_async(dispatch_get_main_queue(), ^{ fin(rc); }); };
-    NSError *e; self.task = t; if (![t launchAndReturnError:&e]) { [self append:e.localizedDescription]; fin(1); }
+    NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = p; NSMutableData *buf = [NSMutableData new];
+    dispatch_semaphore_t eof = dispatch_semaphore_create(0);
+    void (^emit)(BOOL) = ^(BOOL all) {   // complete lines only, unless the pipe has closed
+        for (;;) {
+            NSRange r = [buf rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, buf.length)];
+            if (r.location == NSNotFound && !(all && buf.length)) break;
+            NSUInteger n = r.location == NSNotFound ? buf.length : r.location;
+            NSString *l = [[NSString alloc] initWithData:[buf subdataWithRange:NSMakeRange(0, n)] encoding:NSUTF8StringEncoding] ?: @"";
+            [buf replaceBytesInRange:NSMakeRange(0, MIN(n + 1, buf.length)) withBytes:NULL length:0];
+            dispatch_async(dispatch_get_main_queue(), ^{ line(l); });
+        } };
+    p.fileHandleForReading.readabilityHandler = ^(NSFileHandle *h) {
+        NSData *d = h.availableData;
+        if (!d.length) { h.readabilityHandler = nil; emit(YES); dispatch_semaphore_signal(eof); return; }
+        [buf appendData:d]; emit(NO); };
+    t.terminationHandler = ^(NSTask *tt) { int rc = tt.terminationStatus;
+        dispatch_semaphore_wait(eof, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));   // the last lines arrive before the result
+        dispatch_async(dispatch_get_main_queue(), ^{ fin(rc); }); };
+    NSError *e; self.task = t; if (![t launchAndReturnError:&e]) { line(e.localizedDescription); fin(1); }
 }
 @end
 

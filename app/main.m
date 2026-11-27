@@ -25,11 +25,11 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (NSString *)script { return [[NSBundle mainBundle] pathForResource:@"convert" ofType:@"sh"]; }
 - (void)call:(NSString *)s { if (self.loaded) [self.web evaluateJavaScript:s completionHandler:nil]; }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 860)
+    self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 780)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
         backing:NSBackingStoreBuffered defer:NO];
     self.win.title = @"DAISY"; self.win.titlebarAppearsTransparent = YES; self.win.titleVisibility = NSWindowTitleHidden;
-    self.win.backgroundColor = [NSColor colorWithSRGBRed:0x11/255.0 green:0x18/255.0 blue:0x31/255.0 alpha:1]; self.win.minSize = NSMakeSize(520, 700);
+    self.win.backgroundColor = [NSColor colorWithSRGBRed:0x11/255.0 green:0x18/255.0 blue:0x31/255.0 alpha:1]; self.win.minSize = NSMakeSize(520, 640);
     self.win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     WKWebViewConfiguration *c = [WKWebViewConfiguration new]; [c.userContentController addScriptMessageHandler:self name:@"daisy"];
     Web *w = [[Web alloc] initWithFrame:self.win.contentView.bounds configuration:c]; w.app = self; w.navigationDelegate = self;

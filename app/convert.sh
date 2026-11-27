@@ -72,6 +72,10 @@ j=$("$PY" -I -B "$K/kit/tools/intake.py" "$1" "$W/game" 2>/dev/null); rc=$?; kil
 [ $rc = 0 ] && [ -n "$j" ] || { echo "FAILED: could not unpack or find the game's program"; exit 1; }
 get() { "$PY" -I -B -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$j" "$1"; }
 f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ] || top="$f"
+# A dropped folder is the game's whole folder even when its program sits in a sub-folder (files beside that
+# sub-folder belong to the game too); an unpacked archive or installer likewise.
+whole="$1"; [ -d "$1" ] || whole="$W/game"; whole=$(cd "$whole" 2>/dev/null && pwd -P); ff=$(cd "$f" 2>/dev/null && pwd -P)
+case "$ff/" in "$whole"/*) [ "$bits" = 64 ] && top="$whole";; esac
 [ -n "$exe" ] || { echo "FAILED: no Windows program found"; exit 1; }
 [ "$bits" = 64 ] || [ "$bits" = 32 ] || { echo "FAILED: $exe is not a 32-bit or 64-bit Windows program"; exit 1; }
 echo "PROGRESS 12"

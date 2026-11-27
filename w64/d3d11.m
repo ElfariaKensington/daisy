@@ -20,7 +20,7 @@ struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void 
     id<MTLCommandBuffer> wcb; /* last GPU work that wrote this staging resource */ /* buffer */ id<MTLBuffer> buf; uint32_t size, usage, bind, cpu, misc, stride; void *shadow;
     /* texture */ id<MTLTexture> tex; uint32_t w, h, d, mips, arr, fmt, samples, dim; id<MTLBuffer> stg; uint32_t stgoff[512], stgpitch[16];
     /* view */ uint32_t vfmt, first, num, vmip, vslice, vcount, vdim, desc[8];
-    /* shader */ const void *code; uint64_t ncode; id<MTLFunction> fn; NSDictionary *bi; id<MTLComputePipelineState> cps; char name[64]; struct obj *var[8], *vgs[8];
+    /* shader */ const void *code; uint64_t ncode; id<MTLFunction> fn; NSDictionary *bi; id<MTLComputePipelineState> cps; char name[64]; int lazy; struct obj *var[8], *vgs[8];
     /* layout */ struct { char sem[32]; uint32_t idx, fmt, slot, off, cls, step; } el[32]; int nel;
     /* state */ uint32_t st[72]; id<MTLDepthStencilState> dss; id<MTLSamplerState> ss;
     /* query */ uint32_t qtype; id<MTLCommandBuffer> qcb; uint32_t qoff[16]; int nq; uint64_t qval;
@@ -211,10 +211,18 @@ static void made_shader(const char *name, const void *code, uint64_t n, const vo
     id<MTLLibrary> l = [g_dev newLibraryWithSource:src options:o error:&e]; *fn = [l newFunctionWithName:[NSString stringWithUTF8String:name]]; [l release];
     if (!*fn) fprintf(stderr, "d3d11: shader source %s did not compile: %s\n", name, e.localizedDescription.UTF8String ?: "no such function");
 }
+/* A program may create thousands of shaders it never draws with, so one the library lacks is made only when it is
+   first bound for drawing. */
+static void need(obj *o) {
+    if (!o || !o->lazy) return; o->lazy = 0;
+    made_shader(o->name, o->code, o->ncode, 0, 0, 0, &o->fn, &o->bi);
+    if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); return; }
+    if (o->fn && !strncmp(o->name, "cs_", 3)) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
+}
 static uint32_t mkshader(const char *k, const char *iface, const void *code, uint64_t n, obj **out) {
     if (!out) return 1; obj *o = mk(K_SH, iface, "ID3D11DeviceChild"); snprintf(o->name, 40, "%s_%016llx", k, fnv(code, n)); NSString *s = [NSString stringWithUTF8String:o->name];
     o->code = memcpy(malloc(n), code, n); o->ncode = n; o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain];
-    if (!o->fn && !o->bi) made_shader(o->name, code, n, 0, 0, 0, &o->fn, &o->bi);
+    if (!o->fn && !o->bi) { o->lazy = 1; *out = o; return 0; }   /* not in the library: made when first bound (need) */
     if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); const char *dir = getenv("W64_LEARN_DIR"); if (dir) { char p[1024]; snprintf(p, 1024, "%s/%s.dxbc", dir, o->name); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, n, f); fclose(f); } } }
     else if (o->fn && !strcmp(k, "cs")) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
     *out = o; return 0; }
@@ -272,7 +280,7 @@ W64ADDR(ID3D11Device, GetPrivateData, c_getpriv) W64ADDR(ID3D11Device, SetPrivat
 /* ---- context */
 #define X(n, ret, ...) M(ID3D11DeviceContext, n, ret, obj *self, __VA_ARGS__)
 #define STAGE(P, S) \
- X(P##SetShader, void, obj *s, void *ci, uint32_t n) { C.s[S].sh = s; } \
+ X(P##SetShader, void, obj *s, void *ci, uint32_t n) { need(s); C.s[S].sh = s; } \
  X(P##SetConstantBuffers, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = 0; } } \
  X(P##SetConstantBuffers1, void, uint32_t f, uint32_t n, obj *const *b, const uint32_t *fc, const uint32_t *nc) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = fc ? fc[i] : 0; } } \
  X(P##GetConstantBuffers, void, uint32_t f, uint32_t n, obj **b) { for (uint32_t i = 0; i < n; i++) { b[i] = f + i < 14 ? C.s[S].cb[f + i] : 0; if (b[i]) c_addref(b[i]); } } \

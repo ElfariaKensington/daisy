@@ -3,6 +3,7 @@
    low-memory record stands for each), variable arguments (read from the 32-bit stack), and 4-byte long/time_t. */
 #include "m32.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -244,3 +245,31 @@ MAC(qsort) {  /* the comparison function is program code */
     }
     free(t); return 0;
 }
+
+/* ---- helpers compilers and newer SDKs add ---- */
+MAC(__assert_rtn) { fprintf(stderr, "m32: assertion failed: %s, %s line %u: %s\n", a[0] ? S(0) : "", a[1] ? S(1) : "", a[2], a[3] ? S(3) : ""); fflush(0); _exit(134); }
+MAC(__stack_chk_fail) { fprintf(stderr, "m32: the program's stack check failed\n"); fflush(0); _exit(134); }
+MAC(__bzero) { memset(P(a[0]), 0, a[1]); return 0; }
+MAC(bzero)   { memset(P(a[0]), 0, a[1]); return 0; }
+MAC(memset_pattern16) { uint8_t *d = P(a[0]); const uint8_t *pat = P(a[1]); for (uint32_t i = 0; i < a[2]; i++) d[i] = pat[i & 15]; return 0; }
+MAC(__strlcpy_chk) { return (uint32_t)strlcpy(P(a[0]), S(1), a[2]); }
+MAC(__strcpy_chk)  { strcpy(P(a[0]), S(1)); return a[0]; }
+MAC(__memcpy_chk)  { memmove(P(a[0]), P(a[1]), a[2]); return a[0]; }
+MAC(__memset_chk)  { memset(P(a[0]), (int)a[1], a[2]); return a[0]; }
+MAC(__vsnprintf_chk) { return (uint32_t)m32_format(P(a[0]), a[1], S(4), P(a[5])); }
+MAC(__snprintf_chk)  { return (uint32_t)m32_format(P(a[0]), a[1], S(4), a + 5); }
+MAC(__sprintf_chk)   { return (uint32_t)m32_format(P(a[0]), a[2] ? a[2] : 1u << 30, S(3), a + 4); }
+MAC(__fixunssfdi) { float f; memcpy(&f, a, 4); return f <= 0 ? 0 : (uint64_t)f; }
+MAC(__fixunsdfdi) { double d = arg_double(a, 0); return d <= 0 ? 0 : (uint64_t)d; }
+MAC(__fixsfdi)    { float f; memcpy(&f, a, 4); return (uint64_t)(int64_t)f; }
+MAC(__fixdfdi)    { return (uint64_t)(int64_t)arg_double(a, 0); }
+MAC(system)  { return 0xffffffffu; }                         /* no shell commands from a converted program */
+#define C1(n) MAC(n) { return (uint32_t)n((int)a[0]); }
+C1(isspace) C1(isalpha) C1(isdigit) C1(isalnum) C1(isupper) C1(islower) C1(isprint) C1(ispunct) C1(isxdigit) C1(iscntrl)
+
+/* ---- folders: one low-memory record per open folder holds the entry handed to the program (the entry layout with
+   64-bit file numbers is the same for 32-bit programs) ---- */
+typedef struct { DIR *d; struct dirent e; } dproxy;
+MAC(opendir)  { DIR *d = opendir(S(0)); if (!d) return ERR(0); dproxy *p = lo_alloc(sizeof *p, 1); p->d = d; return A32(p); }
+MAC(readdir)  { dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0; memcpy(&p->e, e, sizeof p->e); return A32(&p->e); }
+MAC(closedir) { dproxy *p = P(a[0]); int r = closedir(p->d); lo_free(p); return (uint32_t)r; }

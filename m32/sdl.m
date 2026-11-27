@@ -347,3 +347,28 @@ MAC(CPSSetFrontProcess) { return 0; }
 MAC(NSAllocateMemoryPages) { return pages_alloc((a[0] + 0xfff) & ~0xfffu); }
 MAC(NSDeallocateMemoryPages) { pages_free(a[0], (a[1] + 0xfff) & ~0xfffu); return 0; }
 MAC(objc_msgSend) { return 0; }
+
+/* ---- CD audio, hats, effects, PNG screenshots, sample-rate library: answered "not available" ---- */
+MAC(SDL_CDName) { return 0; }
+MAC(SDL_CDNumDrives) { return 0; }
+MAC(SDL_CDOpen) { return 0; }
+MAC(SDL_CDPlayTracks) { return 0xffffffffu; }
+MAC(SDL_CDResume) { return 0xffffffffu; }
+MAC(SDL_CDStatus) { return 0xffffffffu; }
+MAC(SDL_CDStop) { return 0xffffffffu; }
+MAC(SDL_CDClose) { return 0; }
+MAC(SDL_JoystickGetHat) { return 0; }
+MAC(SDL_JoystickNumHats) { return 0; }
+MAC(Mix_RegisterEffect) { return 1; }
+MAC(Mix_SetMusicCMD) { return 0; }
+MAC(Mix_SetMusicPosition) { return 0xffffffffu; }
+MAC(png_create_write_struct) { return 0; }
+MAC(png_create_info_struct) { return 0; }
+MAC(png_destroy_write_struct) { return 0; }
+MAC(png_init_io) { return 0; }
+MAC(png_set_IHDR) { return 0; }
+MAC(png_set_PLTE) { return 0; }
+MAC(png_write_info) { return 0; }
+MAC(png_write_row) { return 0; }
+MAC(png_write_end) { return 0; }
+MAC(src_simple) { return 1; }

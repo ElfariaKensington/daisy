@@ -140,6 +140,7 @@ class MRewriter(Rewriter):
     def __init__(self, img, prefix):
         super().__init__(img, prefix)
         self.import_targets = set(img.stubs)
+        self.sure = set()             # jump-table targets from tables of known length: code beyond doubt
         self.pc_thunks = {}           # address of a "mov reg, [esp]; ret" helper -> the register it loads
 
     def is_pc_thunk(self, rva):
@@ -177,6 +178,14 @@ class MRewriter(Rewriter):
         """Try an address that may start code. True if it was accepted (with everything it calls)."""
         if c in self.insns:
             return True
+        if c in self.sure and self.pe.is_exec(c):                      # not a guess: decoded as it stands
+            self.commit(self.decode_from(c)); self.entries.add(c)
+            while self.pending_calls:
+                more = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+                for t in more:
+                    if self.pe.is_exec(t):
+                        self.commit(self.decode_from(t)); self.entries.add(t)
+            return True
         if c in self.covered or not self.pe.is_exec(c):
             return False
         keep = set(self.pending_calls); self.why = ''
@@ -188,7 +197,10 @@ class MRewriter(Rewriter):
         while self.pending_calls:
             more = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
             for t in more:
-                self.guess(t)
+                # called directly by accepted code, so it is code: decoded as it stands (what follows a call that never
+                # returns may be data, and an earlier wrong guess may overlap it; neither makes it less real)
+                if self.pe.is_exec(t):
+                    self.commit(self.decode_from(t)); self.entries.add(t)
         return True
 
     def discover(self):
@@ -288,6 +300,18 @@ class MRewriter(Rewriter):
             if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in pic:
                 pic[self.cs.reg_name(ops[0].reg)] = pic[self.cs.reg_name(ops[1].reg)]      # the address is kept in another register
                 continue
+            # ... or parked in a stack slot and read back later (the slot is named by its text, e.g. "ebp-0x18")
+            if m == 'mov' and len(ops) == 2 and X.X86_OP_MEM in (ops[0].type, ops[1].type) and X.X86_OP_REG in (ops[0].type, ops[1].type):
+                mo = ops[0] if ops[0].type == X.X86_OP_MEM else ops[1]; ro = ops[1] if mo is ops[0] else ops[0]
+                if mo.mem.base in (X.X86_REG_EBP, X.X86_REG_ESP) and not mo.mem.index:
+                    slot = f'{self.cs.reg_name(mo.mem.base)}{mo.mem.disp:+#x}'; rn = self.cs.reg_name(ro.reg)
+                    if mo is ops[0]:
+                        if rn in pic: pic[slot] = pic[rn]
+                        else: pic.pop(slot, None)
+                        continue
+                    if slot in pic:
+                        pic[rn] = pic[slot]
+                        continue
             # code linked for a fixed address: a table of absolute code addresses indexed by a register
             for op in ops:
                 if op.type == X.X86_OP_MEM and op.mem.index and op.mem.scale == 4 and not op.mem.base and img.off(op.mem.disp & 0xffffffff) is not None:
@@ -309,7 +333,17 @@ class MRewriter(Rewriter):
             elif m in ('mov', 'add') and ((base in pic and idx and mem.scale == 4) or (idx in pic and mem.scale == 1 and base)):
                 b0 = pic[base] if base in pic else pic[idx]
                 tbl = (b0 + mem.disp) & 0xffffffff
-                for k in range(4096):                                  # entries are offsets from the function's address
+                # the index was range-checked just before (cmp reg, n; ja): that gives the table's exact length, and
+                # entries of a table of known length are certainly code
+                ireg = mem.index if base in pic else mem.base; bound = 0
+                for j in range(i - 1, max(i - 12, -1), -1):
+                    pi = self.insns[order[j]]
+                    if pi.mnemonic == 'cmp' and len(pi.operands) == 2 and pi.operands[0].type == X.X86_OP_REG and pi.operands[0].reg == ireg and pi.operands[1].type == X.X86_OP_IMM:
+                        nj = self.insns.get(order[j] + pi.size)        # the check is "cmp reg, n" directly followed by "ja"
+                        if nj is not None and nj.mnemonic == 'ja' and 0 <= pi.operands[1].imm < 1024:
+                            bound = pi.operands[1].imm + 1
+                        break
+                for k in range(bound if 0 < bound <= 4096 else 4096):  # entries are offsets from the function's address
                     e = img.u32(tbl + 4 * k)
                     if e is None:
                         break
@@ -317,6 +351,8 @@ class MRewriter(Rewriter):
                     if not img.is_exec(a) or abs(a - rva) > 0x20000:
                         break
                     out.add(a)
+                    if bound:
+                        self.sure.add(a)
         return out
 
     def emit_insn(self, rva, insn, nxt):

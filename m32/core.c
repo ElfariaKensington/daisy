@@ -33,7 +33,8 @@ void m32_bad_target(uint32_t a) { m32_fatal("jump to %#x, which is not code this
 
 /* a function the program imports: the address of its entry stub (below 4 GB, so it fits a 32-bit pointer slot) */
 static uint32_t native_addr(const char *sym) {
-    const char *n = sym[0] == '_' ? sym + 1 : sym;
+    char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
+    char *v = strchr(n, '$'); if (v) *v = 0;                 /* name$UNIX2003 and the like: a variant of the same function */
     for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n)) return A32(pe2_native_tab + 16 * i);
     if (g_nmissing >= 4096) m32_fatal("too many missing imports");
     g_missing[g_nmissing] = sym; return A32(pe2_missing_tab + 16 * g_nmissing++);
@@ -48,7 +49,7 @@ uint32_t m32_data(const char *name, uint32_t size) {
 }
 static int is_data(const char *s) {
     static const char *const names[] = {"___stderrp", "___stdoutp", "___stdinp", "_errno", "__DefaultRuneLocale", "_NSApp", "_environ",
-        "___stack_chk_guard", "__cthread_init_routine", "_mach_init_routine", "___keymgr_dwarf2_register_sections", "_SDL_main_dummy", 0};
+        "___stack_chk_guard", "__cthread_init_routine", "_mach_init_routine", "___keymgr_dwarf2_register_sections", "dyld_stub_binder", 0};
     for (int i = 0; names[i]; i++) if (!strcmp(s, names[i])) return 1;
     return 0;
 }

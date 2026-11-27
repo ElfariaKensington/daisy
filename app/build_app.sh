@@ -7,14 +7,14 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/tools" "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$C/Resources/kit/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$C/Resources/kit/tests/w64/"
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
-# self-contained: a standalone Python 3.11 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
+# self-contained: a standalone Python 3.12 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
 X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
 T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json, lzma, bz2, zlib, multiprocessing.spawn, multiprocessing.popen_spawn_posix, multiprocessing.resource_tracker, multiprocessing.queues, multiprocessing.synchronize, concurrent.futures.process, concurrent.futures.thread\n' > "$T/stub.py"
 for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.py), so none of Python's own extras ship
-    p="$X/inst/cpython-3.11.16-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
+    p="$X/inst/cpython-3.12.14-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
     unzip -qo "$w" -d "$T/cs-${a%%:*}"
-    PYTHONPATH="$T/cs-${a%%:*}" arch -${a%%:*} "$p/bin/python3" -B "$H/app/pyslim.py" "$p" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" >/dev/null
-    rm -rf "$d/lib/python3.11/site-packages"; mkdir -p "$d/lib/python3.11/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.11/site-packages/"
+    PYTHONPATH="$T/cs-${a%%:*}" arch -${a%%:*} "$p/bin/python3" -B "$H/app/pyslim.py" "$p" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/gsmerge.py" "$H/pe2mac/dxbc.py" "$H/tools/build_m32.py" "$H/pe2mac/macho32.py" "$H/tools/dxone.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" >/dev/null
+    rm -rf "$d/lib/python3.12/site-packages"; mkdir -p "$d/lib/python3.12/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.12/site-packages/"
 done
 rm -rf "$T"
 find "$C/Resources/py" -name '*.pyc' -delete; find "$C/Resources/py" -name __pycache__ -type d -empty -delete

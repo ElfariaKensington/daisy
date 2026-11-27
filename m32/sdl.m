@@ -256,10 +256,12 @@ MAC(SDL_CondSignal) { return (uint32_t)pthread_cond_signal(P(a[0])); }
 MAC(SDL_CondWait) { return (uint32_t)pthread_cond_wait(P(a[0]), P(a[1])); }
 
 /* ---- sound: SDL_mixer's channel mixer on an audio queue (signed 16-bit stereo). Sample-rate conversion by SDL is
-   refused, so the program uses its own. Music hooks are recorded but not run yet. ---- */
+   refused, so the program uses its own. ---- */
 enum { NCH = 32 };
 static struct { const int16_t *data; uint32_t frames, at; int vol, left, right; } g_ch[NCH];
 static pthread_mutex_t g_alock = PTHREAD_MUTEX_INITIALIZER; static AudioQueueRef g_aq; static int g_freq = 22050, g_nch = 8;
+static uint32_t g_music_cb, g_music_arg, g_post_cb, g_post_arg; static int16_t *g_lowbuf;   /* the program's own music and post-mix functions */
+extern __thread uint8_t *pe2_teb;
 static void audio_cb(void *u, AudioQueueRef q, AudioQueueBufferRef b) {
     int16_t *o = b->mAudioData; uint32_t frames = b->mAudioDataBytesCapacity / 4; memset(o, 0, frames * 4);
     pthread_mutex_lock(&g_alock);
@@ -269,6 +271,17 @@ static void audio_cb(void *u, AudioQueueRef q, AudioQueueBufferRef b) {
             o[2 * i] = l > 32767 ? 32767 : l < -32768 ? -32768 : l; o[2 * i + 1] = r > 32767 ? 32767 : r < -32768 ? -32768 : r; }
         if (g_ch[c].at >= g_ch[c].frames) g_ch[c].data = 0; }
     pthread_mutex_unlock(&g_alock);
+    /* Music the program makes itself (it fills a buffer when asked) and its pass over the finished mix. They are
+       program code, run here on the audio thread with a program stack of its own. */
+    if (g_music_cb || g_post_cb) {
+        if (!pe2_teb) pe2_teb = m32_new_thread_block(1u << 20);
+        if (!g_lowbuf) g_lowbuf = lo_alloc(16384, 1);
+        if (frames * 4 <= 16384) {
+            if (g_music_cb) { memset(g_lowbuf, 0, frames * 4); uint32_t args[3] = {g_music_arg, A32(g_lowbuf), frames * 4}; m32_call(g_music_cb, args, 3);
+                for (uint32_t i = 0; i < frames * 2; i++) { int v = o[i] + g_lowbuf[i]; o[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; } }
+            if (g_post_cb) { memcpy(g_lowbuf, o, frames * 4); uint32_t args[3] = {g_post_arg, A32(g_lowbuf), frames * 4}; m32_call(g_post_cb, args, 3); memcpy(o, g_lowbuf, frames * 4); }
+        }
+    }
     b->mAudioDataByteSize = frames * 4; AudioQueueEnqueueBuffer(q, b, 0, 0);
 }
 MAC(Mix_OpenAudio) {
@@ -295,8 +308,8 @@ MAC(Mix_HaltChannel) { pthread_mutex_lock(&g_alock); for (int c = 0; c < NCH; c+
 MAC(Mix_SetPanning) { int c = (int)a[0]; if (c >= 0 && c < NCH) { g_ch[c].left = a[1] & 255; g_ch[c].right = a[2] & 255; } return 1; }
 MAC(Mix_UnregisterAllEffects) { int c = (int)a[0]; if (c >= 0 && c < NCH) g_ch[c].left = g_ch[c].right = 255; return 1; }
 MAC(Mix_Volume) { return 128; }
-MAC(Mix_SetPostMix) { return 0; }
-MAC(Mix_HookMusic) { return 0; }
+MAC(Mix_SetPostMix) { g_post_arg = a[1]; g_post_cb = getenv("M32_NO_MUSIC") ? 0 : a[0]; return 0; }
+MAC(Mix_HookMusic) { g_music_arg = a[1]; g_music_cb = getenv("M32_NO_MUSIC") ? 0 : a[0]; return 0; }
 MAC(Mix_LoadMUS) { return 0; }
 MAC(Mix_PlayMusic) { return 0xffffffffu; }
 MAC(Mix_HaltMusic) { return 0; }

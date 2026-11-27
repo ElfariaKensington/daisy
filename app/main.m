@@ -4,8 +4,8 @@
 
 @class App;
 @interface App : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate>
-@property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done, *checkOut; @property int checkRc;
-@property BOOL loaded, checked;
+@property NSWindow *win; @property WKWebView *web; @property NSURL *src; @property NSTask *task; @property NSString *done; @property int checkRc;
+@property BOOL loaded, checked, converting; @property NSTimer *poll;
 - (void)chosen:(NSURL *)u;
 @end
 
@@ -37,15 +37,23 @@ static NSString *js(NSString *s) {   // a JSON string literal
     self.web = w; self.win.contentView = w;
     NSURL *ui = [[NSBundle mainBundle] URLForResource:@"ui" withExtension:@"html"]; [w loadFileURL:ui allowingReadAccessToURL:ui.URLByDeletingLastPathComponent];
     [self.win center]; [self.win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
-    __weak App *me = self; NSMutableString *out = [NSMutableString new];
-    [self run:@[@"--check"] line:^(NSString *l) { [out appendFormat:@"%@\n", l]; } then:^(int rc) { me.checkRc = rc; me.checkOut = out; me.checked = YES; [me sendReady]; }];
+    [self check];
 }
-- (void)sendReady { if (self.loaded && self.checked) [self call:[NSString stringWithFormat:@"daisy.ready(%@,%@)", self.checkRc ? @"false" : @"true", js(self.checkOut)]]; }
+- (void)check {   // only Apple's compiler can be missing; everything else ships inside the app
+    __weak App *me = self;
+    [self run:@[@"--check"] line:^(NSString *l) {} then:^(int rc) { me.checkRc = rc; me.checked = YES; [me sendReady];
+        if (!rc) { [me.poll invalidate]; me.poll = nil; } }];
+}
+- (void)sendReady { if (self.loaded && self.checked) [self call:[NSString stringWithFormat:@"daisy.tools(%@)", self.checkRc ? @"false" : @"true"]]; }
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
     NSString *cmd = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"cmd"] : nil;
     if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
     else if ([cmd isEqual:@"choose"]) [self choose];
     else if ([cmd isEqual:@"convert"]) [self convert];
+    else if ([cmd isEqual:@"tools"]) {   // Apple's installer runs on its own; look again every 5 s until the compiler is there
+        [self run:@[@"--install-tools"] line:^(NSString *l) {} then:^(int rc) {}];
+        [self.poll invalidate]; __weak App *me = self;
+        self.poll = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *t) { if (!me.task.running) [me check]; }]; }
     else if ([cmd isEqual:@"reveal"] && self.done) [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:self.done];
 }
 - (void)webView:(WKWebView *)v decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))h {
@@ -54,7 +62,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
 - (void)applicationWillTerminate:(NSNotification *)n { if (self.task.running) [self.task terminate]; }
 - (void)application:(NSApplication *)a openURLs:(NSArray<NSURL *> *)urls { if (urls.firstObject.isFileURL) [self chosen:urls.firstObject]; }
 - (void)chosen:(NSURL *)u {
-    if (self.task.running && self.checked) return; self.src = u;
+    if (self.converting) return; self.src = u;
     NSNumber *dir = nil; [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
     NSString *ext = u.pathExtension.uppercaseString, *kind = dir.boolValue ? @"DIR" : (ext.length && ext.length <= 4 ? ext : @"FILE"), *size;
     if (dir.boolValue) size = @"Folder";
@@ -66,16 +74,16 @@ static NSString *js(NSString *s) {   // a JSON string literal
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];
 }
 - (void)convert {
-    if (!self.src || self.task.running) return; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
+    if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     [self run:@[self.src.path] line:^(NSString *l) {
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
-        if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
-        [me call:[NSString stringWithFormat:@"daisy.line(%@)", js(l)]];
-    } then:^(int rc) {
+        else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
+        else if ([l hasPrefix:@"STAGE "]) [me call:[NSString stringWithFormat:@"daisy.stage(%@)", js([l substringFromIndex:6])]];
+        else if ([l hasPrefix:@"PROGRESS "]) [me call:[NSString stringWithFormat:@"daisy.progress(%d)", [l substringFromIndex:9].intValue]];
+    } then:^(int rc) { me.converting = NO;
         NSString *msg = me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
-                                : [@"Conversion failed: " stringByAppendingString:fail ?: [NSString stringWithFormat:@"exit %d", rc]];
+                                : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
-        if (me.done) [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:me.done];
     }];
 }
 // Runs convert.sh; each output line goes to `line` on the main thread, then `fin` with the exit code.

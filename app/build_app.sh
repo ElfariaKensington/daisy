@@ -7,6 +7,18 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/tools" "$H/pe2mac" "$H/runtime" "$H/w64" "$C/Resources/kit/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$C/Resources/kit/tests/w64/"
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
+# self-contained: a standalone Python 3.11 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
+X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
+T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json\n' > "$T/stub.py"
+for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.py), so none of Python's own extras ship
+    p="$X/inst/cpython-3.11.16-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
+    unzip -qo "$w" -d "$T/cs-${a%%:*}"
+    PYTHONPATH="$T/cs-${a%%:*}" arch -${a%%:*} "$p/bin/python3" -B "$H/app/pyslim.py" "$p" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" >/dev/null
+    rm -rf "$d/lib/python3.11/site-packages"; mkdir -p "$d/lib/python3.11/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.11/site-packages/"
+done
+rm -rf "$T"
+find "$C/Resources/py" -name '*.pyc' -delete; find "$C/Resources/py" -name __pycache__ -type d -empty -delete
+mkdir -p "$C/Resources/bin"; cp "$X/7z/7zz" "$C/Resources/bin/"; cp "$X/7z/License.txt" "$C/Resources/bin/7zz-License.txt"
 cat > "$C/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

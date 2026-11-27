@@ -36,11 +36,14 @@ for f in sorted(plug):
         if pe64.PE64(files[f]).is64 and f not in skip: visit(f)
     except Exception as e: print('not built', f, e)
 order = [f for f in order if f != exe.lower()]; seen.discard(exe.lower()); visit(exe.lower()); order.remove(exe.lower()); order.append(exe.lower()); base = 0x200000000; regs = []
+def progress(stage, done, total): print('@P %s %.4f' % (stage, min(1.0, done / total) if total else 1.0), flush=True)   # read by app/convert.sh for the progress bar
+_tot = sum(os.path.getsize(files[f]) for f in order); _done = 0
 for i, f in enumerate(order):
     pe64.inspect(files[f]); p = pe64.PE64(files[f]); pfx = 'm%d' % i; b = None
     if f != exe.lower(): b = base; base += (p.size + 0x2ffffff) & ~0xffffff
     pe64.build(files[f], pfx, f'{B}/src/{pfx}', b, tables_ok=True); regs.append(pfx)
     s = open(f'{B}/src/{pfx}.s').read().replace(f'{B}/src/', ''); open(f'{B}/src/{pfx}.s', 'w').write(s)
+    _done += os.path.getsize(files[f]); progress('rewrite', _done, _tot)
 open(B + '/src/mods.c', 'w').write('#include "w64/w64.h"\n' + ''.join(f'extern const w64_mod {r}_mod;\n' for r in regs) + 'const w64_mod *const app_mods[] = {' + ','.join(f'&{r}_mod' for r in regs) + ',0};\n')
 _t = opt('--top') or folder; _s = os.path.relpath(folder, _t); _s = '' if _s == '.' else _s
 open(B + '/src/exe_main.c', 'w').write(('#define EXE_FRESH "%s"\n#define EXE_SUB "%s"\n#define EXE_ARGS "%s"\n#define EXE_JIT %d\nint w64_offline = %d;\n' % (opt('--fresh'), _s, opt('--args'), '--jit' in sys.argv, offline)) + open(H + '/tests/w64/exe_main.c').read().replace('../../w64/w64.h', 'w64/w64.h'))
@@ -64,8 +67,36 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     L = os.path.abspath(os.environ.get('DAISY_OUT') or f'{H}/build/run/app_{name}'); os.makedirs(L + '/data', exist_ok=True)
     for d in ('src', 'Resources'): shutil.rmtree(f'{L}/{d}', ignore_errors=True)
     subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', L + '/'], check=True)
-    subprocess.run(['rsync', '-a', '--exclude', '*.exe', top.rstrip('/') + '/', L + '/data/'], check=True)
-    subprocess.run(['bash', '-s'], input=script.replace(f'cd {R} &&', f'cd "{L}" &&', 1), text=True, check=True)
+    import time, concurrent.futures as cf
+    def tree_bytes(d):
+        n = 0
+        for r, _, fs in os.walk(d):
+            for f in fs:
+                if not f.lower().endswith('.exe'):
+                    try: n += os.lstat(os.path.join(r, f)).st_size
+                    except OSError: pass
+        return n
+    tot = tree_bytes(top); cp = subprocess.Popen(['rsync', '-a', '--exclude', '*.exe', top.rstrip('/') + '/', L + '/data/'])
+    while cp.poll() is None: progress('data', tree_bytes(L + '/data'), tot); time.sleep(0.5)
+    if cp.returncode: sys.exit('could not copy the program files')
+    progress('data', 1, 1)
+    # compile each source on its own, in parallel, so the progress bar can count them; then link
+    os.chdir(L); shutil.rmtree('obj', ignore_errors=True); os.makedirs('obj')
+    srcs = sorted([f'src/{f}' for f in os.listdir('src') if f.endswith(('.c', '.m')) or (f.startswith('m') and f.endswith('.s'))] + [f'src/w64/{f}' for f in os.listdir('src/w64') if f.endswith(('.c', '.s', '.m'))])
+    cc = ['clang', '-arch', 'x86_64', '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-I', 'src', '-Wa,-Isrc', '-c']
+    one = lambda f: subprocess.run(cc + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
+    stot = sum(os.path.getsize(f) for f in srcs); sdone = 0; bad = []
+    with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+        for f, r in zip(srcs, ex.map(one, srcs)):
+            sdone += os.path.getsize(f); progress('compile', sdone, stot)
+            if r.returncode: bad += [l for l in (r.stdout + r.stderr).splitlines() if 'error' in l][:5] or [f'{f}: compile failed']
+    if bad: print('\n'.join(bad[:20])); sys.exit('compile failed')
+    objs = ['obj/' + f.replace('/', '_') + '.o' for f in srcs]
+    r = subprocess.run(['clang', '-arch', 'x86_64', '-g', f'-Wl,-oso_prefix,{L}/', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w', '-Wl,-no_compact_unwind', '-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0x100000000',
+                        '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'AudioToolbox', '-framework', 'GameController', '-o', 'bin'] + objs + open('src/flags').read().split(), capture_output=True, text=True)
+    if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l][:20])); sys.exit('link failed')
+    progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
+    subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)
 else:
     subprocess.run(['ssh', host, f'rm -rf {R}/src {R}/Resources; mkdir -p {R}/data'], check=True); subprocess.run(['rsync', '-a', B + '/src', B + '/Resources', f'{host}:{R}/'], check=True)
     subprocess.run(['rsync', '-a', '--exclude', '*.exe', top.rstrip('/') + '/', f'{host}:{R}/data/'], check=True)

@@ -31,7 +31,7 @@ NATIVE(kernel32, GetFileType, 1) {
 }
 
 /* --- win cwd: the Windows view of the current directory; the host cwd always matches it --- */
-static char g_cwd[1024] = "C:\\BF2";
+static char g_cwd[1024] = "C:\\data";
 static void norm_win(const char *in, char *out, size_t cap) {
     char tmp[2048];
     if (isalpha((unsigned char)in[0]) && in[1] == ':') snprintf(tmp, sizeof tmp, "%s", in);

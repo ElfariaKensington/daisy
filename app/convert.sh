@@ -30,7 +30,7 @@ j=$("$PY" -I -B "$K/kit/tools/intake.py" "$1" "$W/game" 2>/dev/null); rc=$?; kil
 get() { "$PY" -I -B -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print("" if v is None else v)' "$j" "$1"; }
 f=$(get folder); exe=$(get exe); bits=$(get bits); top=$(get top); [ -n "$top" ] || top="$f"
 [ -n "$exe" ] || { echo "FAILED: no Windows program found"; exit 1; }
-[ "$bits" = 64 ] || { echo "FAILED: $exe is a $bits-bit program; this version converts 64-bit programs"; exit 1; }
+[ "$bits" = 64 ] || [ "$bits" = 32 ] || { echo "FAILED: $exe is not a 32-bit or 64-bit Windows program"; exit 1; }
 echo "PROGRESS 12"
 
 # the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder
@@ -44,33 +44,36 @@ case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it 
 D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1
 echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
-MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" 2>&1 \
+known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
+if [ "$bits" = 64 ]; then
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" ${known:+--args "$known"} 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }
                     print "PROGRESS " int(lo[$2] + (hi[$2] - lo[$2]) * $3); fflush(); next }
        { print > lf; fflush(lf) }'
+else   # 32-bit: the program and its libraries are rewritten and linked with the 32-bit runtime; its folder stays whole beside the app
+    mkdir -p "$B/data" "$B/o32"; echo "STAGE Copying game files"; rsync -a "${f%/}/" "$B/data/" || { echo "FAILED: could not copy the program files"; exit 1; }
+    echo "PROGRESS 20"; echo "STAGE Rewriting $exe"
+    MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$f" "$B/o32" "$exe" --auto 2>&1 \
+      | /usr/bin/awk -v lf="$B/build.log" '$1 == "@P" { print "PROGRESS " int(($2 == "rewrite" ? 20 : 90) + ($2 == "rewrite" ? 70 : 7) * $3); if ($2 == "compile") print "STAGE Building the Mac app"; fflush(); next }
+           { print > lf; fflush(lf) }'
+    x=$(printf '%s' "${exe%.*}" | tr 'A-Z' 'a-z')
+    if [ -x "$B/o32/$x" ]; then
+        mkdir -p "$B/$n.app/Contents/MacOS"; cp "$B/o32/$x" "$B/$n.app/Contents/MacOS/$n"
+        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+        mkdir -p "$B/$n.app/Contents/Resources"
+    fi
+    rm -rf "$B/o32"
+fi
 cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversion
 [ -x "$B/$n.app/Contents/MacOS/$n" ] || { grep -E "error|Undefined|failed" "$B/build.log" | head -8; echo "FAILED: the build did not make an app"; exit 1; }
-# Graphics: the game runs once here so the Direct3D 9 shaders it asks for are recorded (learn/d3d9/*.recipe); each is
-# rewritten to Metal source and stored in the app, which the system compiles on first use. No Metal compiler needed.
-echo "STAGE Preparing graphics (the game opens briefly)"
-L="$B/learn"; mkdir -p "$L"; [ -d "$D/learn" ] && cp -R "$D/learn/." "$L/" 2>/dev/null
-S9="$B/$n.app/Contents/Resources/shaders9-src"; have=-1
-clang -O1 -w -DDAISY_BUILDER -o "$B/shtool" "$K/kit/tools/shtool.c" "$K/kit/runtime/d3d9_shader.c" "$K/kit/runtime/d3d9_ff.c" 2>>"$B/build.log"
-for pass in 1 2 3 4; do   # shaders drawn with can reveal further ones: repeat until a run asks for nothing new
-    W64_LEARN_DIR="$L" "$B/$n.app/Contents/MacOS/$n" >/dev/null 2>&1 & gp=$!
-    last=-1; quiet=0
-    for i in $(seq 1 30); do sleep 1; kill -0 $gp 2>/dev/null || break
-        c=$(ls "$L/d3d9" 2>/dev/null | wc -l); [ "$c" = "$last" ] && quiet=$((quiet + 1)) || quiet=0; last=$c
-        [ $i -ge 8 ] && [ $quiet -ge 5 ] && break; done
-    kill $gp 2>/dev/null; wait $gp 2>/dev/null
-    c=$(ls "$L/d3d9" 2>/dev/null | wc -l); [ "$c" -gt 0 ] && [ "$c" != "$have" ] || break; have=$c
-    mkdir -p "$S9"
-    for r in "$L/d3d9"/*.recipe; do b=$(basename "$r" .recipe); [ -f "$S9/$b.metal" ] || "$B/shtool" "$r" "$S9/$b.metal" "$b" 2>>"$B/build.log"; done
-    codesign -s - -f "$B/$n.app" >/dev/null 2>&1; echo "PROGRESS $((97 + pass / 2))"
-done
-rm -f "$B/shtool"
+# Graphics: the app gets the shader tool (Contents/Helpers) and a learn folder beside it. A Direct3D 9 shader the game
+# uses for the first time is recorded there, rewritten to Metal source by the tool and compiled by the system, so no
+# Metal compiler is needed and nothing has to be learned ahead of time.
+mkdir -p "$B/learn/d3d9" "$B/$n.app/Contents/Helpers"; [ -d "$D/learn" ] && cp -R "$D/learn/." "$B/learn/" 2>/dev/null
+clang -arch x86_64 -arch arm64 -O1 -w -DDAISY_BUILDER -o "$B/$n.app/Contents/Helpers/shtool" "$K/kit/tools/shtool.c" "$K/kit/runtime/d3d9_shader.c" "$K/kit/runtime/d3d9_ff.c" 2>>"$B/build.log" \
+    || { echo "FAILED: could not build the shader tool"; exit 1; }
 echo "PROGRESS 99"
 echo "STAGE Finishing"
 rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
@@ -78,5 +81,5 @@ cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
-strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f "$t.app" >/dev/null 2>&1
+strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f "$t.app/Contents/Helpers/shtool" >/dev/null 2>&1; codesign -s - -f "$t.app" >/dev/null 2>&1
 echo "PROGRESS 100"; echo "DONE $D"

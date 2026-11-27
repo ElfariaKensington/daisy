@@ -315,5 +315,5 @@ NATIVE(psapi, GetPerformanceInfo, 2) {
     p[7] = 0x8000; p[8] = 0x4000; p[9] = 0x4000; p[10] = 4096; p[11] = 8000; p[12] = 60; p[13] = 600;
     return 1;
 }
-NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[1] : 0x400000); if (!n) n = "BF2.exe"; snprintf(P(a[2]), a[3], "%s", n); return strlen(P(a[2])); }
-NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "C:\\BF2\\BF2.exe"); return strlen(P(a[2])); }
+NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[1] : 0x400000); if (!n) n = pe2_program_exe; snprintf(P(a[2]), a[3], "%s", n); return strlen(P(a[2])); }
+NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s\\%s", pe2_gamedir_win, pe2_program_exe); return strlen(P(a[2])); }

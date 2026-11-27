@@ -9,11 +9,11 @@ mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
 # self-contained: a standalone Python 3.11 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
 X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
-T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json\n' > "$T/stub.py"
+T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json, lzma, bz2, zlib, multiprocessing.spawn, multiprocessing.popen_spawn_posix, multiprocessing.resource_tracker, multiprocessing.queues, multiprocessing.synchronize, concurrent.futures.process, concurrent.futures.thread\n' > "$T/stub.py"
 for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.py), so none of Python's own extras ship
     p="$X/inst/cpython-3.11.16-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
     unzip -qo "$w" -d "$T/cs-${a%%:*}"
-    PYTHONPATH="$T/cs-${a%%:*}" arch -${a%%:*} "$p/bin/python3" -B "$H/app/pyslim.py" "$p" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" >/dev/null
+    PYTHONPATH="$T/cs-${a%%:*}" arch -${a%%:*} "$p/bin/python3" -B "$H/app/pyslim.py" "$p" "$d" "$T/stub.py" "$H/tools/intake.py" "$H/tools/inno.py" "$H/tools/build.py" "$H/pe2mac/rewrite.py" "$H/tools/daisy64.py" "$H/tools/build_dx11lib.py" "$H/tools/build_shaderlib.py" "$H/tools/anticheat.py" >/dev/null
     rm -rf "$d/lib/python3.11/site-packages"; mkdir -p "$d/lib/python3.11/site-packages"; cp -R "$T/cs-${a%%:*}/capstone" "$d/lib/python3.11/site-packages/"
 done
 rm -rf "$T"
@@ -28,6 +28,7 @@ cat > "$C/Info.plist" <<'P'
 <key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/>
 <key>NSHumanReadableCopyright</key><string>NullMoth</string>
+<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Windows game</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>None</string><key>LSItemContentTypes</key><array><string>public.item</string><string>public.folder</string></array></dict></array>
 </dict></plist>
 P
 codesign -s - -f --deep "$O" 2>/dev/null

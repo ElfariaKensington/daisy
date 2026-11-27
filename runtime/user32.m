@@ -273,7 +273,7 @@ NATIVE(user32, CreateWindowExA, 12) {
     w->layer.drawableSize = CGSizeMake(cw, ch);
     w->layer.contentsGravity = kCAGravityResizeAspect;
     w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-    w->win.title = [NSString stringWithUTF8String:a[2] ? (char *)P(a[2]) : "Battlefield 2"];
+    w->win.title = [NSString stringWithUTF8String:a[2] ? (char *)P(a[2]) : pe2_program_exe];
     w->win.acceptsMouseMovedEvents = YES;
     PE2Delegate *d = [PE2Delegate new]; d.hwnd = w->hwnd; w->win.delegate = d;
     w->fs = fullscreen;

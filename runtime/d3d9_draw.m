@@ -122,6 +122,7 @@ static id<MTLFunction> source_function(NSString *name) {
     static NSMutableDictionary *seen; if (!seen) seen = [NSMutableDictionary new];
     id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : c;
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"metal" inDirectory:SHADERLIB @"-src"]; id<MTLFunction> f = nil;
+    if (!p && learn_dir()) { p = [NSString stringWithFormat:@"%s/%@.metal", learn_dir(), name]; if (access(p.fileSystemRepresentation, R_OK)) p = nil; }
     NSString *src = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
     if (src) {
         if (!g_srcdev) g_srcdev = MTLCreateSystemDefaultDevice();
@@ -129,8 +130,27 @@ static id<MTLFunction> source_function(NSString *name) {
         id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name];
         if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
     }
-    seen[name] = f ?: (id)NSNull.null; return f;
+    if (f || src) seen[name] = f ?: (id)NSNull.null;   /* a name with no source yet may get one (make_source) */
+    return f;
 }
+/* A shader the program has not used before: its recipe (learn) is turned into Metal source by the converter's shader
+   tool, which the converter leaves in the app bundle (Contents/Helpers/shtool). The program itself holds no shader
+   rewriter; it only starts the tool and has the system compile the result. */
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+static id<MTLFunction> make_source(const char *name) {
+    const char *dir = learn_dir(); if (!dir) return nil;
+    NSString *tool = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/shtool"];
+    if (access(tool.fileSystemRepresentation, X_OK)) return nil;
+    char rec[1100], out[1100], tmp[1100]; snprintf(rec, sizeof rec, "%s/%s.recipe", dir, name); snprintf(out, sizeof out, "%s/%s.metal", dir, name); snprintf(tmp, sizeof tmp, "%s.tmp", out);
+    if (access(rec, R_OK)) return nil;
+    char *argv[] = {(char *)tool.fileSystemRepresentation, rec, tmp, (char *)name, 0}; pid_t pid; int st = 0;
+    if (posix_spawn(&pid, argv[0], 0, 0, argv, environ) || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) { unlink(tmp); return nil; }
+    rename(tmp, out);
+    return source_function([NSString stringWithUTF8String:name]);
+}
+static void report_missing(const char *name) { static int misses; if (misses++ < 40) fprintf(stderr, "d3d: MISSING SHADER %s\n", name); }
 static void load_library(device *d) {
     if (g_aot_tried) return;
     g_aot_tried = 1; if (d) g_srcdev = d->dev;
@@ -141,7 +161,6 @@ static void load_library(device *d) {
     fprintf(stderr, "d3d: shader library %s (%lu functions)\n", g_aot ? "loaded" : "NOT FOUND", g_aot ? (unsigned long)g_aot.functionNames.count : 0ul);
 }
 static void learn(const char *name, uint32_t kind, const shader_key *k, const vlink *l, const ff_key *f, const uint32_t *code, uint32_t n) {
-    static int misses; if (misses++ < 40) fprintf(stderr, "d3d: MISSING SHADER %s\n", name);
     const char *dir = learn_dir(); if (!dir) return;
     char path[1024]; snprintf(path, sizeof path, "%s/%s.recipe", dir, name); if (access(path, F_OK) == 0) return;
     shader_recipe r; memset(&r, 0, sizeof r); r.magic = SHADER_RECIPE_MAGIC; r.kind = kind; r.ncode = n; snprintf(r.name, sizeof r.name, "%s", name);
@@ -173,14 +192,14 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
-    return nil;
+    { id<MTLFunction> f = make_source(name); if (!f) report_missing(name); return f; }
 }
 static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
     id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
     if (!fn) fn = source_function([NSString stringWithUTF8String:name]);
-    if (!fn) learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
+    if (!fn) { learn(name, ps ? 3 : 2, 0, link, f, 0, 0); fn = make_source(name); if (!fn) report_missing(name); }
     return fn;
 }
 /* PE2_LEARN_DIR: every shader the game creates, drawn or not */

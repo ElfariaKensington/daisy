@@ -1,4 +1,4 @@
-/* Program entry: map the game, set up its Windows view (command line, C:\BF2 as cwd), run its entry point. */
+/* Program entry: map the game, set up its Windows view (command line, its folder as cwd), run its entry point. */
 #include "pe2.h"
 #include <stdio.h>
 #include <stdlib.h>

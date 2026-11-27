@@ -1,6 +1,7 @@
 /* pe2mac loader: maps rewritten PE modules at their (rebased) addresses, fills the address map, resolves
    imports against other rewritten modules or native implementations, runs TLS setup and DllMain, and provides
    the native<->game call paths. */
+#include <sys/stat.h>
 #include "pe2.h"
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -23,7 +24,7 @@ static const pe2_native *g_nat; static uint32_t g_nnat;
 uint32_t pe2_argbytes[8192];
 static uint32_t g_peb;
 const char *pe2_root = ".";
-const char *pe2_gamedir_win = "C:\\BF2";
+const char *pe2_gamedir_win = "C:\\data";   /* the program's folder: "data" next to the app */
 static const char *g_gamedir_host;
 
 /* ---------------- modules ---------------- */
@@ -427,7 +428,9 @@ void pe2_init(int argc, char **argv) {
     char *abs_root = realpath(root ? root : exe_dir, 0);      /* absolute: the game changes the cwd */
     if (!abs_root) fatal("cannot resolve root %s", root ? root : exe_dir);
     pe2_root = abs_root;
-    char *gd = malloc(1024); snprintf(gd, 1024, "%s/BF2", pe2_root); g_gamedir_host = gd;
+    char *gd = malloc(1024); snprintf(gd, 1024, "%s/data", pe2_root); g_gamedir_host = gd;
+    { char ld[1100]; snprintf(ld, sizeof ld, "%s/learn", pe2_root);   /* shaders met for the first time are recorded beside the app */
+      if (!getenv("PE2_LEARN_DIR") && !access(ld, W_OK)) { strcat(ld, "/d3d9"); mkdir(ld, 0755); setenv("PE2_LEARN_DIR", ld, 1); } }
     struct sigaction sa = {0};
     sa.sa_sigaction = crash; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     stack_t ss = {.ss_sp = malloc(1 << 16), .ss_size = 1 << 16}; sigaltstack(&ss, 0);

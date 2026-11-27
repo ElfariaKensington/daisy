@@ -14,7 +14,7 @@ static void *prog(void *x) { w64_init(); int i = 0; while (app_mods[i + 1]) i++;
 int main(int argc, char **argv) {
     /* a bundled app finds the program's files in the data folder next to it */
     char p[2048]; uint32_t n = sizeof p; char *a; if (!getenv("W64_ROOT") && !_NSGetExecutablePath(p, &n) && (a = strstr(p, ".app/Contents/MacOS/"))) { *a = 0; char *s = strrchr(p, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", p, 1);
-        strcpy(s, "/learn"); if (!getenv("W64_LEARN_DIR") && !access(p, W_OK)) setenv("W64_LEARN_DIR", p, 1); } }   /* shaders it lacks are noted beside the app for the next conversion */
+        strcpy(s, "/learn"); if (!getenv("W64_LEARN_DIR") && !access(p, W_OK)) setenv("W64_LEARN_DIR", p, 1); } }   /* where shaders met for the first time are recorded and their Metal source kept */
     
 #ifdef EXE_SUB
     /* --fresh: a file the program's own launcher resets before every start (a benchmark's "finished" status file) */

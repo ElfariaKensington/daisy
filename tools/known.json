@@ -1,0 +1,6 @@
+{
+  "_": "Start-up settings for programs that default to OpenGL (not supported yet): exe name (lower case) -> arguments, comma separated.",
+  "scummvm.exe": "--gfx-mode=surfacesdl",
+  "openttd.exe": "-v,win32",
+  "supertux2.exe": "--renderer,sdl"
+}

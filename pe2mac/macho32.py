@@ -278,6 +278,8 @@ class MRewriter(Rewriter):
         """Walk decoded code in address order tracking which register holds the function's own address, and collect
         code addresses formed from it: lea reg, [pic + d] and jump tables (mov/add reg, [pic + idx*4 + d])."""
         img, out, pic = self.pe, set(), {}
+        skip_pop = None
+        fn_pc = None                    # the address the current function last took of itself
         self.npc = 0
         order = sorted(self.insns)
         for i, rva in enumerate(order):
@@ -287,16 +289,22 @@ class MRewriter(Rewriter):
             # The register is known from where the function takes its address until the next function begins. A
             # function has several returns and undecoded padding inside it, so neither of those ends the knowledge.
             if m == 'push' and insn.op_str == 'ebp' and nxt in self.insns and self.insns[nxt].mnemonic == 'mov' and self.insns[nxt].op_str == 'ebp, esp':
-                pic = {}
+                pic = {}; fn_pc = None
             if m == 'call' and ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm
                 reg = self.is_pc_thunk(t)
                 if reg:
                     pic = {reg: nxt}; self.npc += 1
+                    fn_pc = nxt
                     continue
                 if t == nxt and nxt in self.insns and self.insns[nxt].mnemonic == 'pop' and self.insns[nxt].operands[0].type == X.X86_OP_REG:
-                    pic = {self.cs.reg_name(self.insns[nxt].operands[0].reg): nxt}; self.npc += 1
+                    pic = {self.cs.reg_name(self.insns[nxt].operands[0].reg): nxt}; self.npc += 1; skip_pop = nxt
+                    fn_pc = nxt
+                else:
+                    for r in ('eax', 'ecx', 'edx'): pic.pop(r, None)       # a called function may change these
                 continue
+            if m == 'call':
+                for r in ('eax', 'ecx', 'edx'): pic.pop(r, None)
             if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in pic:
                 pic[self.cs.reg_name(ops[0].reg)] = pic[self.cs.reg_name(ops[1].reg)]      # the address is kept in another register
                 continue
@@ -321,7 +329,10 @@ class MRewriter(Rewriter):
                         if e is None or not img.is_exec(e):
                             break
                         out.add(e)
-            if not pic or len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
+            if len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
+                # any other instruction that writes a register ends what was known about it
+                if ops and ops[0].type == X.X86_OP_REG and m not in ('cmp', 'test', 'push') and rva != skip_pop:
+                    pic.pop(self.cs.reg_name(ops[0].reg), None)
                 continue
             mem = ops[1].mem
             base = self.cs.reg_name(mem.base) if mem.base else None
@@ -330,29 +341,37 @@ class MRewriter(Rewriter):
                 a = (pic[base] + mem.disp) & 0xffffffff
                 if img.is_exec(a):
                     out.add(a)
-            elif m in ('mov', 'add') and ((base in pic and idx and mem.scale == 4) or (idx in pic and mem.scale == 1 and base)):
-                b0 = pic[base] if base in pic else pic[idx]
-                tbl = (b0 + mem.disp) & 0xffffffff
-                # the index was range-checked just before (cmp reg, n; ja): that gives the table's exact length, and
-                # entries of a table of known length are certainly code
-                ireg = mem.index if base in pic else mem.base; bound = 0
-                for j in range(i - 1, max(i - 12, -1), -1):
-                    pi = self.insns[order[j]]
-                    if pi.mnemonic == 'cmp' and len(pi.operands) == 2 and pi.operands[0].type == X.X86_OP_REG and pi.operands[0].reg == ireg and pi.operands[1].type == X.X86_OP_IMM:
-                        nj = self.insns.get(order[j] + pi.size)        # the check is "cmp reg, n" directly followed by "ja"
-                        if nj is not None and nj.mnemonic == 'ja' and 0 <= pi.operands[1].imm < 1024:
-                            bound = pi.operands[1].imm + 1
-                        break
-                for k in range(bound if 0 < bound <= 4096 else 4096):  # entries are offsets from the function's address
-                    e = img.u32(tbl + 4 * k)
-                    if e is None:
-                        break
-                    a = (b0 + e) & 0xffffffff
-                    if not img.is_exec(a) or abs(a - rva) > 0x20000:
-                        break
-                    out.add(a)
-                    if bound:
-                        self.sure.add(a)
+            # A jump table of this kind is unmistakable: an entry is loaded (or added) from [R + index*4 + d], R is
+            # added to it, and the result is jumped to. R holds the address the function took of itself, whichever
+            # register that has moved to, so the value used is the function's own-address point, not a tracked register.
+            if m in ('mov', 'add') and mem.index and mem.scale == 4 and mem.base and fn_pc is not None and ops[0].type == X.X86_OP_REG:
+                dst = ops[0].reg; seq = [self.insns.get(nxt)]
+                if seq[0] is not None:
+                    seq.append(self.insns.get(nxt + seq[0].size))
+                is_jmp = lambda q: q is not None and q.mnemonic == 'jmp' and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst
+                is_add = lambda q: q is not None and q.mnemonic == 'add' and len(q.operands) == 2 and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst \
+                    and q.operands[1].type == X.X86_OP_REG and q.operands[1].reg == mem.base
+                if (m == 'add' and dst == mem.base and is_jmp(seq[0])) or (m == 'mov' and is_add(seq[0]) and is_jmp(seq[1])):
+                    tbl = (fn_pc + mem.disp) & 0xffffffff; bound = 0
+                    for jj in range(i - 1, max(i - 12, -1), -1):          # "cmp index, n" then "ja": the table has n + 1 entries
+                        pi = self.insns[order[jj]]
+                        if pi.mnemonic == 'cmp' and len(pi.operands) == 2 and pi.operands[0].type == X.X86_OP_REG and pi.operands[0].reg == mem.index and pi.operands[1].type == X.X86_OP_IMM:
+                            nj = self.insns.get(order[jj] + pi.size)
+                            if nj is not None and nj.mnemonic == 'ja' and 0 <= pi.operands[1].imm < 1024:
+                                bound = pi.operands[1].imm + 1
+                            break
+                    for k in range(bound or 4096):
+                        e = img.u32(tbl + 4 * k)
+                        if e is None:
+                            break
+                        a = (fn_pc + e) & 0xffffffff
+                        if not img.is_exec(a) or abs(a - rva) > 0x20000:
+                            break
+                        out.add(a)
+                        if bound:
+                            self.sure.add(a)
+            if ops[0].type == X.X86_OP_REG and m != 'cmp':
+                pic.pop(self.cs.reg_name(ops[0].reg), None)            # the destination no longer holds the address
         return out
 
     def emit_insn(self, rva, insn, nxt):
@@ -406,6 +425,11 @@ class MRewriter(Rewriter):
                     w('    ud2\n')
                 elif following != nxt:
                     w(f'    jmp {self.L(nxt)}\n')
+        # a call whose return point is not code (the callee never returns): the pushed return address still needs a label
+        for rva in order:
+            insn = self.insns[rva]
+            if insn.mnemonic == 'call' and rva + insn.size not in self.insns:
+                w(f'{self.L(rva + insn.size)}:\n    ud2\n')
         # An indirect call or jump arrives here with the target in r9d. Inside this image's original code range the
         # table gives the new code; anything else (another image, a native function) is for the loader's lookup.
         w(f'{self.prefix}_ind:\n    lea r11d, [r9 - {lo:#x}]\n    cmp r11d, {hi - lo:#x}\n    jae 1f\n'

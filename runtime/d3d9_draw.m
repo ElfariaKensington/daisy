@@ -114,10 +114,26 @@ static const char *learn_dir(void) {
 static const char *learn_dir(void) { return getenv("PE2_LEARN_DIR"); }
 #endif
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
-static id<MTLLibrary> g_aot; static int g_aot_tried;
+static id<MTLLibrary> g_aot; static int g_aot_tried; static id<MTLDevice> g_srcdev;
+/* A program converted on a Mac without the Metal compiler carries its shaders as Metal source instead of a compiled
+   library: one file per function in Resources/<library>-src, written when it was converted. The system compiles
+   each on first use. Nothing is translated here: the source is already Metal. */
+static id<MTLFunction> source_function(NSString *name) {
+    static NSMutableDictionary *seen; if (!seen) seen = [NSMutableDictionary new];
+    id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : c;
+    NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"metal" inDirectory:SHADERLIB @"-src"]; id<MTLFunction> f = nil;
+    NSString *src = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (src) {
+        if (!g_srcdev) g_srcdev = MTLCreateSystemDefaultDevice();
+        MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO; NSError *e = nil;   /* as the library build: no fast math */
+        id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name];
+        if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
+    }
+    seen[name] = f ?: (id)NSNull.null; return f;
+}
 static void load_library(device *d) {
     if (g_aot_tried) return;
-    g_aot_tried = 1;
+    g_aot_tried = 1; if (d) g_srcdev = d->dev;
     NSString *p = [[NSBundle mainBundle] pathForResource:SHADERLIB ofType:@"metallib"];
     NSError *e = nil;
     id<MTLDevice> dev = d ? d->dev : MTLCreateSystemDefaultDevice();
@@ -155,6 +171,7 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
     NSString *ns = [NSString stringWithUTF8String:name];
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
+    { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
     return nil;
 }
@@ -162,6 +179,7 @@ static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
     id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
+    if (!fn) fn = source_function([NSString stringWithUTF8String:name]);
     if (!fn) learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
     return fn;
 }
@@ -172,6 +190,7 @@ void d3d_harvest_shader(res *sh) {
     for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
     if (g_aot && [g_aot.functionNames containsObject:[NSString stringWithUTF8String:name]]) return;
+    if ([[NSBundle mainBundle] pathForResource:[NSString stringWithUTF8String:name] ofType:@"metal" inDirectory:SHADERLIB @"-src"]) return;   /* carried as source */
     vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
 }
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {

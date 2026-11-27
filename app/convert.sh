@@ -52,8 +52,28 @@ MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAIS
        { print > lf; fflush(lf) }'
 cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversion
 [ -x "$B/$n.app/Contents/MacOS/$n" ] || { grep -E "error|Undefined|failed" "$B/build.log" | head -8; echo "FAILED: the build did not make an app"; exit 1; }
+# Graphics: the game runs once here so the Direct3D 9 shaders it asks for are recorded (learn/d3d9/*.recipe); each is
+# rewritten to Metal source and stored in the app, which the system compiles on first use. No Metal compiler needed.
+echo "STAGE Preparing graphics (the game opens briefly)"
+L="$B/learn"; mkdir -p "$L"; [ -d "$D/learn" ] && cp -R "$D/learn/." "$L/" 2>/dev/null
+S9="$B/$n.app/Contents/Resources/shaders9-src"; have=-1
+clang -O1 -w -DDAISY_BUILDER -o "$B/shtool" "$K/kit/tools/shtool.c" "$K/kit/runtime/d3d9_shader.c" "$K/kit/runtime/d3d9_ff.c" 2>>"$B/build.log"
+for pass in 1 2 3 4; do   # shaders drawn with can reveal further ones: repeat until a run asks for nothing new
+    W64_LEARN_DIR="$L" "$B/$n.app/Contents/MacOS/$n" >/dev/null 2>&1 & gp=$!
+    last=-1; quiet=0
+    for i in $(seq 1 30); do sleep 1; kill -0 $gp 2>/dev/null || break
+        c=$(ls "$L/d3d9" 2>/dev/null | wc -l); [ "$c" = "$last" ] && quiet=$((quiet + 1)) || quiet=0; last=$c
+        [ $i -ge 8 ] && [ $quiet -ge 5 ] && break; done
+    kill $gp 2>/dev/null; wait $gp 2>/dev/null
+    c=$(ls "$L/d3d9" 2>/dev/null | wc -l); [ "$c" -gt 0 ] && [ "$c" != "$have" ] || break; have=$c
+    mkdir -p "$S9"
+    for r in "$L/d3d9"/*.recipe; do b=$(basename "$r" .recipe); [ -f "$S9/$b.metal" ] || "$B/shtool" "$r" "$S9/$b.metal" "$b" 2>>"$B/build.log"; done
+    codesign -s - -f "$B/$n.app" >/dev/null 2>&1; echo "PROGRESS $((97 + pass / 2))"
+done
+rm -f "$B/shtool"
+echo "PROGRESS 99"
 echo "STAGE Finishing"
-rm -rf "$B"/{src,bin,bin.dSYM,obj,learn,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
+rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"
 cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1

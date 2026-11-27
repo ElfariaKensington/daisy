@@ -108,12 +108,13 @@ MAC(SDL_SetVideoMode) {
     app_init(); int w = a[0], h = a[1], depth = a[2] ? a[2] : 32;
     if (!w || !h) { w = 640; h = 480; }
     g_w = w; g_h = h; free(g_bgra); g_bgra = malloc((size_t)w * h * 4);
+    int z = w < 400 ? 3 : w < 640 ? 2 : 1;                     /* a 320-wide picture is shown three times its size */
     g_screen = new_surface(w, h, depth, 0, 0, 0, 0, 0, 0); g_screen->flags = a[3] & ~0x80000000u;   /* a window, whatever was asked */
     if (!g_win) {
-        g_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
-        M32View *v = [[M32View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.magnificationFilter = kCAFilterNearest; v.layer.contentsGravity = kCAGravityResize;
+        g_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w * z, h * z) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+        M32View *v = [[M32View alloc] initWithFrame:NSMakeRect(0, 0, w * z, h * z)]; v.wantsLayer = YES; v.layer.magnificationFilter = kCAFilterNearest; v.layer.contentsGravity = kCAGravityResize;
         g_win.contentView = v; g_win.delegate = [M32Win new]; g_win.acceptsMouseMovedEvents = YES; [g_win center];
-    } else [g_win setContentSize:NSMakeSize(w, h)];
+    } else [g_win setContentSize:NSMakeSize(w * z, h * z)];
     [g_win makeKeyAndOrderFront:nil]; [g_win makeFirstResponder:g_win.contentView]; [NSApp activateIgnoringOtherApps:YES];
     return A32(g_screen);
 }

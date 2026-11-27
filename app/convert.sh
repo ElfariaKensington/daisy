@@ -1,5 +1,5 @@
 #!/bin/bash
-# convert.sh <game folder, installer or archive>   |   convert.sh --check   |   convert.sh --install-tools
+# convert.sh <Windows game folder, installer or archive | old 32-bit Mac .app or .dmg>   |   --check   |   --install-tools
 # What DAISY.app runs: unpack the game (intake.py), rewrite and build it for the Mac (daisy64.py, on this Mac),
 # and leave "<title>/<title>.app" plus its data folder in ~/Applications/DAISY Games.
 # Python, capstone and 7-Zip ship inside the app; only Apple's compiler (Command Line Tools) comes from the system.
@@ -21,6 +21,49 @@ check >/dev/null || { echo "FAILED: Apple's developer tools are not installed ye
 echo "STAGE Preparing"; echo "PROGRESS 0"
 mkdir -p "$K"; rsync -a --delete "$R/kit/" "$K/kit/" || { echo "FAILED: could not copy the tools"; exit 1; }
 W="$K/work"; rm -rf "$W"; mkdir -p "$W"
+# ---- an old 32-bit Mac program: an .app (or a disk image holding one) whose code is 32-bit Intel only ----
+MA="$1"; DMG=""
+case "$1" in *.[dD][mM][gG])
+    DMG=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
+    [ -n "$DMG" ] && MA=$(find "$DMG" -maxdepth 2 -name '*.app' -type d | head -1)
+    [ -n "$MA" ] && { cp -R "$MA" "$W/" && MA="$W/$(basename "$MA")"; }
+    [ -n "$DMG" ] && hdiutil detach "$DMG" -quiet
+    [ -d "$MA/Contents/MacOS" ] || { echo "FAILED: no Mac app found in that disk image"; exit 1; };;
+esac
+if [ -d "$MA/Contents/MacOS" ]; then
+    t=$(basename "${MA%/}"); t="${t%.app}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
+    case "$t" in ''|.|..|-*|*/*) t="$n";; esac
+    D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1; : > "$B/build.log"
+    echo "STAGE Reading $t"; echo "PROGRESS 5"
+    main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MA/Contents/Info.plist" 2>/dev/null); ok=""; any32=""; has64=""
+    for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
+        [ -f "$x" ] || continue; ar=$(lipo -archs "$x" 2>/dev/null) || continue
+        case " $ar " in *" x86_64 "*|*" arm64 "*) has64=1; continue;; esac
+        case " $ar " in *" i386 "*) ;; *) continue;; esac
+        any32=1; thin="$B/thin"; case "$ar" in i386) cp "$x" "$thin";; *) lipo -thin i386 "$x" -o "$thin" || continue;; esac
+        echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
+        if MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ]; then ok=1; break; fi
+        rm -rf "$B/o"
+    done
+    cp "$B/build.log" "$K/last-build.log" 2>/dev/null
+    if [ -z "$ok" ]; then
+        [ -z "$any32" ] && [ -n "$has64" ] && { echo "FAILED: this app already has a 64-bit version; it does not need converting"; exit 1; }
+        [ -z "$any32" ] && { echo "FAILED: no 32-bit Intel program in this app (PowerPC-only apps are not supported)"; exit 1; }
+        grep -E "not supported|error|ndefined" "$B/build.log" | head -4; echo "FAILED: this 32-bit Mac app is not a kind DAISY can convert yet"; exit 1
+    fi
+    echo "STAGE Building the Mac app"; echo "PROGRESS 90"
+    mkdir -p "$B/$n.app/Contents/MacOS" "$B/$n.app/Contents/Resources" "$B/data"
+    cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"; cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
+    printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    echo "STAGE Finishing"; echo "PROGRESS 97"
+    rm -rf "$B/o" "$B/thin" "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
+    rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
+    [ "$n" = "$t" ] || mv "$n.app" "$t.app"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f "$t.app" >/dev/null 2>&1
+    echo "PROGRESS 100"; echo "DONE $D"; exit 0
+fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"
 # unpacking reports by size: a folder copies 1:1; an installer or archive is assumed to expand to about 2.5x
 src=$(du -sk "$1" | cut -f1); [ -d "$1" ] || src=$((src * 5 / 2)); [ "$src" -gt 0 ] || src=1

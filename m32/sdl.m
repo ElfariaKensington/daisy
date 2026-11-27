@@ -97,7 +97,12 @@ MAC(SDL_GetVideoInfo) {
     if (!vi) { vi = lo_alloc(sizeof *vi, 1); s_surface *t = new_surface(1, 1, 32, 0, 0, 0, 0, 0, 0); vi->vfmt = t->format; NSRect r = NSScreen.mainScreen.frame; vi->current_w = r.size.width; vi->current_h = r.size.height; }
     return A32(vi);
 }
-MAC(SDL_ListModes) { return 0xffffffffu; }                    /* any size */
+MAC(SDL_ListModes) {   /* the usual 4:3 sizes, largest first, as an old display would list them */
+    static uint32_t *list;
+    if (!list) { static const int m[][2] = {{1600, 1200}, {1280, 960}, {1024, 768}, {800, 600}, {640, 480}, {320, 240}, {320, 200}}; list = lo_alloc(4 * 8, 1);
+        for (int i = 0; i < 7; i++) { s_rect *r = lo_alloc(sizeof *r, 1); r->w = m[i][0]; r->h = m[i][1]; list[i] = A32(r); } }
+    return A32(list);
+}
 MAC(SDL_VideoModeOK) { return a[2] ? a[2] : 32; }
 MAC(SDL_SetVideoMode) {
     app_init(); int w = a[0], h = a[1], depth = a[2] ? a[2] : 32;

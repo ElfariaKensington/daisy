@@ -82,6 +82,14 @@ uint64_t m32_code(uint32_t orig) {
     if (orig >= 0xa0000000u) return orig;          /* already native: an entry stub */
     m32_bad_target(orig); return 0;
 }
+/* runtime/glue.s (shared with the Windows runtime) asks this for an indirect branch to an original address; a Mac
+   program has no window-procedure thunks, so ecx is never set */
+typedef struct { uint64_t target, ecx; } fixres;
+fixres pe2_fix_target(uint32_t orig, uint64_t from) {
+    uint64_t t = m32_code(orig);
+    if (!t) { fprintf(stderr, "m32: indirect branch to %#x (from %#llx), which has no rewritten code\n", orig, (unsigned long long)from); fflush(stderr); _exit(73); }
+    return (fixres){t, 0};
+}
 /* Call program code from native code (a callback), on the calling thread's own program stack. Natives run on the
    program's stack (the bridge does not switch stacks), so when this thread is already inside program code the new
    frame goes below the native frame that is running now; a thread that never ran program code starts at its top. */

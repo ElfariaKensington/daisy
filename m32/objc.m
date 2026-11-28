@@ -164,6 +164,24 @@ void *m32_o(uint32_t h) {
 #define H(o) m32_h((void *)(o))
 #define O(h) ((id)m32_o(h))
 
+/* Opaque native pointers that are not objects (EventRef, MenuRef, ATSUI objects...): a 32-bit stand-in per pointer.
+   The stand-in is a small zeroed low-memory block, so code that only stores and passes it never sees 64 bits. */
+static hmap g_p2h, g_h2p;
+uint32_t m32_ph(void *p) {
+    if (!p) return 0;
+    if (!((uintptr_t)p >> 32)) return (uint32_t)(uintptr_t)p;          /* already a low address (one of ours) */
+    pthread_once(&g_once, lock_init);
+    uint64_t v; pthread_mutex_lock(&g_lock);
+    if (!hget(&g_p2h, (uint64_t)(uintptr_t)p, &v)) { v = A32(lo_alloc(16, 1)); hput(&g_p2h, (uint64_t)(uintptr_t)p, v); hput(&g_h2p, v, (uint64_t)(uintptr_t)p); }
+    pthread_mutex_unlock(&g_lock); return (uint32_t)v;
+}
+void *m32_hp(uint32_t h) {
+    if (!h) return NULL;
+    pthread_once(&g_once, lock_init);
+    uint64_t v; pthread_mutex_lock(&g_lock); int f = hget(&g_h2p, h, &v); pthread_mutex_unlock(&g_lock);
+    return f ? (void *)(uintptr_t)v : (void *)(uintptr_t)h;                 /* not a stand-in: a low address of ours */
+}
+
 /* a native class in the program's view: a structure shaped like an old runtime class (isa, super_class, name,
    version, info, instance_size, ...), so code that reads a class's name or super_class finds them */
 static uint32_t cls_handle(Class c) {

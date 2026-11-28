@@ -31,4 +31,6 @@ uint32_t m32_objc_data(const char *name);                           /* a framewo
 uint32_t m32_h(void *obj);                                          /* 64-bit object -> handle */
 void    *m32_o(uint32_t h);                                         /* handle -> 64-bit object (nil if unknown) */
 uint32_t m32_fmt_string(uint32_t fmt, const uint32_t *va);          /* [NSString stringWithFormat:] over 32-bit varargs: a handle */
+uint32_t m32_ph(void *p);                                           /* opaque native pointer (not an object) -> 32-bit stand-in */
+void    *m32_hp(uint32_t h);                                        /* stand-in -> pointer; a low address passes through */
 int      m32_format(char *out, size_t cap, const char *fmt, const uint32_t *args);   /* printf with 32-bit arguments */

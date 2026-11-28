@@ -278,6 +278,9 @@ class MRewriter(Rewriter):
         """Walk decoded code in address order tracking which register holds the function's own address, and collect
         code addresses formed from it: lea reg, [pic + d] and jump tables (mov/add reg, [pic + idx*4 + d])."""
         img, out, pic = self.pe, set(), {}
+        if not hasattr(self, 'jtables'):
+            self.jtables = set()        # jump tables found inside code: data, never decoded as instructions
+        tab = {}                        # registers and stack slots holding an absolute address made from the pc (lea [pc + d])
         skip_pop = None
         fn_pc = None                    # the address the current function last took of itself
         self.npc = 0
@@ -289,7 +292,7 @@ class MRewriter(Rewriter):
             # The register is known from where the function takes its address until the next function begins. A
             # function has several returns and undecoded padding inside it, so neither of those ends the knowledge.
             if m == 'push' and insn.op_str == 'ebp' and nxt in self.insns and self.insns[nxt].mnemonic == 'mov' and self.insns[nxt].op_str == 'ebp, esp':
-                pic = {}; fn_pc = None
+                pic = {}; tab = {}; fn_pc = None
             if m == 'call' and ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm
                 reg = self.is_pc_thunk(t)
@@ -305,8 +308,12 @@ class MRewriter(Rewriter):
                 continue
             if m == 'call':
                 for r in ('eax', 'ecx', 'edx'): pic.pop(r, None)
+            if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in tab:
+                tab[self.cs.reg_name(ops[0].reg)] = tab[self.cs.reg_name(ops[1].reg)]; pic.pop(self.cs.reg_name(ops[0].reg), None)
+                continue
             if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in pic:
                 pic[self.cs.reg_name(ops[0].reg)] = pic[self.cs.reg_name(ops[1].reg)]      # the address is kept in another register
+                tab.pop(self.cs.reg_name(ops[0].reg), None)
                 continue
             # ... or parked in a stack slot and read back later (the slot is named by its text, e.g. "ebp-0x18")
             if m == 'mov' and len(ops) == 2 and X.X86_OP_MEM in (ops[0].type, ops[1].type) and X.X86_OP_REG in (ops[0].type, ops[1].type):
@@ -316,9 +323,14 @@ class MRewriter(Rewriter):
                     if mo is ops[0]:
                         if rn in pic: pic[slot] = pic[rn]
                         else: pic.pop(slot, None)
+                        if rn in tab: tab[slot] = tab[rn]
+                        else: tab.pop(slot, None)
+                        continue
+                    if slot in tab:
+                        tab[rn] = tab[slot]; pic.pop(rn, None)
                         continue
                     if slot in pic:
-                        pic[rn] = pic[slot]
+                        pic[rn] = pic[slot]; tab.pop(rn, None)
                         continue
             # code linked for a fixed address: a table of absolute code addresses indexed by a register
             for op in ops:
@@ -331,8 +343,8 @@ class MRewriter(Rewriter):
                         out.add(e)
             if len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
                 # any other instruction that writes a register ends what was known about it
-                if ops and ops[0].type == X.X86_OP_REG and m not in ('cmp', 'test', 'push') and rva != skip_pop:
-                    pic.pop(self.cs.reg_name(ops[0].reg), None)
+                if ops and ops[0].type == X.X86_OP_REG and m not in ('cmp', 'test', 'push') and rva != skip_pop and not self.epilogue_pop(insn, nxt):
+                    pic.pop(self.cs.reg_name(ops[0].reg), None); tab.pop(self.cs.reg_name(ops[0].reg), None)
                 continue
             mem = ops[1].mem
             base = self.cs.reg_name(mem.base) if mem.base else None
@@ -341,6 +353,25 @@ class MRewriter(Rewriter):
                 a = (pic[base] + mem.disp) & 0xffffffff
                 if img.is_exec(a):
                     out.add(a)
+                tab[self.cs.reg_name(ops[0].reg)] = a; pic.pop(self.cs.reg_name(ops[0].reg), None)
+                continue
+            # The same table with its address made earlier and kept (often parked on the stack): the entry is loaded
+            # from [T + index*4], the pc register is added, and the result is jumped to.
+            if m == 'mov' and base in tab and idx and mem.scale == 4 and ops[0].type == X.X86_OP_REG:
+                dst = ops[0].reg; q1 = self.insns.get(nxt); q2 = self.insns.get(nxt + q1.size) if q1 is not None else None
+                if q1 is not None and q1.mnemonic == 'add' and len(q1.operands) == 2 and q1.operands[0].type == X.X86_OP_REG and q1.operands[0].reg == dst \
+                        and q1.operands[1].type == X.X86_OP_REG and self.cs.reg_name(q1.operands[1].reg) in pic \
+                        and q2 is not None and q2.mnemonic == 'jmp' and q2.operands[0].type == X.X86_OP_REG and q2.operands[0].reg == dst:
+                    tbl = (tab[base] + mem.disp) & 0xffffffff; pcv = pic[self.cs.reg_name(q1.operands[1].reg)]
+                    self.jtables.add(tbl)
+                    for k in range(4096):
+                        e = img.u32(tbl + 4 * k)
+                        if e is None:
+                            break
+                        a = (pcv + e) & 0xffffffff
+                        if not img.is_exec(a) or abs(a - rva) > 0x20000:
+                            break
+                        out.add(a)
             # A jump table of this kind is unmistakable: an entry is loaded (or added) from [R + index*4 + d], R is
             # added to it, and the result is jumped to. R holds the address the function took of itself, whichever
             # register that has moved to, so the value used is the function's own-address point, not a tracked register.
@@ -372,7 +403,25 @@ class MRewriter(Rewriter):
                             self.sure.add(a)
             if ops[0].type == X.X86_OP_REG and m != 'cmp':
                 pic.pop(self.cs.reg_name(ops[0].reg), None)            # the destination no longer holds the address
-        return out
+                tab.pop(self.cs.reg_name(ops[0].reg), None)
+        return out - self.jtables
+
+    def epilogue_pop(self, insn, nxt):
+        """A pop in an early return's epilogue (only pops, leave or a stack adjust until ret): the code that follows it
+        in the address order is another path of the same function, where the register still holds what it held."""
+        if insn.mnemonic != 'pop':
+            return False
+        a = nxt
+        for _ in range(6):
+            q = self.insns.get(a)
+            if q is None:
+                return False
+            if q.mnemonic == 'ret':
+                return True
+            if q.mnemonic not in ('pop', 'leave') and not (q.mnemonic == 'add' and q.op_str.startswith('esp')):
+                return False
+            a += q.size
+        return False
 
     def emit_insn(self, rva, insn, nxt):
         m, ops = insn.mnemonic, insn.operands

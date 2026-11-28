@@ -113,6 +113,7 @@ C(sprintf, int, char *o, const char *s, ...) { mva a; __builtin_ms_va_start(a, s
 C(__stdio_common_vsprintf, int, uint64_t opt, char *o, uint64_t cap, const char *s, void *loc, mva ap) { int n = vfmt(o, o ? cap : 0, s, ap); return (opt & 2) || (uint64_t)n < cap ? n : -1; }
 C(__stdio_common_vsprintf_s, int, uint64_t opt, char *o, uint64_t cap, const char *s, void *loc, mva ap) { int n = vfmt(o, cap, s, ap); if ((uint64_t)n >= cap) { fprintf(stderr, "w64: vsprintf_s overflow\n"); abort(); } return n; }
 C(__stdio_common_vfprintf, int, uint64_t opt, void *f, const char *s, void *loc, mva ap) { return vfpr(f, s, ap); }
+C(__stdio_common_vfprintf_s, int, uint64_t opt, void *f, const char *s, void *loc, mva ap) { return vfpr(f, s, ap); }
 C(fopen, void *, const char *p, const char *m) { return Fo(fopen(path(p), m)); }
 C(freopen, void *, const char *p, const char *m, void *f) { return Fo(freopen(p ? path(p) : 0, m, F(f))); }
 C(_fdopen, void *, int d, const char *m) { return Fo(fdopen(d, m)); }
@@ -271,11 +272,14 @@ C(wcschr, const uint16_t *, const uint16_t *s, uint16_t c) { for (;; s++) { if (
 C(wcsrchr, const uint16_t *, const uint16_t *s, uint16_t c) { const uint16_t *r = 0; for (;; s++) { if (*s == c) r = s; if (!*s) return r; } }
 C(wcscpy_s, int, uint16_t *d, uint64_t n, const uint16_t *s) { uint64_t i = 0; for (; i < n; i++) if (!(d[i] = s[i])) return 0; if (n) *d = 0; return 34; }
 C(wcscat_s, int, uint16_t *d, uint64_t n, const uint16_t *s) { uint64_t k = 0; while (k < n && d[k]) k++; for (; k < n; k++) if (!(d[k] = *s++)) return 0; if (n) *d = 0; return 34; }
+C(wcsncat_s, int, uint16_t *d, uint64_t n, const uint16_t *s, uint64_t c) { if (!d || !n || !s) return 22; uint64_t k = 0; while (k < n && d[k]) k++; if (k == n) { *d = 0; return 22; } uint64_t i = 0, lim = c == ~0ull ? n - k - 1 : c; for (; i < lim && k + i + 1 < n && s[i]; i++) d[k + i] = s[i]; if (i < lim && s[i]) { if (c == ~0ull) { d[k + i] = 0; return 80; } *d = 0; return 34; } d[k + i] = 0; return 0; }
 C(wcsncpy_s, int, uint16_t *d, uint64_t n, const uint16_t *s, uint64_t c) { uint64_t i = 0; for (; i < n && i < c && s[i]; i++) d[i] = s[i]; if (i >= n) { *d = 0; return 34; } d[i] = 0; return 0; }
 C(_wcsicmp, int, const uint16_t *a, const uint16_t *b) { for (;; a++, b++) { int x = *a < 128 ? tolower(*a) : *a, y = *b < 128 ? tolower(*b) : *b; if (x != y) return x - y; if (!x) return 0; } }
 C(_wcsnicmp, int, const uint16_t *a, const uint16_t *b, uint64_t n) { for (; n; n--, a++, b++) { int x = *a < 128 ? tolower(*a) : *a, y = *b < 128 ? tolower(*b) : *b; if (x != y) return x - y; if (!x) return 0; } return 0; }
 C(_wcsdup, uint16_t *, const uint16_t *s) { uint64_t n = 0; while (s[n]) n++; uint16_t *o = malloc(n * 2 + 2); memcpy(o, s, n * 2 + 2); return o; }
 C(towlower, uint16_t, uint16_t c) { return c < 128 ? tolower(c) : c; }
+C(_towlower_l, uint16_t, uint16_t c, void *l) { return c < 128 ? tolower(c) : c; }
+C(_towupper_l, uint16_t, uint16_t c, void *l) { return c < 128 ? toupper(c) : c; }
 C(iswdigit, int, uint16_t c) { return c >= '0' && c <= '9'; }
 C(_finite, int, double x) { return isfinite(x); }
 C(_isnan, int, double x) { return isnan(x); }
@@ -421,6 +425,8 @@ C(strerror_s, int, char *o, uint64_t n, int e) { snprintf(o, n, "%s", strerror(e
 static char *w2n(const uint16_t *w) { size_t n = 0; while (w[n]) n++; char *o = malloc(n * 3 + 1), *q = o; for (size_t i = 0; i < n; i++) { uint32_t c = w[i]; if (c < 0x80) *q++ = c; else if (c < 0x800) { *q++ = 0xc0 | c >> 6; *q++ = 0x80 | (c & 63); } else { *q++ = 0xe0 | c >> 12; *q++ = 0x80 | (c >> 6 & 63); *q++ = 0x80 | (c & 63); } } *q = 0; return o; }
 static int vwpr(void *f, const uint16_t *s, mva ap) { char *n = w2n(s), *g = malloc(strlen(n) * 2 + 1); size_t k = 0; for (size_t i = 0; n[i]; i++) { if (n[i] == '%') { g[k++] = '%'; i++; while (n[i] && strchr("-+ #0123456789.*", n[i])) g[k++] = n[i++]; if (n[i] == 's') g[k++] = 'l'; if (!n[i]) break; } g[k++] = n[i]; } g[k] = 0; int r = vfpr(f, g, ap); free(n); free(g); return r; }
 C(__stdio_common_vfwprintf, int, uint64_t o, void *f, const uint16_t *s, void *l, mva ap) { return vwpr(f, s, ap); }
+C(__stdio_common_vfwprintf_s, int, uint64_t o, void *f, const uint16_t *s, void *l, mva ap) { return vwpr(f, s, ap); }
+C(__initialize_lconv_for_unsigned_char, int, void) { return 0; }
 C(fwprintf, int, void *f, const uint16_t *s, ...) { mva a; __builtin_ms_va_start(a, s); int r = vwpr(f, s, a); __builtin_ms_va_end(a); return r; }
 C(__stdio_common_vswprintf, int, uint64_t opt, uint16_t *o, uint64_t n, const uint16_t *f, void *l, mva a) { if (!o || !n) { mva b; __builtin_ms_va_copy(b, a); uint16_t t[1]; char *nf = w2n(f), *g = malloc(strlen(nf) * 2 + 1); size_t k = 0; for (size_t i = 0; nf[i]; i++) { if (nf[i] == 's' && i && nf[i - 1] == '%') g[k++] = 'l'; g[k++] = nf[i]; } g[k] = 0; int r = vfmt(0, 0, g, b); free(nf); free(g); (void)t; return r; } return vwfmt(o, n, f, a); }
 C(__stdio_common_vswprintf_s, int, uint64_t opt, uint16_t *o, uint64_t n, const uint16_t *f, void *l, mva a) { return vwfmt(o, n, f, a); }

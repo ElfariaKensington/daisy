@@ -56,6 +56,9 @@ K(K32EnumProcessModules, int, void *p, uint64_t *o, uint32_t n, uint32_t *need) 
 K(K32EnumProcessModulesEx, int, void *p, uint64_t *o, uint32_t n, uint32_t *need, uint32_t f) { return w_KERNEL32_K32EnumProcessModules(p, o, n, need); }
 K(K32GetModuleFileNameExW, uint32_t, void *p, void *m, uint16_t *o, uint32_t n) { H uint32_t (*f)(void *, uint16_t *, uint32_t) = w64_native_fn("KERNEL32.dll", "GetModuleFileNameW"); return f(m, o, n); }
 K(K32GetModuleBaseNameW, uint32_t, void *p, void *m, uint16_t *o, uint32_t n) { uint16_t b[1024]; int k = w_KERNEL32_K32GetModuleFileNameExW(p, m, b, 1024), s = 0; for (int i = 0; i < k; i++) if (b[i] == '\\') s = i + 1; int i = 0; for (; s + i < k && i < (int)n - 1; i++) o[i] = b[s + i]; o[i] = 0; return i; }
+K(K32GetModuleBaseNameA, uint32_t, void *p, void *m, char *o, uint32_t n) { uint16_t w[1024]; uint32_t k = w_KERNEL32_K32GetModuleBaseNameW(p, m, w, 1024), i = 0; for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; if (n) o[i] = 0; return i; }
+K(IsProcessInJob, int, void *p, void *j, int *o) { if (o) *o = 0; return 1; }
+FAIL(KERNEL32, CreateJobObjectW, 50)
 K(K32GetModuleInformation, int, void *p, uint64_t m, uint64_t *o, uint32_t n) { const w64_mod *w64_mod_at(uint64_t); const w64_mod *q = w64_mod_at(m); if (!q) { err(6); return 0; } o[0] = q->base; o[1] = q->size; o[2] = q->base + q->entry; return 1; }
 K(GetDateFormatEx, int, void *l, uint32_t f, void *t, void *m, void *o, int n, void *c) { H int (*g)(uint32_t, uint32_t, void *, void *, void *, int) = w64_native_fn("KERNEL32.dll", "GetDateFormatW"); return g(0x409, f, t, m, o, n); }
 K(GetTimeFormatEx, int, void *l, uint32_t f, void *t, void *m, void *o, int n) { H int (*g)(uint32_t, uint32_t, void *, void *, void *, int) = w64_native_fn("KERNEL32.dll", "GetTimeFormatW"); return g(0x409, f, t, m, o, n); }

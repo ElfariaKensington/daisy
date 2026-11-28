@@ -75,8 +75,9 @@ CAMetalLayer *pe2_window_layer(gp h) {
 @interface PE2Ring : NSObject { @public IOSurfaceRef s[3]; id<MTLTexture> t[3]; int n, w, h; MTLPixelFormat f; } @end
 @implementation PE2Ring - (void)dealloc { for (int i = 0; i < 3; i++) { if (s[i]) CFRelease(s[i]); [t[i] release]; } [super dealloc]; } @end
 id<MTLFence> pe2_present_fence;   /* set by a caller whose frame is finished behind a fence (Direct3D 12) */
+void pe2_layer_trace(CAMetalLayer *ly);
 int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>)) {   /* draw: converts other formats */
-    static char key; PE2Ring *r = objc_getAssociatedObject(ly, &key);
+    static char key, dkey; PE2Ring *r = objc_getAssociatedObject(ly, &key);
     int w = (int)src.width, h = (int)src.height; MTLPixelFormat f = src.pixelFormat;
     int copy = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; if (!copy && !draw) { static int said; if (!said++) fprintf(stderr, "d3d: frames in format %lu cannot be shown through IOSurfaces\n", (unsigned long)f); return 0; }   /* other formats need a drawing pass */
     if (!copy) f = MTLPixelFormatBGRA8Unorm;
@@ -90,7 +91,6 @@ int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffe
             r->t[i] = [cb.device newTextureWithDescriptor:d iosurface:r->s[i] plane:0]; if (!r->t[i]) { fprintf(stderr, "d3d: no texture on IOSurface %dx%d format %lu\n", w, h, (unsigned long)f); return 0; }
         }
         objc_setAssociatedObject(ly, &key, r, OBJC_ASSOCIATION_RETAIN);
-        dispatch_async(dispatch_get_main_queue(), ^{ ly.contentsGravity = kCAGravityResize; });
         fprintf(stderr, "d3d: frames shown through IOSurfaces %dx%d\n", w, h);
     }
     int i = r->n++ % 3; if (!copy) draw(src, r->t[i]);
@@ -99,16 +99,38 @@ int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffe
     if (!cb.device.hasUnifiedMemory) [e synchronizeResource:r->t[i]];   /* a discrete GPU writes the surface's memory only when asked */
     [e endEncoding];
     IOSurfaceRef sf = r->s[i]; CFRetain(sf);
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_async(dispatch_get_main_queue(), ^{
-        [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (__bridge id)sf; [CATransaction commit]; [CATransaction flush]; CFRelease(sf); }); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            /* Present IOSurfaces through a plain CALayer: on newer macOS, WindowServer ignores CALayer.contents on a CAMetalLayer. */
+            CALayer *dl = objc_getAssociatedObject(ly, &dkey);
+            if (!dl && ly.superlayer) {
+                dl = [CALayer layer];
+                dl.frame = ly.superlayer.bounds;
+                dl.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                dl.contentsGravity = kCAGravityResize;
+                dl.opaque = YES;
+                dl.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                [ly.superlayer addSublayer:dl];
+                objc_setAssociatedObject(ly, &dkey, dl, OBJC_ASSOCIATION_RETAIN);
+                ly.hidden = YES;
+            }
+            CALayer *target = dl ? dl : (CALayer *)ly;
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            if (dl && dl.superlayer) dl.frame = dl.superlayer.bounds;
+            target.contents = (__bridge id)sf;
+            [CATransaction commit]; [CATransaction flush]; CFRelease(sf);
+        });
+    }];
     return 1;
 }
 void pe2_layer_trace(CAMetalLayer *ly) { dispatch_async(dispatch_get_main_queue(), ^{
     if (getenv("PE2_LAYER_COLOR")) { [CATransaction begin]; ly.superlayer.backgroundColor = CGColorCreateGenericRGB(1, 0, 0, 1); ly.backgroundColor = CGColorCreateGenericRGB(0, 1, 0, 1); [CATransaction commit]; [CATransaction flush]; }
     CALayer *sup = ly.superlayer; NSWindow *wn = nil; for (NSWindow *w in NSApp.windows) if (w.contentView.layer == sup || w.contentView.layer == ly) wn = w;
-    fprintf(stderr, "d3d: layer trace: super %p in window '%s' visible %d, frame %.0fx%.0f at %.0f,%.0f, hidden %d opacity %.1f, drawable %.0fx%.0f, %lu windows, key window content layer %p with %lu sublayers, contents %p\n",
+    fprintf(stderr, "d3d: layer trace: super %p in window '%s' visible %d, frame %.0fx%.0f at %.0f,%.0f, hidden %d opacity %.1f, drawable %.0fx%.0f, %lu windows, key window content layer %p with %lu sublayers, contents %p, ly.contents %p\n",
         (void *)sup, wn ? wn.title.UTF8String : "none", wn ? (int)wn.isVisible : -1, ly.frame.size.width, ly.frame.size.height, ly.frame.origin.x, ly.frame.origin.y, ly.hidden, ly.opacity,
-        ly.drawableSize.width, ly.drawableSize.height, (unsigned long)NSApp.windows.count, (void *)NSApp.keyWindow.contentView.layer, (unsigned long)NSApp.keyWindow.contentView.layer.sublayers.count, (void *)sup.contents);
+        ly.drawableSize.width, ly.drawableSize.height, (unsigned long)NSApp.windows.count, (void *)NSApp.keyWindow.contentView.layer, (unsigned long)NSApp.keyWindow.contentView.layer.sublayers.count, (void *)sup.contents, (void *)ly.contents);
+    for (NSWindow *w in NSApp.windows) fprintf(stderr, "  win %p num=%ld '%s' frame=(%.0f,%.0f %.0fx%.0f) vis=%d level=%ld alpha=%.2f bg=%s sublayers=%lu\n",
+        w, (long)w.windowNumber, w.title.UTF8String, w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height, (int)w.isVisible, (long)w.level, w.alphaValue, w.backgroundColor.description.UTF8String, (unsigned long)w.contentView.layer.sublayers.count);
     if (wn) fprintf(stderr, "d3d: window alpha %.2f opaque %d occlusion %lu, content view hidden %d alpha %.2f subviews %lu\n", wn.alphaValue, wn.isOpaque, (unsigned long)wn.occlusionState, wn.contentView.isHidden, wn.contentView.alphaValue, (unsigned long)wn.contentView.subviews.count); }); }
 void pe2_window_size(gp h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view((void *)(uintptr_t)h)) w64_client_size((void *)(uintptr_t)h, cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
 void pe2_set_mode(gp h, int w, int hh) { (void)h; (void)w; (void)hh; }  /* fullscreen is the window's size on the Mac */

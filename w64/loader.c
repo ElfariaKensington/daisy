@@ -64,6 +64,10 @@ static void *find_native(const char *dll, const char *fn) {
     if (!strcasecmp(want, "shfolder.dll")) want = "shell32.dll"; if (!strcasecmp(want, "security.dll")) want = "secur32.dll";
     char dash[96]; snprintf(dash, 96, "%s", want); for (char *q = dash; *q; q++) if (*q == '-') *q = '_'; want = dash;
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, want) && !strcmp(r[i].name, fn)) return r[i].fn;
+    if (!crt && (!strncasecmp(dll, "api-ms-win-", 11) || !strncasecmp(dll, "ext-ms-win-", 11))) {
+        static const char *const fb[] = {"advapi32.dll", "ole32.dll", "version.dll", "secur32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "shlwapi.dll", "msvcrt.dll", 0};
+        for (int k = 0; fb[k]; k++) for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, fb[k]) && !strcmp(r[i].name, fn)) return r[i].fn;
+    }
     if (!strcasecmp(want, "ws2_32.dll")) return find_native("wsock32.dll", fn);
     /* MinGW programs import the SEH language handler from msvcrt; ours is the one exception dispatch knows (KERNEL32) */
     if (!strcasecmp(want, "msvcrt.dll") && !strcmp(fn, "__C_specific_handler")) return find_native("KERNEL32.dll", fn);
@@ -183,7 +187,10 @@ void *w64_module(const char *name) {
     for (unsigned long i = 0; i < n / sizeof *r; i++) if (!strcasecmp(r[i].dll, b)) return (void *)r[i].dll;
     if (!strcasecmp(b, "security.dll")) return (void *)"secur32.dll"; if (!strcasecmp(b, "shfolder.dll")) return (void *)"shell32.dll";
     if (!strncasecmp(b, "api-ms-win-crt", 14) || !strcasecmp(b, "ucrtbase.dll")) return (void *)"msvcrt.dll";
-    if (!strncasecmp(b, "api-ms-win-core", 15) || !strcasecmp(b, "ntdll.dll") || !strcasecmp(b, "kernelbase.dll")) return (void *)"KERNEL32.dll";
+    if (!strncasecmp(b, "api-ms-win-eventing", 19) || !strncasecmp(b, "api-ms-win-core-registry", 24) || !strncasecmp(b, "api-ms-win-security", 19)) return (void *)"advapi32.dll";
+    if (!strncasecmp(b, "api-ms-win-core-com", 19)) return (void *)"ole32.dll";
+    if (!strncasecmp(b, "api-ms-win-core-version", 23)) return (void *)"version.dll";
+    if (!strncasecmp(b, "api-ms-win-core", 15) || !strncasecmp(b, "api-ms-win-", 11) || !strcasecmp(b, "ntdll.dll") || !strcasecmp(b, "kernelbase.dll")) return (void *)"KERNEL32.dll";
     if (missn < 64) { char *q = strdup(b); __atomic_store_n(&missd[missn], q, __ATOMIC_RELEASE); missn++; }
     if (getenv("W64_SOFT")) fprintf(stderr, "w64: no DLL %s\n", b);
     return 0;

@@ -8,13 +8,46 @@ H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert
 folder, exe, name = sys.argv[1:4]; opt = lambda k, d='': sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
 skip = set(filter(None, opt('--skip').lower().split(','))); B = f'{H}/build/app_{name}'; shutil.rmtree(B, ignore_errors=True); os.makedirs(B + '/src')
 DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(H), 'pe2mac-data')
-SYS = os.environ.get('DAISY_SYS') or os.path.join(DATA, 'z64/sys'); NATIVE = ('api-ms-', 'ext-ms-', 'ucrtbase', 'msvcrt.', 'dbghelp', 'd3dcompiler', 'xinput', 'libgcc_s_seh-1.dll_')
-files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update({f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}); order, seen = [], set()
+SYS = os.environ.get('DAISY_SYS') or os.path.join(DATA, 'z64/sys'); NATIVE = ('api-ms-', 'ext-ms-', 'ucrtbase', 'msvcrt.', 'dbghelp', 'd3dcompiler', 'xinput', 'libgcc_s_seh-1.dll_', 'd3d12core.', 'd3d12sdklayers.', 'xaudio2_9redist.', 'ue4ss.')
+files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update({f.lower(): os.path.join(folder, f) for f in os.listdir(folder)}); order, seen = [], set(); alts = {}; _exp_cache = {}
+def _exports(p):
+    if p in _exp_cache: return _exp_cache[p]
+    import struct; out = set()
+    try:
+        b = open(p, 'rb').read(); pe = struct.unpack_from('<I', b, 60)[0]; nsec = struct.unpack_from('<H', b, pe + 6)[0]
+        opt = pe + 24; dd = opt + (112 if struct.unpack_from('<H', b, opt)[0] == 0x20b else 96)
+        er, es = struct.unpack_from('<II', b, dd)
+        if er and es:
+            so = opt + struct.unpack_from('<H', b, pe + 20)[0]
+            secs = [struct.unpack_from('<IIII', b, so + i * 40 + 8) for i in range(nsec)]
+            rva = lambda r: next((raw + (r - va) for vsz, va, _, raw in secs if va <= r < va + max(vsz, 1)), None)
+            eo = rva(er)
+            if eo is not None:
+                nn = struct.unpack_from('<I', b, eo + 24)[0]; no = rva(struct.unpack_from('<I', b, eo + 32)[0])
+                for i in range(nn):
+                    sr = rva(struct.unpack_from('<I', b, no + i * 4)[0])
+                    if sr is not None: out.add(b[sr:b.index(0, sr)].decode(errors='replace'))
+    except Exception: pass
+    _exp_cache[p] = out; return out
+def _pick_dll(d, need):
+    cur = files.get(d)
+    if not need or not cur or d not in alts: return
+    ex = _exports(cur)
+    if all(n in ex for n in need): return
+    for cand in alts[d]:
+        if cand != cur and all(n in _exports(cand) for n in need):
+            files[d] = cand
+            for sd, _ in pe64.PE64(cand).imports():
+                if sd in files and sd not in skip and not sd.startswith(NATIVE) and sd not in seen: visit(sd)
+            return
 def visit(f):
     if f in seen: return
     seen.add(f)
-    for d in sorted({d for d, _ in pe64.PE64(files[f]).imports()}):
-        if d in files and d not in skip and not d.startswith(NATIVE): visit(d)
+    imps = {}; [imps.setdefault(d, set()).update(n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()]
+    for d in sorted(imps):
+        if d in files and d not in skip and not d.startswith(NATIVE):
+            _pick_dll(d, {n for n in imps[d] if isinstance(n, str) and not n.startswith('#')})
+            visit(d)
     if any('__CxxFrameHandler' in (n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()) and 'vcruntime140.dll' in files: visit('vcruntime140.dll')
     order.append(f)
     b = open(files[f], 'rb').read().lower()   # libraries loaded by name while running are built in too
@@ -32,7 +65,10 @@ plug = []   # add-in libraries below the program's folder are built in too
 for d, _, fs in os.walk((opt('--top') or folder) if '--plugins' in sys.argv else folder):
     for f in fs:
         if not _re.match(r'^[A-Za-z0-9._+ -]+$', f) or AC.search(f) or AC.search(d): continue
-        if f.lower().endswith('.pyd') or (d.rstrip('/') != folder.rstrip('/') and f.lower().endswith('.dll') and '--plugins' in sys.argv): files.setdefault(f.lower(), os.path.join(d, f)); plug.append(f.lower())
+        fl = f.lower()
+        if fl in skip or fl.startswith(NATIVE): continue
+        if fl.endswith('.pyd') or (d.rstrip('/') != folder.rstrip('/') and fl.endswith('.dll') and '--plugins' in sys.argv):
+            fp = os.path.join(d, f); alts.setdefault(fl, []).append(fp); files.setdefault(fl, fp); plug.append(fl)
 for f in sorted(plug):
     try:
         if pe64.PE64(files[f]).is64 and f not in skip: visit(f)
@@ -62,12 +98,34 @@ if d9 and os.path.isdir(d9) and any(f.endswith('.recipe') for f in os.listdir(d9
 sc = opt('--sc')   # Direct3D 12: requests saved by a learning run -> converted shaders
 if sc and os.path.isdir(sc):
     # a shader that cannot be built is reported and left out; the program still builds and draws everything else
+    conv12 = os.environ.get('DAISY_CONV12', os.path.join(DATA, 'sc/bin/conv12' if os.path.exists(os.path.join(DATA, 'sc/bin/conv12')) else 'dxilconv/conv12'))
     g = subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gsmerge.py'), sc])
-    c = subprocess.run([os.environ.get('DAISY_CONV12', os.path.join(DATA, 'dxilconv/conv12')), sc, sc + '/out'])
+    c = subprocess.run([conv12, sc, sc + '/out'])
+    if c.returncode:   # conv12 stops on an internal crash; bisect the remaining requests in parallel so all good shaders convert
+        import glob, tempfile, concurrent.futures as _cf
+        def _conv_batch(batch):
+            with tempfile.TemporaryDirectory() as td:
+                bo = td + '/out'; os.makedirs(bo); lk = set()
+                for req in batch:
+                    ps = req.split('_')
+                    if len(ps) != 3: continue
+                    for fn in (req + '.req', ps[1] + '.dxc', ps[2] + '.rts', ps[1] + '.pull'):
+                        s = os.path.join(sc, fn)
+                        if fn not in lk and os.path.exists(s): os.symlink(s, os.path.join(td, fn)); lk.add(fn)
+                r = subprocess.run([conv12, td, bo], capture_output=True)
+                for fn in os.listdir(bo):
+                    if fn.endswith(('.metallib', '.json', '.pull')): shutil.move(os.path.join(bo, fn), os.path.join(sc, 'out', fn))
+                if r.returncode == 0 or len(batch) <= 1: return
+                m = len(batch) // 2; _conv_batch(batch[:m]); _conv_batch(batch[m:])
+        os.makedirs(sc + '/out', exist_ok=True)
+        done = {os.path.basename(p)[:-9] for p in glob.glob(sc + '/out/*.metallib')}
+        todo = sorted(os.path.basename(p)[:-4] for p in glob.glob(sc + '/*.req') if os.path.basename(p)[:-4] not in done)
+        if todo:
+            with _cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex: list(ex.map(_conv_batch, [todo[i:i+64] for i in range(0, len(todo), 64)]))
     if g.returncode or c.returncode: print(f'shaders: merge rc={g.returncode}, convert rc={c.returncode}; some recorded shaders were not built')
     if os.path.isdir(sc + '/out'): shutil.copytree(sc + '/out', res + '/sc', dirs_exist_ok=True); print('shaders: %d converted' % len([f for f in os.listdir(sc + '/out') if f.endswith('.metallib')]))
 host = os.environ.get('DAISY_HOST', 'local'); R = f'pe2mac-run/app_{name}'
-script = f'''cd {R} && rm -f bin && clang -arch x86_64 -O1 -g -fdebug-prefix-map=$PWD=. -ffile-prefix-map=$PWD=. -Wl,-oso_prefix,$PWD/ -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework AudioToolbox -framework GameController -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
+script = f'''cd {R} && rm -f bin && clang -arch x86_64 -O1 -g -fdebug-prefix-map=$PWD=. -ffile-prefix-map=$PWD=. -Wl,-oso_prefix,$PWD/ -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework AudioToolbox -framework GameController -framework ImageIO -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
 A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp -R Resources/* $A/Contents/Resources/ 2>/dev/null
 printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><false/></dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
 top = opt('--top') or folder; sub = os.path.relpath(folder, top); sub = '' if sub == '.' else sub
@@ -101,7 +159,7 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     if bad: print('\n'.join(bad[:20])); sys.exit('compile failed')
     objs = ['obj/' + f.replace('/', '_') + '.o' for f in srcs]
     r = subprocess.run(['clang', '-arch', 'x86_64', '-g', f'-Wl,-oso_prefix,{L}/', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w', '-Wl,-no_compact_unwind', '-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0x100000000',
-                        '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'IOSurface', '-framework', 'AudioToolbox', '-framework', 'GameController', '-o', 'bin'] + objs + open('src/flags').read().split(), capture_output=True, text=True)
+                        '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'IOSurface', '-framework', 'AudioToolbox', '-framework', 'GameController', '-framework', 'ImageIO', '-o', 'bin'] + objs + open('src/flags').read().split(), capture_output=True, text=True)
     if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l or 'referenced from' in l][:20])); sys.exit('link failed')
     progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
     subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)

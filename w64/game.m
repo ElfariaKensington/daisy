@@ -223,4 +223,5 @@ static H uint32_t fx_make2(const void *clsid, void **o, const void *d, uint32_t 
 #define XD(DL, i) NAT(DL, "XAudio2Create", xa_create, a##i) NAT(DL, "XAudio2CreateWithVersionInfo", xa_create, b##i) NAT(DL, "#1", xa_create, c##i) NAT(DL, "CreateAudioReverb", fx_make, d##i) NAT(DL, "CreateAudioVolumeMeter", fx_make, e##i) NAT(DL, "CreateFX", fx_make2, f##i) NAT(DL, "X3DAudioInitialize", x3_init, g##i) NAT(DL, "X3DAudioCalculate", x3_calc, h##i)
 XD("XAudio2_8.dll", 8) XD("XAudio2_9.dll", 9) XD("xaudio2_9redist.dll", 9r) NAT("X3DAudio1_7.dll", "X3DAudioInitialize", x3_init, x7a) NAT("X3DAudio1_7.dll", "X3DAudioCalculate", x3_calc, x7b) NAT("XAPOFX1_5.dll", "CreateFX", fx_make2, x15)
 /* objects made by class id; 0 when the class is not one of ours */
-void *w64_game_object(const uint32_t *c) { switch (c[0]) { case 0xbcde0395: return mk(de_vt, sizeof(com)); case 0x5a508685: return mkxa(1); case 0xcac1105f: case 0x6a93130e: case 0xe48c5a3f: return mk(fx_vt, sizeof(com)); } return 0; }
+void *w64_wic_create(void);
+void *w64_game_object(const uint32_t *c) { switch (c[0]) { case 0xbcde0395: return mk(de_vt, sizeof(com)); case 0x5a508685: return mkxa(1); case 0xcac1105f: case 0x6a93130e: case 0xe48c5a3f: return mk(fx_vt, sizeof(com)); case 0xcacaf262: case 0x317d06e8: return w64_wic_create(); } return 0; }

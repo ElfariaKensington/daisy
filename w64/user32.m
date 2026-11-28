@@ -206,4 +206,6 @@ U(SetProcessDPIAware, int, void) { return 1; }
 U(GetDpiForWindow, uint32_t, void *w) { return 96; }
 U(GetDpiForSystem, uint32_t, void) { return 96; }
 U(MapVirtualKeyA, uint32_t, uint32_t c, uint32_t t) { return w_user32_MapVirtualKeyW(c, t); }
+U(MapVirtualKeyExW, uint32_t, uint32_t c, uint32_t t, void *l) { return w_user32_MapVirtualKeyW(c, t); }
+U(MapVirtualKeyExA, uint32_t, uint32_t c, uint32_t t, void *l) { return w_user32_MapVirtualKeyW(c, t); }
 U(MessageBeep, int, uint32_t t) { return 1; }

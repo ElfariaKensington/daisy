@@ -313,8 +313,50 @@ K(SetWaitableTimer, int, void *h, const int64_t *d, int p, void *f, void *a, int
 void w64_timer_close(void *h) { if ((uint64_t)h > 0x10000) { pthread_mutex_lock(&g_wtm); wtstop(h); pthread_mutex_unlock(&g_wtm); } }
 K(CancelWaitableTimer, int, void *h) { pthread_mutex_lock(&g_wtm); wtstop(h); pthread_mutex_unlock(&g_wtm); return 1; }
 K(SetWaitableTimerEx, int, void *h, const int64_t *d, int p, void *f, void *a, void *c, uint32_t tol) { return w_KERNEL32_SetWaitableTimer(h, d, p, f, a, 0); }
-K(CreateIoCompletionPort, uint64_t, uint64_t f, uint64_t p, uint64_t k, uint32_t n) { return p ? p : mkev(0, 0); }
-K(PostQueuedCompletionStatus, int, sobj *o, uint32_t n, uint64_t k, void *v) { return w_KERNEL32_SetEvent(o); }
+typedef struct { uint64_t key; void *ov; uint64_t internal; uint32_t bytes, pad; } iocp_ent;
+typedef struct { int kind; pthread_mutex_t m; pthread_cond_t c; uint32_t hd, tl, cap; iocp_ent *q; } iocp_obj;
+K(CreateIoCompletionPort, uint64_t, uint64_t f, uint64_t p, uint64_t k, uint32_t n) {
+    if (p) return p;
+    iocp_obj *o = calloc(1, sizeof *o); o->kind = 20; o->cap = 256; o->q = calloc(o->cap, sizeof *o->q);
+    pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0); err(0); return (uint64_t)o;
+}
+K(PostQueuedCompletionStatus, int, iocp_obj *o, uint32_t n, uint64_t k, void *v) {
+    if (!o || (uint64_t)o <= 0x10000) { err(6); return 0; }
+    pthread_mutex_lock(&o->m);
+    uint32_t cnt = o->tl - o->hd;
+    if (cnt == o->cap) {
+        uint32_t nc = o->cap * 2; iocp_ent *nq = calloc(nc, sizeof *nq);
+        for (uint32_t i = 0; i < cnt; i++) nq[i] = o->q[(o->hd + i) % o->cap];
+        free(o->q); o->q = nq; o->hd = 0; o->tl = cnt; o->cap = nc;
+    }
+    o->q[o->tl % o->cap] = (iocp_ent){k, v, 0, n, 0}; o->tl++;
+    pthread_cond_signal(&o->c); pthread_mutex_unlock(&o->m); return 1;
+}
+K(GetQueuedCompletionStatusEx, int, iocp_obj *o, iocp_ent *ent, uint32_t cnt, uint32_t *rem, uint32_t ms, int al) {
+    if (!o || (uint64_t)o <= 0x10000 || !ent || !cnt || !rem) { err(87); return 0; }
+    *rem = 0;
+    pthread_mutex_lock(&o->m);
+    if (o->hd == o->tl && ms) {
+        if (ms == ~0u) { while (o->hd == o->tl) pthread_cond_wait(&o->c, &o->m); }
+        else { struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+            uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull;
+            while (o->hd == o->tl) {
+                if (pthread_cond_timedwait_relative_np(&o->c, &o->m, &ts) == ETIMEDOUT || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= end) break;
+            }
+        }
+    }
+    uint32_t n = 0;
+    while (o->hd != o->tl && n < cnt) { ent[n++] = o->q[o->hd % o->cap]; o->hd++; }
+    pthread_mutex_unlock(&o->m);
+    if (!n) { err(258); return 0; }
+    *rem = n; err(0); return 1;
+}
+K(GetQueuedCompletionStatus, int, iocp_obj *o, uint32_t *bytes, uint64_t *key, void **ov, uint32_t ms) {
+    iocp_ent e; uint32_t rem = 0;
+    if (!w_KERNEL32_GetQueuedCompletionStatusEx(o, &e, 1, &rem, ms, 0)) { if (ov) *ov = 0; return 0; }
+    if (bytes) *bytes = e.bytes; if (key) *key = e.key; if (ov) *ov = e.ov; return 1;
+}
+K(SetFileCompletionNotificationModes, int, void *h, uint8_t fl) { return 1; }
 K(CompareStringA, int, uint32_t l, uint32_t f, const char *a, int n, const char *b, int m) { int la = n < 0 ? (int)strlen(a) : n, lb = m < 0 ? (int)strlen(b) : m, k = la < lb ? la : lb, r = f & 1 ? strncasecmp(a, b, k) : strncmp(a, b, k); if (!r) r = la - lb; return r < 0 ? 1 : r > 0 ? 3 : 2; }
 
 /* ---- third group */
@@ -437,6 +479,58 @@ K(GetLogicalProcessorInformation, int, void *b, uint32_t *n) {
 #undef ENT
 #undef CACHE
     *n = need; return 1; }
+K(GetLogicalProcessorInformationEx, int, uint32_t rel, uint8_t *b, uint32_t *n) {
+    if (!n) { err(87); return 0; }
+    int lg = (int)sysv("hw.logicalcpu", 1), ph = (int)sysv("hw.physicalcpu", 1);
+    if (lg > 64) lg = 64; if (ph > lg) ph = lg; if (ph < 1) ph = 1; int per = lg / ph;
+    uint64_t all = lg == 64 ? ~0ull : (1ull << lg) - 1, line = sysv("hw.cachelinesize", 64);
+    uint32_t need = 0;
+    if (rel == 0 || rel == 0xffffu) need += (uint32_t)ph * 48;
+    if (rel == 1 || rel == 0xffffu) need += 48;
+    if (rel == 2 || rel == 0xffffu) need += ((uint32_t)ph * 3 + 1) * 56;
+    if (rel == 3 || rel == 0xffffu) need += 48;
+    if (rel == 4 || rel == 0xffffu) need += 80;
+    if (!need) { *n = 0; return 1; }
+    if (!b || *n < need) { *n = need; err(122); return 0; }
+    uint8_t *e = b; memset(e, 0, need);
+    if (rel == 0 || rel == 0xffffu) {
+        for (int c = 0; c < ph; c++) {
+            uint64_t m = (per >= 64 ? ~0ull : ((1ull << per) - 1)) << (c * per);
+            *(uint32_t *)(e + 0) = 0; *(uint32_t *)(e + 4) = 48;
+            e[8] = per > 1; *(uint16_t *)(e + 30) = 1; *(uint64_t *)(e + 32) = m;
+            e += 48;
+        }
+    }
+    if (rel == 1 || rel == 0xffffu) {
+        *(uint32_t *)(e + 0) = 1; *(uint32_t *)(e + 4) = 48; *(uint64_t *)(e + 32) = all; e += 48;
+    }
+    if (rel == 2 || rel == 0xffffu) {
+        for (int c = 0; c < ph; c++) {
+            uint64_t m = (per >= 64 ? ~0ull : ((1ull << per) - 1)) << (c * per);
+            uint32_t sz[3] = {(uint32_t)sysv("hw.l1dcachesize", 32768), (uint32_t)sysv("hw.l1icachesize", 32768), (uint32_t)sysv("hw.l2cachesize", 262144)};
+            uint8_t lv[3] = {1, 1, 2}, ty[3] = {2, 1, 0};
+            for (int k = 0; k < 3; k++) {
+                *(uint32_t *)(e + 0) = 2; *(uint32_t *)(e + 4) = 56;
+                e[8] = lv[k]; e[9] = 8; *(uint16_t *)(e + 10) = (uint16_t)line;
+                *(uint32_t *)(e + 12) = sz[k]; *(uint32_t *)(e + 16) = ty[k];
+                *(uint64_t *)(e + 40) = m; e += 56;
+            }
+        }
+        *(uint32_t *)(e + 0) = 2; *(uint32_t *)(e + 4) = 56;
+        e[8] = 3; e[9] = 16; *(uint16_t *)(e + 10) = (uint16_t)line;
+        *(uint32_t *)(e + 12) = (uint32_t)sysv("hw.l3cachesize", 8 << 20); *(uint32_t *)(e + 16) = 0;
+        *(uint64_t *)(e + 40) = all; e += 56;
+    }
+    if (rel == 3 || rel == 0xffffu) {
+        *(uint32_t *)(e + 0) = 3; *(uint32_t *)(e + 4) = 48; *(uint16_t *)(e + 30) = 1; *(uint64_t *)(e + 32) = all; e += 48;
+    }
+    if (rel == 4 || rel == 0xffffu) {
+        *(uint32_t *)(e + 0) = 4; *(uint32_t *)(e + 4) = 80;
+        *(uint16_t *)(e + 8) = 1; *(uint16_t *)(e + 10) = 1;
+        e[32] = (uint8_t)lg; e[33] = (uint8_t)lg; *(uint64_t *)(e + 72) = all; e += 80;
+    }
+    *n = need; err(0); return 1;
+}
 K(SetThreadStackGuarantee, int, uint32_t *n) { return 1; }
 K(SetHandleInformation, int, void *h, uint32_t m, uint32_t f) { return 1; }
 K(SetDllDirectoryW, int, const void *p) { return 1; }

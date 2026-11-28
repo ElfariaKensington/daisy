@@ -120,14 +120,14 @@ static id<MTLLibrary> g_aot; static int g_aot_tried; static id<MTLDevice> g_srcd
    each on first use. Nothing is translated here: the source is already Metal. */
 static id<MTLFunction> source_function(NSString *name) {
     static NSMutableDictionary *seen; if (!seen) seen = [NSMutableDictionary new];
-    id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : c;
+    id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : [c retain];   /* the caller owns what it gets and releases it; the cache keeps its own reference */
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"metal" inDirectory:SHADERLIB @"-src"]; id<MTLFunction> f = nil;
     if (!p && learn_dir()) { p = [NSString stringWithFormat:@"%s/%@.metal", learn_dir(), name]; if (access(p.fileSystemRepresentation, R_OK)) p = nil; }
     NSString *src = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
     if (src) {
         if (!g_srcdev) g_srcdev = MTLCreateSystemDefaultDevice();
         MTLCompileOptions *o = [MTLCompileOptions new]; o.fastMathEnabled = NO; NSError *e = nil;   /* as the library build: no fast math */
-        id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name];
+        id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name]; [l release]; [o release];   /* the function keeps its library */
         if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
     }
     if (f || src) seen[name] = f ?: (id)NSNull.null;   /* a name with no source yet may get one (make_source) */

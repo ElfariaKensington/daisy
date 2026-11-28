@@ -9,6 +9,7 @@ R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY";
 # the app goes where Mac software goes, so Launchpad and Spotlight list it; the program's own files (game data,
 # saves it writes, learned shaders) stay in Application Support, named by Contents/Resources/daisy-root
 APPS="${DAISY_APPS:-/Applications}"; [ -w "$APPS" ] || APPS="$HOME/Applications"
+[ -n "$DAISY_TMP" ] && export TMPDIR="$DAISY_TMP/"   # the compiler's own temporary files go with the build, not to the system disk
 install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
     printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
     mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }

@@ -32,7 +32,11 @@ static int font_path(const char *w, char *o, int n) { char *h = win2host(w); if 
 int w64_hpath(const char *w, char *o, int n);       /* the 64-bit layer's (k32.c) */
 static int font_path(const char *w, char *o, int n) { return w64_hpath(w, o, n) > 0; }
 #endif
-G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
+/* A font file is registered for a plug-in's editor only. A program that finds its own font files usable lays its
+   text out with Uniscribe (usp10), which this layer does not have (measured: OpenTTD 14 stopped in ScriptItemize);
+   told no, it draws with its own fonts as before. */
+extern int w64_plugin_mode;
+G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !w64_plugin_mode) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
 G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
 G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)); }
 G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return mkfont(v[0], v[4], l[20], f); }

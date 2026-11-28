@@ -28,3 +28,9 @@ _m32_indirect:
     pop rcx
     pop rax
     jmp r9
+
+# The same call into program code, for a callee that returns a float: its result is left in x87 st0, which a C
+# caller declared as returning long double reads directly (nothing between the callee's ret and here touches x87).
+.globl _m32_call_game_fp
+_m32_call_game_fp:
+    jmp _pe2_call_game

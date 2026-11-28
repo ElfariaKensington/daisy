@@ -35,9 +35,22 @@ void m32_bad_target(uint32_t a) { m32_fatal("jump to %#x, which is not code this
 static uint32_t native_addr(const char *sym) {
     char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
     char *v = strchr(n, '$'); if (v) *v = 0;                 /* name$UNIX2003 and the like: a variant of the same function */
+    if (strstr(sym, "$INODE64")) {                            /* except the 64-bit file number variant: its structures differ */
+        char n64[160]; snprintf(n64, sizeof n64, "%s_INODE64", n);
+        for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n64)) return A32(pe2_native_tab + 16 * i);
+    }
     for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n)) return A32(pe2_native_tab + 16 * i);
+    for (const m32_mod *const *m = m32_modules; *m; m++)          /* another rewritten image of the program offers it */
+        for (uint64_t i = 0; i < (*m)->nexports; i++) if (!strcmp((*m)->exports[i].name, sym)) return (uint32_t)(*m)->exports[i].addr;
     if (g_nmissing >= 4096) m32_fatal("too many missing imports");
     g_missing[g_nmissing] = sym; return A32(pe2_missing_tab + 16 * g_nmissing++);
+}
+
+uint32_t m32_native_addr(const char *sym) { return native_addr(sym); }
+uint32_t m32_export_addr(const char *sym) {          /* a function one of the rewritten images exports, at its original address */
+    for (const m32_mod *const *m = m32_modules; *m; m++)
+        for (uint64_t i = 0; i < (*m)->nexports; i++) if (!strcmp((*m)->exports[i].name, sym)) return (uint32_t)(*m)->exports[i].addr;
+    return 0;
 }
 
 /* ---- data the program imports by name: each is a variable in low memory ---- */
@@ -54,21 +67,40 @@ static int is_data(const char *s) {
     return 0;
 }
 
+static int have_native(const char *sym) {
+    char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
+    char *v = strchr(n, '$'); if (v) *v = 0;
+    for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n)) return 1;
+    for (const m32_mod *const *m = m32_modules; *m; m++)
+        for (uint64_t i = 0; i < (*m)->nexports; i++) if (!strcmp((*m)->exports[i].name, sym)) return 1;
+    return 0;
+}
+
 uint64_t m32_code(uint32_t orig) {
     for (const m32_mod *const *m = m32_modules; *m; m++)
         if (orig >= (*m)->lo && orig < (*m)->hi) { uint32_t n = (*m)->map[orig - (*m)->lo]; if (n) return (uint64_t)(uintptr_t)((*m)->text0 + n); }
     if (orig >= 0xa0000000u) return orig;          /* already native: an entry stub */
     m32_bad_target(orig); return 0;
 }
-/* call program code from native code (a callback), on the calling thread's own program stack */
-uint64_t m32_call(uint32_t orig, const uint32_t *args, uint32_t n) {
-    uint32_t top = (*teb32(TEB_STACKTOP) - 64) & ~15u;
-    static __thread uint32_t depth_sp; uint32_t save = depth_sp;
-    if (depth_sp) top = (depth_sp - 256) & ~15u;                    /* nested: below the frame that called out */
+/* Call program code from native code (a callback), on the calling thread's own program stack. Natives run on the
+   program's stack (the bridge does not switch stacks), so when this thread is already inside program code the new
+   frame goes below the native frame that is running now; a thread that never ran program code starts at its top. */
+extern long double m32_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);
+uint32_t m32_call_top(uint32_t n) {
+    if (!pe2_teb) pe2_teb = m32_new_thread_block(1u << 20);        /* a native thread calling in for the first time */
+    uint32_t top = (*teb32(TEB_STACKTOP) - 64) & ~15u, lim = *teb32(TEB_STACKLIM);
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    if (here > lim && here < top) top = (uint32_t)(here - 512) & ~15u;
     top -= (16 - (4 * n) % 16) % 16;                                /* the stack is 16-byte aligned where the arguments end */
-    depth_sp = top - 4 * n - 4;
-    uint64_t r = pe2_call_game(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
-    depth_sp = save; return r;
+    return top;
+}
+uint64_t m32_call(uint32_t orig, const uint32_t *args, uint32_t n) {
+    uint32_t top = m32_call_top(n);
+    return pe2_call_game(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+}
+long double m32_call_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
+    uint32_t top = m32_call_top(n);
+    return m32_call_game_fp(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
 }
 uint8_t *m32_new_thread_block(uint32_t stack_size) {
     uint32_t stack = pages_alloc(stack_size), teb = pages_alloc(TEB_SIZE);
@@ -81,15 +113,24 @@ int main(int argc, char **argv) {
     unsigned long sz = 0; g_nat = (const pe2_native *)getsectiondata(&_mh_execute_header, "__DATA", "pe2nat", &sz); g_nnat = (uint32_t)(sz / sizeof *g_nat);
     if (g_nnat > 8192) m32_fatal("too many natives");
     pe2_teb = m32_new_thread_block(8u << 20);
+    for (uint32_t i = 0; i < g_nnat; i++) pe2_argbytes[i] = g_nat[i].argbytes;   /* struct-returning natives pop the hidden pointer */
     m32_libc_init();
     for (const m32_mod *const *mp = m32_modules; *mp; mp++) {
         const m32_mod *m = *mp;
-        for (uint64_t i = 0; i < m->nstubs; i++) *m->stubs[i].slot = is_data(m->stubs[i].name) ? 0 : native_addr(m->stubs[i].name);
+        for (uint64_t i = 0; i < m->nstubs; i++) {
+            uint32_t t = is_data(m->stubs[i].name) ? 0 : native_addr(m->stubs[i].name);
+            *m->stubs[i].slot = t && t < 0xa0000000u ? m32_code(t) : t;   /* a function of another image: its new code */
+        }
         for (uint64_t i = 0; i < m->nslots; i++) {
-            const char *n = m->slots[i].name;
-            *(uint32_t *)P(m->slots[i].addr) = is_data(n) ? m32_data(n, 16) : native_addr(n);
+            const char *n = m->slots[i].name; uint32_t v;
+            if (!strcmp(n, "_NSApp")) v = m32_objc_data(n);
+            else if (is_data(n)) v = m32_data(n, 16);
+            else if (!have_native(n) && (v = m32_objc_data(n))) ;     /* a framework constant: a variable holding its value */
+            else v = native_addr(n);
+            *(uint32_t *)P(m->slots[i].addr) = v;
         }
     }
+    if (m32_main_kind) m32_objc_init();       /* (kind 2, a plug-in, may carry Objective-C too) */                              /* an SDL program's own Objective-C stub is not used */
     if (g_nmissing && getenv("M32_TRACE")) for (uint32_t i = 0; i < g_nmissing; i++) fprintf(stderr, "m32: not implemented: %s\n", g_missing[i]);
     /* the program's files are in "data" next to the app; it starts there */
     char p[4096], real[4096]; uint32_t n = sizeof p;
@@ -106,6 +147,7 @@ int main(int argc, char **argv) {
     uint32_t *av = lo_alloc(4 * (argc + 1), 1);
     for (int i = 0; i < argc; i++) av[i] = A32(lo_strdup(argv[i]));
     uint32_t args[2] = {(uint32_t)argc, A32(av)};
+    if (m32_main_kind == 2) { extern int m32_plugin_host(void); fflush(0); int rc = m32_plugin_host(); fflush(0); return rc; }   /* a plug-in */
     if (!m32_main) m32_fatal("the program's main function was not found");
     uint64_t r = m32_call(m32_main, args, 2);
     fflush(0); return (int)r;

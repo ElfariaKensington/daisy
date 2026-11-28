@@ -27,6 +27,10 @@ void m32_libc_init(void) {
     *(uint32_t *)P(m32_data("___stdoutp", 4)) = wrap(stdout);
     *(uint32_t *)P(m32_data("___stderrp", 4)) = wrap(stderr);
     *(uint32_t *)P(m32_data("___stdinp", 4)) = wrap(stdin);
+    /* __sF: the three standard FILEs themselves (88 bytes each in the 32-bit view); &__sF[1] is stdout */
+    uint8_t *sf = P(m32_data("___sF", 3 * 88));
+    FILE *std[3] = {stdin, stdout, stderr};
+    for (int i = 0; i < 3; i++) memcpy(sf + 88 * i, &std[i], sizeof(FILE *));
     /* the character tables the ctype macros read directly: 32-bit layout = magic 8, encoding 32, three 4-byte
        fields, then runetype, maplower, mapupper (256 words each) */
     uint8_t *r = P(m32_data("__DefaultRuneLocale", 4096));
@@ -216,7 +220,12 @@ MAC(srand)   { srand(a[0]); return 0; }
 
 /* ---- maths (results come back on the x87 stack) ---- */
 #define M1(n) MAC(n) { return ret_double(n(arg_double(a, 0))); }
-M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sqrt) M1(floor) M1(ceil) M1(fabs) M1(exp) M1(exp2) M1(log) M1(log10)
+M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sqrt) M1(floor) M1(ceil) M1(fabs) M1(exp) M1(exp2) M1(log) M1(log10) M1(round) M1(rint) M1(trunc)
+#define F1(n) MAC(n) { float f; memcpy(&f, a, 4); return ret_double(n(f)); }      /* float arguments are 4 bytes */
+F1(sinf) F1(cosf) F1(tanf) F1(sqrtf) F1(floorf) F1(ceilf) F1(fabsf) F1(roundf) F1(rintf) F1(truncf) F1(expf) F1(logf) F1(atanf)
+MAC(remainder) { return ret_double(remainder(arg_double(a, 0), arg_double(a, 2))); }
+MAC(powf)  { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(powf(x, y)); }
+MAC(atan2f) { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(atan2f(x, y)); }
 MAC(pow)   { return ret_double(pow(arg_double(a, 0), arg_double(a, 2))); }
 MAC(atan2) { return ret_double(atan2(arg_double(a, 0), arg_double(a, 2))); }
 MAC(fmod)  { return ret_double(fmod(arg_double(a, 0), arg_double(a, 2))); }
@@ -271,5 +280,86 @@ C1(isspace) C1(isalpha) C1(isdigit) C1(isalnum) C1(isupper) C1(islower) C1(ispri
    64-bit file numbers is the same for 32-bit programs) ---- */
 typedef struct { DIR *d; struct dirent e; } dproxy;
 MAC(opendir)  { DIR *d = opendir(S(0)); if (!d) return ERR(0); dproxy *p = lo_alloc(sizeof *p, 1); p->d = d; return A32(p); }
-MAC(readdir)  { dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0; memcpy(&p->e, e, sizeof p->e); return A32(&p->e); }
+MAC(readdir_INODE64) { dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0; memcpy(&p->e, e, sizeof p->e); return A32(&p->e); }
+/* plain readdir (before 10.5): ino 4, reclen 2, type 1, namlen 1, name[256] */
+MAC(readdir)  {
+    dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0;
+    uint8_t *o = (uint8_t *)&p->e; memset(o, 0, 264);
+    *(uint32_t *)o = (uint32_t)e->d_ino; *(uint16_t *)(o + 4) = 264; o[6] = e->d_type; o[7] = (uint8_t)(e->d_namlen > 255 ? 255 : e->d_namlen);
+    memcpy(o + 8, e->d_name, o[7]); return A32(o);
+}
 MAC(closedir) { dproxy *p = P(a[0]); int r = closedir(p->d); lo_free(p); return (uint32_t)r; }
+
+/* ---- time, users, signals, file status: structures with the 32-bit layout ---- */
+#include <pwd.h>
+#include <signal.h>
+#include <sys/stat.h>
+static void tm_to32(const struct tm *t, uint32_t *o) {    /* 9 ints, then long gmtoff, char *zone */
+    if (!t) return;
+    int32_t v[9] = {t->tm_sec, t->tm_min, t->tm_hour, t->tm_mday, t->tm_mon, t->tm_year, t->tm_wday, t->tm_yday, t->tm_isdst};
+    memcpy(o, v, 36); o[9] = (uint32_t)t->tm_gmtoff; static uint32_t zone; if (!zone) zone = A32(lo_strdup(t->tm_zone ? t->tm_zone : "")); o[10] = zone;
+}
+static void tm_from32(const uint32_t *o, struct tm *t) {
+    memset(t, 0, sizeof *t); int32_t v[9]; memcpy(v, o, 36);
+    t->tm_sec = v[0]; t->tm_min = v[1]; t->tm_hour = v[2]; t->tm_mday = v[3]; t->tm_mon = v[4]; t->tm_year = v[5]; t->tm_wday = v[6]; t->tm_yday = v[7]; t->tm_isdst = v[8]; t->tm_gmtoff = (int32_t)o[9];
+}
+static uint32_t *tm_buf(void) { static uint32_t b; if (!b) b = A32(lo_alloc(48, 1)); return P(b); }
+MAC(localtime) { time_t t = (int32_t)*(uint32_t *)P(a[0]); struct tm r; uint32_t *o = tm_buf(); tm_to32(localtime_r(&t, &r), o); return A32(o); }
+MAC(gmtime)    { time_t t = (int32_t)*(uint32_t *)P(a[0]); struct tm r; uint32_t *o = tm_buf(); tm_to32(gmtime_r(&t, &r), o); return A32(o); }
+MAC(mktime)    { struct tm t; tm_from32(P(a[0]), &t); time_t r = mktime(&t); tm_to32(&t, P(a[0])); return (uint32_t)r; }
+MAC(ctime)     { static uint32_t b; if (!b) b = A32(lo_alloc(32, 1)); time_t t = (int32_t)*(uint32_t *)P(a[0]); ctime_r(&t, P(b)); return b; }
+MAC(strftime)  { struct tm t; tm_from32(P(a[3]), &t); return (uint32_t)strftime(P(a[0]), a[1], S(2), &t); }
+MAC(strtok)    { return A32(strtok(P(a[0]), S(1))); }      /* its saved place is inside the program's own string */
+MAC(kill)      { return (uint32_t)kill((pid_t)a[0], (int)a[1]); }
+MAC(getpid)    { return (uint32_t)getpid(); }
+MAC(getuid)    { return (uint32_t)getuid(); }
+MAC(signal)    { return 0; }   /* the program's signal handlers are not installed (default actions stay) */
+static uint32_t pw_to32(const struct passwd *p) {          /* name, passwd, uid, gid, change, class, gecos, dir, shell, expire */
+    if (!p) return 0;
+    static uint32_t b; if (!b) b = A32(lo_alloc(40, 1));
+    uint32_t *o = P(b);
+    o[0] = A32(lo_strdup(p->pw_name ?: "")); o[1] = A32(lo_strdup("*")); o[2] = p->pw_uid; o[3] = p->pw_gid; o[4] = 0;
+    o[5] = A32(lo_strdup(p->pw_class ?: "")); o[6] = A32(lo_strdup(p->pw_gecos ?: "")); o[7] = A32(lo_strdup(p->pw_dir ?: "")); o[8] = A32(lo_strdup(p->pw_shell ?: "")); o[9] = 0;
+    return b;
+}
+MAC(getpwnam)  { return pw_to32(getpwnam(S(0))); }
+MAC(getpwuid)  { return pw_to32(getpwuid((uid_t)a[0])); }
+/* stat with 64-bit file numbers (the $INODE64 variant every 10.5+ program uses), 32-bit layout, 108 bytes:
+   dev, mode, nlink, ino(8), uid, gid, rdev, 4 timespecs {sec, nsec}, size(8), blocks(8), blksize, flags, gen... */
+static uint32_t stat_out(int r, const struct stat *st, uint32_t out) {
+    if (r) return ERR(0xffffffffu);
+    uint8_t *o = P(out); memset(o, 0, 108);
+    *(uint32_t *)(o + 0) = (uint32_t)st->st_dev; *(uint16_t *)(o + 4) = st->st_mode; *(uint16_t *)(o + 6) = st->st_nlink;
+    memcpy(o + 8, &st->st_ino, 8); *(uint32_t *)(o + 16) = st->st_uid; *(uint32_t *)(o + 20) = st->st_gid; *(uint32_t *)(o + 24) = (uint32_t)st->st_rdev;
+    const struct timespec ts[4] = {st->st_atimespec, st->st_mtimespec, st->st_ctimespec, st->st_birthtimespec};
+    for (int i = 0; i < 4; i++) { *(uint32_t *)(o + 28 + 8 * i) = (uint32_t)ts[i].tv_sec; *(uint32_t *)(o + 32 + 8 * i) = (uint32_t)ts[i].tv_nsec; }
+    memcpy(o + 60, &st->st_size, 8); memcpy(o + 68, &st->st_blocks, 8);
+    *(uint32_t *)(o + 76) = (uint32_t)st->st_blksize; *(uint32_t *)(o + 80) = st->st_flags; *(uint32_t *)(o + 84) = st->st_gen;
+    return 0;
+}
+MAC(stat_INODE64)  { struct stat st; return stat_out(stat(S(0), &st), &st, a[1]); }
+MAC(lstat_INODE64) { struct stat st; return stat_out(lstat(S(0), &st), &st, a[1]); }
+MAC(fstat_INODE64) { struct stat st; return stat_out(fstat((int)a[0], &st), &st, a[1]); }
+/* plain stat (programs built before 10.5): 32-bit file numbers, 96 bytes: dev, ino, mode, nlink, uid, gid, rdev,
+   3 timespecs, size(8), blocks(8), blksize, flags, gen, spare. Writing the 108-byte layout here overran the
+   program's stack (measured: Angband 3.0.9b died in fstat). */
+static uint32_t stat_out_old(int r, const struct stat *st, uint32_t out) {
+    if (r) return ERR(0xffffffffu);
+    uint8_t *o = P(out); memset(o, 0, 96);
+    *(uint32_t *)(o + 0) = (uint32_t)st->st_dev; *(uint32_t *)(o + 4) = (uint32_t)st->st_ino; *(uint16_t *)(o + 8) = st->st_mode; *(uint16_t *)(o + 10) = st->st_nlink;
+    *(uint32_t *)(o + 12) = st->st_uid; *(uint32_t *)(o + 16) = st->st_gid; *(uint32_t *)(o + 20) = (uint32_t)st->st_rdev;
+    const struct timespec ts[3] = {st->st_atimespec, st->st_mtimespec, st->st_ctimespec};
+    for (int i = 0; i < 3; i++) { *(uint32_t *)(o + 24 + 8 * i) = (uint32_t)ts[i].tv_sec; *(uint32_t *)(o + 28 + 8 * i) = (uint32_t)ts[i].tv_nsec; }
+    memcpy(o + 48, &st->st_size, 8); memcpy(o + 56, &st->st_blocks, 8);
+    *(uint32_t *)(o + 64) = (uint32_t)st->st_blksize; *(uint32_t *)(o + 68) = st->st_flags; *(uint32_t *)(o + 72) = st->st_gen;
+    return 0;
+}
+MAC(stat)      { struct stat st; return stat_out_old(stat(S(0), &st), &st, a[1]); }
+MAC(lstat)     { struct stat st; return stat_out_old(lstat(S(0), &st), &st, a[1]); }
+MAC(fstat)     { struct stat st; return stat_out_old(fstat((int)a[0], &st), &st, a[1]); }
+/* the user this process runs as: getlogin() names the login session, which for an app started from another
+   session can be root (measured: a converted game then looked for its files under /var/root) */
+MAC(getlogin)  { static uint32_t b; struct passwd *p = getpwuid(getuid()); const char *n = p ? p->pw_name : getlogin(); if (!n) return 0; if (!b) b = A32(lo_strdup(n)); return b; }
+MAC(fdopen)    { return wrap(fdopen((int)a[0], S(1))); }
+MAC(mkstemp)   { int fd = mkstemp(P(a[0])); return fd < 0 ? ERR((uint32_t)-1) : (uint32_t)fd; }
+MAC(pause)     { return (uint32_t)pause(); }

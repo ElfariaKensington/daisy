@@ -439,13 +439,7 @@ MAC(SDLNet_AllocPacket) { return 0; }
 
 /* ---- system services the program's own start-up code used; a rewritten program starts at its main, so these only
    have to exist ---- */
-MAC(CFBundleGetMainBundle) { return 0; }
-MAC(CFBundleCopyBundleURL) { return 0; }
-MAC(CFBundleGetInfoDictionary) { return 0; }
-MAC(CFRelease) { return 0; }
-MAC(CFStringCreateWithCString) { return 0; }
-MAC(CFURLCreateCopyDeletingLastPathComponent) { return 0; }
-MAC(CFURLGetFileSystemRepresentation) { return 0; }
+/* (the CoreFoundation ones are real now: cf.m) */
 MAC(CFUserNotificationDisplayNotice) { if (a[3]) fprintf(stderr, "m32: the program shows a notice\n"); return 0; }
 MAC(CPSEnableForegroundOperation) { return 0; }
 MAC(CPSGetCurrentProcess) { return 0; }

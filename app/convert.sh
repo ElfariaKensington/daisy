@@ -32,6 +32,94 @@ check >/dev/null || { echo "FAILED: Apple's developer tools are not installed ye
 echo "STAGE Preparing"; echo "PROGRESS 0"
 mkdir -p "$K"; rsync -a --delete "$R/kit/" "$K/kit/" || { echo "FAILED: could not copy the tools"; exit 1; }
 W="$K/work"; rm -rf "$W"; mkdir -p "$W"
+# ---- old 32-bit Mac plug-ins: VST 2 bundles (.vst) given alone, in a folder of plug-ins, or in a disk image ----
+# Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect, an Audio Unit in .../Components.
+# A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host loads is a small shim
+# (kit/m32/shim) and the rewritten plug-in runs beside it as Contents/Helpers/<Name>-host.
+PLUGS=(); PD=""
+case "$1" in
+*.vst|*.vst/) PLUGS=("${1%/}");;
+*.[dD][mM][gG])
+    PD=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
+    if [ -n "$PD" ] && [ -z "$(find "$PD" -maxdepth 2 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
+        while IFS= read -r p; do cp -R "$p" "$W/" && PLUGS+=("$W/$(basename "$p")"); done < <(find "$PD" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
+    fi
+    [ -n "$PD" ] && hdiutil detach "$PD" -quiet;;
+*)  if [ -d "$1" ] && [ -z "$(find "$1" -maxdepth 3 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
+        while IFS= read -r p; do PLUGS+=("$p"); done < <(find "$1" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
+    fi;;
+esac
+if [ ${#PLUGS[@]} -gt 0 ]; then
+    PLUG="${DAISY_PLUGINS:-$HOME/Library/Audio/Plug-Ins}"; done_n=0; total=${#PLUGS[@]}; k=0; made=""
+    for V in "${PLUGS[@]}"; do
+        k=$((k + 1)); t=$(basename "$V" .vst); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | cut -c1-48); [ -n "$n" ] || continue
+        exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$V/Contents/Info.plist" 2>/dev/null); [ -f "$V/Contents/MacOS/$exe" ] || exe=$(ls "$V/Contents/MacOS" | head -1)
+        x="$V/Contents/MacOS/$exe"; ar=$(lipo -archs "$x" 2>/dev/null) || continue
+        case " $ar " in *" x86_64 "*|*" arm64 "*) echo "SKIP $t: it already has a 64-bit version"; continue;; esac
+        case " $ar " in *" i386 "*) ;; *) echo "SKIP $t: no 32-bit Intel code"; continue;; esac
+        echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+        B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
+        case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || continue;; esac
+        if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
+            echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
+        fi
+        # the rewritten plug-in on its own, once: it must open and answer with its identity before it is installed
+        info=$(M32_VST_FRAMES=2048 M32_VST_INFO="$B/daisy-plugin.info" "$B/o/program" 2>&1); id=$(printf '%s\n' "$info" | sed -n 's/^vst: AEffect at [^,]*, id \(....\),.*/\1/p' | head -1)
+        flags=$(printf '%s\n' "$info" | sed -n 's/.*flags 0x\([0-9a-f]*\)$/\1/p' | head -1); vendor=$(printf '%s\n' "$info" | sed -n "s/.*vendor '\(.*\)'$/\1/p" | head -1)
+        nin=$(printf '%s\n' "$info" | sed -n 's/.*parameters, \([0-9]*\) in,.*/\1/p' | head -1)
+        [ -n "$id" ] || { echo "SKIP $t: the rewritten plug-in did not open"; rm -rf "$B"; continue; }
+        printf '%s' "$id" | LC_ALL=C grep -q '^[ -~]\{4\}$' || id=dsy0
+        manu=$(printf '%s' "$vendor" | LC_ALL=C tr -cd 'A-Za-z0-9' | cut -c1-4); manu=$(printf '%-4s' "$manu" | tr ' ' '0'); manu="$(printf '%s' "${manu:0:1}" | tr a-z A-Z)${manu:1}"
+        [ "$manu" = 0000 ] && manu=Dsy0
+        # VST 2: the shim, the helper, the plug-in's own Info.plist and resources
+        S="$B/$n.vst/Contents"; mkdir -p "$S/MacOS" "$S/Helpers" "$S/Resources"
+        cp -R "$V/Contents/Resources/." "$S/Resources/" 2>/dev/null; cp "$V/Contents/Info.plist" "$S/Info.plist" 2>/dev/null || printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$S/Info.plist"
+        plutil -convert xml1 "$S/Info.plist" 2>/dev/null
+        for kv in "CFBundleExecutable string $n" "CFBundlePackageType string BNDL" "CFBundleIdentifier string daisy.vst.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')"; do set -- $kv
+            /usr/libexec/PlistBuddy -c "Set :$1 $3" "$S/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$S/Info.plist" >/dev/null 2>&1
+        done
+        cp "$B/o/program" "$S/Helpers/$n-host"; strip -S "$S/Helpers/$n-host" 2>/dev/null
+        clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "$K/kit/m32/shim/vstshim.c" -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 \
+            || clang -bundle -O2 -mmacosx-version-min=11.0 "$K/kit/m32/shim/vstshim.c" -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 || { echo "SKIP $t: the shim did not build"; rm -rf "$B"; continue; }
+        codesign -s - -f "$S/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.vst" >/dev/null 2>&1
+        mkdir -p "$PLUG/VST"; rm -rf "$PLUG/VST/$n.vst"; mv "$B/$n.vst" "$PLUG/VST/$n.vst" || { echo "FAILED: could not install $n in $PLUG/VST"; exit 1; }
+        made="$made $n.vst"
+        # Audio Unit: an effect ('aufx') or, for a synth (effFlagsIsSynth), an instrument ('aumu') played by MIDI
+        autype=""; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && autype=aumu; [ -z "$autype" ] && [ "${nin:-0}" -gt 0 ] && autype=aufx
+        if [ -n "$autype" ]; then
+            C="$B/$n.component/Contents"; mkdir -p "$C/MacOS" "$C/Helpers" "$C/Resources"
+            cp -R "$V/Contents/Resources/." "$C/Resources/" 2>/dev/null; cp "$B/daisy-plugin.info" "$C/Resources/"   # what the unit tells hosts before its helper runs
+            cat > "$C/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$n</string>
+<key>CFBundleIdentifier</key><string>daisy.au.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')</string>
+<key>CFBundleName</key><string>$n</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>1.0</string>
+<key>AudioComponents</key><array><dict>
+<key>type</key><string>$autype</string><key>subtype</key><string>$id</string><key>manufacturer</key><string>$manu</string>
+<key>name</key><string>${vendor:-DAISY}: $n</string><key>description</key><string>$n (converted 32-bit plug-in)</string>
+<key>version</key><integer>65536</integer><key>factoryFunction</key><string>M32AUFactory</string>
+</dict></array>
+</dict></plist>
+PLIST
+            cp "$B/o/program" "$C/Helpers/$n-host"; strip -S "$C/Helpers/$n-host" 2>/dev/null
+            if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "$K/kit/m32/shim/aushim.c" -framework AudioToolbox -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1 \
+               || clang -bundle -O2 -mmacosx-version-min=11.0 "$K/kit/m32/shim/aushim.c" -framework AudioToolbox -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; then
+                codesign -s - -f "$C/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.component" >/dev/null 2>&1
+                mkdir -p "$PLUG/Components"; rm -rf "$PLUG/Components/$n.component"; mv "$B/$n.component" "$PLUG/Components/$n.component" && made="$made $n.component"
+                echo "AU $n $autype $id $manu"
+            fi
+        fi
+        rm -rf "$B"; done_n=$((done_n + 1))
+    done
+    rm -rf "$W"
+    [ $done_n -gt 0 ] || { echo "FAILED: none of these plug-ins could be converted"; exit 1; }
+    killall -9 AudioComponentRegistrar >/dev/null 2>&1    # the system rereads the Components folder
+    echo "PROGRESS 100"; echo "DONE $PLUG ($done_n plug-ins:$made)"; exit 0
+fi
 # ---- an old 32-bit Mac program: an .app (or a disk image holding one) whose code is 32-bit Intel only ----
 MA="$1"; DMG=""
 case "$1" in *.[dD][mM][gG])
@@ -47,14 +135,29 @@ if [ -d "$MA/Contents/MacOS" ]; then
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
     echo "STAGE Reading $t"; echo "PROGRESS 5"
     main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MA/Contents/Info.plist" 2>/dev/null); ok=""; any32=""; has64=""
-    for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
-        [ -f "$x" ] || continue; ar=$(lipo -archs "$x" 2>/dev/null) || continue
-        case " $ar " in *" x86_64 "*|*" arm64 "*) has64=1; continue;; esac
-        case " $ar " in *" i386 "*) ;; *) continue;; esac
-        any32=1; thin="$B/thin"; case "$ar" in i386) cp "$x" "$thin";; *) lipo -thin i386 "$x" -o "$thin" || continue;; esac
-        echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
-        if MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ]; then ok=1; break; fi
-        rm -rf "$B/o"
+    # The libraries the app ships inside it (Frameworks): rewritten with the program, 32-bit Intel ones only.
+    libs=(); k=0; kind=""
+    while IFS= read -r f; do
+        ar=$(lipo -archs "$f" 2>/dev/null) || continue; case " $ar " in *" i386 "*) ;; *) continue;; esac
+        k=$((k + 1)); lt="$B/lib$k"; case "$ar" in i386) cp "$f" "$lt";; *) lipo -thin i386 "$f" -o "$lt" || continue;; esac; libs+=(--lib "$lt")
+    done < <(find "$MA/Contents/Frameworks" -type f -perm -u+x 2>/dev/null | grep -v '/Headers/\|/Resources/' | sort -u)
+    # First pass: an SDL game anywhere in the bundle (an SDL game often ships a Cocoa launcher as the bundle's main
+    # program). Second pass: the bundle's own program as a Cocoa or Carbon app, with its libraries.
+    for pass in sdl app; do
+        for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
+            [ -f "$x" ] || continue; ar=$(lipo -archs "$x" 2>/dev/null) || continue
+            case " $ar " in *" x86_64 "*|*" arm64 "*) has64=1; continue;; esac
+            case " $ar " in *" i386 "*) ;; *) continue;; esac
+            any32=1; thin="$B/thin"; case "$ar" in i386) cp "$x" "$thin";; *) lipo -thin i386 "$x" -o "$thin" || continue;; esac
+            echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
+            if [ $pass = sdl ]; then
+                M32_REQUIRE_SDL=1 MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; break 2; }
+            else
+                MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" "${libs[@]}" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; kind=app; break 2; }
+                rm -rf "$B/o"; break                  # an app is its bundle's own program, not a helper beside it
+            fi
+            rm -rf "$B/o"
+        done
     done
     cp "$B/build.log" "$K/last-build.log" 2>/dev/null
     if [ -z "$ok" ]; then
@@ -64,16 +167,29 @@ if [ -d "$MA/Contents/MacOS" ]; then
     fi
     echo "STAGE Building the Mac app"; echo "PROGRESS 90"
     mkdir -p "$B/$n.app/Contents/MacOS" "$B/$n.app/Contents/Resources" "$B/data"
-    cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"; cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
-    printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"
+    if [ "$kind" = app ]; then       # a Cocoa or Carbon app: its own Info.plist (document types, main nib) and resources
+        cp -R "$MA/Contents/Resources/." "$B/$n.app/Contents/Resources/" 2>/dev/null; cp "$MA/Contents/Info.plist" "$B/$n.app/Contents/Info.plist"
+        plutil -convert xml1 "$B/$n.app/Contents/Info.plist" 2>/dev/null
+        for kv in "CFBundleExecutable string $n" "LSMinimumSystemVersion string 13.0"; do set -- $kv
+            /usr/libexec/PlistBuddy -c "Set :$1 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
+        done
+        /usr/libexec/PlistBuddy -c "Delete :LSRequiresCarbon" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
+    else
+        cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
+        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    fi
     echo "STAGE Finishing"; echo "PROGRESS 97"
-    rm -rf "$B/o" "$B/thin" "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
+    rm -rf "$B/o" "$B/thin" "$B"/lib[0-9]* "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
     rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
-    # the app's own icon: the largest .icns its bundle carried (now in data); DAISY's only when it had none
-    ic=$(ls -S "$D/data"/*.icns 2>/dev/null | head -1); [ -n "$ic" ] || ic="$R/daisy.icns"
-    [ -f "$ic" ] && cp "$ic" "$t.app/Contents/Resources/AppIcon.icns" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    # the app's own icon: an app bundle keeps its own Info.plist and icon; an SDL game gets the largest .icns its bundle
+    # carried (now in data); DAISY's only when there is none
+    if [ "$kind" != app ]; then
+        ic=$(ls -S "$D/data"/*.icns 2>/dev/null | head -1); [ -n "$ic" ] || ic="$R/daisy.icns"
+        [ -f "$ic" ] && cp "$ic" "$t.app/Contents/Resources/AppIcon.icns" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    fi
     strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"; exit 0
 fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"

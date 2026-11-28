@@ -26,7 +26,7 @@ INDIRECT_LOCAL, INDIRECT_ABS = 0x80000000, 0x40000000
 class MachO:
     """A thin 32-bit Mach-O image with the interface rewrite.Rewriter expects (addresses are the file's own: base 0)."""
 
-    def __init__(self, path):
+    def __init__(self, path, slide=0):
         self.path = path
         self.b = b = bytearray(open(path, 'rb').read())
         magic, cpu, _, ftype, ncmds, _, self.flags = struct.unpack_from('<IiiIIII', b, 0)
@@ -48,7 +48,7 @@ class MachO:
                     name = b[s:s + 16].rstrip(b'\0').decode()
                     addr, ssize, off, _, reloff, nreloc, fl, r1, r2 = struct.unpack_from('<IIIIIIIII', b, s + 32)
                     zero = (fl & 0xff) in (1, 12)                    # zero-fill: no bytes in the file
-                    code = seg == '__TEXT' and (fl & 0x80000400) and (fl & 0xff) == 0
+                    code = seg == '__TEXT' and (fl & 0x80000400) and (fl & 0xff) in (0, 0xb)   # regular or coalesced (__textcoal_nt: pc thunks)
                     self.sections.append((f'{seg},{name}', addr, ssize, 0 if zero else ssize, off, 0x20000000 if code else 0))
                     self.msects.append(dict(seg=seg, name=name, addr=addr, size=ssize, type=fl & 0xff, r1=r1, r2=r2))
                 if seg == '__TEXT':
@@ -83,6 +83,8 @@ class MachO:
                         continue                                      # scattered: a difference of two addresses
                     if (info >> 25) & 3 == 2 and not (info >> 24) & 1 and (info >> 28) == 0:
                         self.relocs.add(addr)
+        if slide:
+            self.move(slide)
         # defined symbols in code: what other images and the loader may call by name
         code_sects = {i + 1 for i, s in enumerate(self.sections) if s[5]}
         self.exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and s in code_sects and not t & 0xe0}
@@ -97,6 +99,25 @@ class MachO:
                     n = self._indirect_name(s['r1'] + k)
                     if n:
                         self.slots[s['addr'] + 4 * k] = (n, s['type'] == S_LAZY)
+
+    def move(self, slide):
+        """Place an image that was built to be moved (a plug-in bundle, a library linked at address 0) 'slide' bytes
+        higher: every address it records moves, and each pointer its relocations name is adjusted in the bytes
+        (self.b, which the build then embeds instead of the file)."""
+        for a in self.relocs:
+            o = self.off(a)
+            if o is not None:
+                struct.pack_into('<I', self.b, o, (struct.unpack_from('<I', self.b, o)[0] + slide) & 0xffffffff)
+        self.relocs = {a + slide for a in self.relocs}
+        self.sections = [(n, va + slide, vs, rs, rp, ch) for n, va, vs, rs, rp, ch in self.sections]
+        for m in self.msects:
+            m['addr'] += slide
+        self.segments = [(sg, va + slide, vs, fo, fs) for sg, va, vs, fo, fs in self.segments]
+        self.text_vmaddr += slide
+        if self.entry_rva is not None:
+            self.entry_rva += slide
+        self.syms = [(n, t, sc, d, v + slide if t & 0x0e == 0x0e else v) for n, t, sc, d, v in self.syms]
+        self.slide = slide
 
     def _indirect_name(self, i):
         if i >= len(self.indirect) or self.indirect[i] & (INDIRECT_LOCAL | INDIRECT_ABS):
@@ -213,6 +234,9 @@ class MRewriter(Rewriter):
         # Candidates: pointers the image holds into its own code (relocations), then the code position-independent
         # sequences name: jump tables and function addresses formed from the function's own address.
         cands = {img.u32(r) for r in img.relocs if img.u32(r) is not None}
+        # A relocated word into code is a real pointer the linker recorded (a vtable entry, a callback): it is
+        # trusted like an address the code forms, even where the function keeps no frame pointer.
+        reloc_code = {c for c in cands if img.is_exec(c)}
         # Images linked for a fixed address list no such pointers, so every aligned word of data that holds a code
         # address is tried too. A wrong guess only decodes bytes nobody runs: data is never changed by this.
         lo, hi = img.text_range()
@@ -223,7 +247,7 @@ class MRewriter(Rewriter):
                 v = struct.unpack_from('<I', img.b, rp + k)[0]
                 if lo <= v < hi:
                     cands.add(v)
-        pointed = set()                 # addresses the code itself forms: trusted without a function start
+        pointed = set(reloc_code)       # addresses the code itself forms (or relocations name): trusted without a function start
         late = set()                    # data words that look like code addresses but not like function starts
         for _pass in range(12):
             pointed |= self.pic_targets(); cands |= pointed
@@ -278,6 +302,9 @@ class MRewriter(Rewriter):
         """Walk decoded code in address order tracking which register holds the function's own address, and collect
         code addresses formed from it: lea reg, [pic + d] and jump tables (mov/add reg, [pic + idx*4 + d])."""
         img, out, pic = self.pe, set(), {}
+        if not hasattr(self, 'jtables'):
+            self.jtables = set()        # jump tables found inside code: data, never decoded as instructions
+        tab = {}                        # registers and stack slots holding an absolute address made from the pc (lea [pc + d])
         skip_pop = None
         fn_pc = None                    # the address the current function last took of itself
         self.npc = 0
@@ -289,7 +316,7 @@ class MRewriter(Rewriter):
             # The register is known from where the function takes its address until the next function begins. A
             # function has several returns and undecoded padding inside it, so neither of those ends the knowledge.
             if m == 'push' and insn.op_str == 'ebp' and nxt in self.insns and self.insns[nxt].mnemonic == 'mov' and self.insns[nxt].op_str == 'ebp, esp':
-                pic = {}; fn_pc = None
+                pic = {}; tab = {}; fn_pc = None
             if m == 'call' and ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm
                 reg = self.is_pc_thunk(t)
@@ -305,8 +332,12 @@ class MRewriter(Rewriter):
                 continue
             if m == 'call':
                 for r in ('eax', 'ecx', 'edx'): pic.pop(r, None)
+            if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in tab:
+                tab[self.cs.reg_name(ops[0].reg)] = tab[self.cs.reg_name(ops[1].reg)]; pic.pop(self.cs.reg_name(ops[0].reg), None)
+                continue
             if m == 'mov' and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and self.cs.reg_name(ops[1].reg) in pic:
                 pic[self.cs.reg_name(ops[0].reg)] = pic[self.cs.reg_name(ops[1].reg)]      # the address is kept in another register
+                tab.pop(self.cs.reg_name(ops[0].reg), None)
                 continue
             # ... or parked in a stack slot and read back later (the slot is named by its text, e.g. "ebp-0x18")
             if m == 'mov' and len(ops) == 2 and X.X86_OP_MEM in (ops[0].type, ops[1].type) and X.X86_OP_REG in (ops[0].type, ops[1].type):
@@ -316,9 +347,14 @@ class MRewriter(Rewriter):
                     if mo is ops[0]:
                         if rn in pic: pic[slot] = pic[rn]
                         else: pic.pop(slot, None)
+                        if rn in tab: tab[slot] = tab[rn]
+                        else: tab.pop(slot, None)
+                        continue
+                    if slot in tab:
+                        tab[rn] = tab[slot]; pic.pop(rn, None)
                         continue
                     if slot in pic:
-                        pic[rn] = pic[slot]
+                        pic[rn] = pic[slot]; tab.pop(rn, None)
                         continue
             # code linked for a fixed address: a table of absolute code addresses indexed by a register
             for op in ops:
@@ -331,8 +367,8 @@ class MRewriter(Rewriter):
                         out.add(e)
             if len(ops) != 2 or ops[1].type != X.X86_OP_MEM:
                 # any other instruction that writes a register ends what was known about it
-                if ops and ops[0].type == X.X86_OP_REG and m not in ('cmp', 'test', 'push') and rva != skip_pop:
-                    pic.pop(self.cs.reg_name(ops[0].reg), None)
+                if ops and ops[0].type == X.X86_OP_REG and m not in ('cmp', 'test', 'push') and rva != skip_pop and not self.epilogue_pop(insn, nxt):
+                    pic.pop(self.cs.reg_name(ops[0].reg), None); tab.pop(self.cs.reg_name(ops[0].reg), None)
                 continue
             mem = ops[1].mem
             base = self.cs.reg_name(mem.base) if mem.base else None
@@ -341,6 +377,25 @@ class MRewriter(Rewriter):
                 a = (pic[base] + mem.disp) & 0xffffffff
                 if img.is_exec(a):
                     out.add(a)
+                tab[self.cs.reg_name(ops[0].reg)] = a; pic.pop(self.cs.reg_name(ops[0].reg), None)
+                continue
+            # The same table with its address made earlier and kept (often parked on the stack): the entry is loaded
+            # from [T + index*4], the pc register is added, and the result is jumped to.
+            if m == 'mov' and base in tab and idx and mem.scale == 4 and ops[0].type == X.X86_OP_REG:
+                dst = ops[0].reg; q1 = self.insns.get(nxt); q2 = self.insns.get(nxt + q1.size) if q1 is not None else None
+                if q1 is not None and q1.mnemonic == 'add' and len(q1.operands) == 2 and q1.operands[0].type == X.X86_OP_REG and q1.operands[0].reg == dst \
+                        and q1.operands[1].type == X.X86_OP_REG and self.cs.reg_name(q1.operands[1].reg) in pic \
+                        and q2 is not None and q2.mnemonic == 'jmp' and q2.operands[0].type == X.X86_OP_REG and q2.operands[0].reg == dst:
+                    tbl = (tab[base] + mem.disp) & 0xffffffff; pcv = pic[self.cs.reg_name(q1.operands[1].reg)]
+                    self.jtables.add(tbl)
+                    for k in range(4096):
+                        e = img.u32(tbl + 4 * k)
+                        if e is None:
+                            break
+                        a = (pcv + e) & 0xffffffff
+                        if not img.is_exec(a) or abs(a - rva) > 0x20000:
+                            break
+                        out.add(a)
             # A jump table of this kind is unmistakable: an entry is loaded (or added) from [R + index*4 + d], R is
             # added to it, and the result is jumped to. R holds the address the function took of itself, whichever
             # register that has moved to, so the value used is the function's own-address point, not a tracked register.
@@ -372,7 +427,25 @@ class MRewriter(Rewriter):
                             self.sure.add(a)
             if ops[0].type == X.X86_OP_REG and m != 'cmp':
                 pic.pop(self.cs.reg_name(ops[0].reg), None)            # the destination no longer holds the address
-        return out
+                tab.pop(self.cs.reg_name(ops[0].reg), None)
+        return out - self.jtables
+
+    def epilogue_pop(self, insn, nxt):
+        """A pop in an early return's epilogue (only pops, leave or a stack adjust until ret): the code that follows it
+        in the address order is another path of the same function, where the register still holds what it held."""
+        if insn.mnemonic != 'pop':
+            return False
+        a = nxt
+        for _ in range(6):
+            q = self.insns.get(a)
+            if q is None:
+                return False
+            if q.mnemonic == 'ret':
+                return True
+            if q.mnemonic not in ('pop', 'leave') and not (q.mnemonic == 'add' and q.op_str.startswith('esp')):
+                return False
+            a += q.size
+        return False
 
     def emit_insn(self, rva, insn, nxt):
         m, ops = insn.mnemonic, insn.operands
@@ -465,13 +538,17 @@ class MRewriter(Rewriter):
         w(f'{self.prefix}_slots:\n')
         for a in sorted(img.slots):
             w(f'    .quad {self.prefix}_n{idx[img.slots[a][0]]}, {a:#x}\n')
-        w(f'{self.prefix}_exports:\n')
-        for n in sorted(img.exports):
-            if img.exports[n] in self.insns:
-                w(f'    .quad 0, {self.L(img.exports[n])}\n')
+        exps = [n for n in sorted(img.exports) if img.exports[n] in self.insns]
+        w('.section __TEXT,__cstring\n')
+        for k, n in enumerate(exps):
+            w(f'{self.prefix}_x{k}: .asciz "{n}"\n')
+        w(f'.data\n.p2align 3\n{self.prefix}_exports:\n')
+        for k, n in enumerate(exps):                                  # name, original address: other images bind to these
+            w(f'    .quad {self.prefix}_x{k}, {img.exports[n]:#x}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
         w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
-          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n')
+          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n'
+          f'    .quad {self.prefix}_exports, {len(exps)}, {img.text_vmaddr:#x}\n')     # the image's own header is at its __TEXT address
         self.stats['stubs'] = ns
         self.stats['slots'] = len(img.slots)
 
@@ -504,8 +581,39 @@ def find_sdl_main(img, rw):
     return None
 
 
+def find_c_main(img, rw):
+    """A plain C or Cocoa program: its main, by symbol when the image has one, else the own-code call that start's
+    helper makes just before it calls exit (crt1: start -> _start -> exit(main(argc, argv, envp)))."""
+    for n, t, _, _, v in img.syms:
+        if n == '_main' and t & 0x0e == 0x0e and not t & 0xe0 and v in rw.insns:
+            return v
+    exits = {a for a, n in img.stubs.items() if n == '_exit'}
+
+    def calls(f):
+        out, a = [], f
+        for _ in range(600):
+            insn = rw.insns.get(a)
+            if insn is None or insn.mnemonic in ('ret', 'hlt'):
+                break
+            if insn.mnemonic == 'call' and insn.operands[0].type == X.X86_OP_IMM:
+                out.append(insn.operands[0].imm)
+            a += insn.size
+        return out
+    for f in [img.entry_rva] + calls(img.entry_rva)[:2]:
+        cs = calls(f)
+        for i, t in enumerate(cs):
+            if t in exits:
+                own = [c for c in cs[:i] if c not in img.stubs and not rw.is_pc_thunk(c) and c in rw.insns]
+                if own:
+                    return own[-1]
+    return None
+
+
 def main():
-    img = MachO(sys.argv[1])
+    slide = 0
+    if '--slide' in sys.argv:
+        k = sys.argv.index('--slide'); slide = int(sys.argv[k + 1], 0); del sys.argv[k:k + 2]
+    img = MachO(sys.argv[1], slide)
     if '--imports' in sys.argv:
         by = {}
         for n in sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()}):
@@ -530,7 +638,8 @@ def main():
         bad += len(v)
     print(f'  problems total: {bad}')
     m = find_sdl_main(img, rw)
-    print(f'  main: {m:#x} (SDL_main)' if m else f'  main: {img.entry_rva:#x} (entry)')
+    c = None if m or img.is_dylib else find_c_main(img, rw)
+    print(f'  main: {m:#x} (SDL_main)' if m else f'  main: {c:#x} (main)' if c else f'  main: {img.entry_rva or 0:#x} (entry)')
 
 
 if __name__ == '__main__':

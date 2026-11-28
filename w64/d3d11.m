@@ -507,6 +507,8 @@ M(IDXGISwapChain, GetFullscreenState, uint32_t, obj *s, int *f, obj **t) { if (f
 static id<MTLRenderPipelineState> g_blitp;
 /* the back buffer drawn over the whole drawable: converts the pixel format and scales to the window's size */
 int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>));
+static id<MTLCommandBuffer> g_pcb;   /* Direct3D 12 presents into its own command buffer */
+extern id<MTLFence> pe2_present_fence;
 static void present_draw(id<MTLTexture> src, id<MTLTexture> dst) {
     static MTLPixelFormat pf; if (g_blitp && pf != dst.pixelFormat) { [g_blitp release]; g_blitp = nil; }
     if (!g_blitp) {
@@ -521,7 +523,7 @@ static void present_draw(id<MTLTexture> src, id<MTLTexture> dst) {
         if (!g_blitp) { static int said; if (!said++) fprintf(stderr, "d3d11: present pipeline failed: %s\n", e.localizedDescription.UTF8String); return; }
     }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> r = [cb() renderCommandEncoderWithDescriptor:rp]; [r setRenderPipelineState:g_blitp]; [r setFragmentTexture:src atIndex:0]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding];
+    id<MTLRenderCommandEncoder> r = [(g_pcb ? g_pcb : cb()) renderCommandEncoderWithDescriptor:rp]; if (pe2_present_fence) [r waitForFence:pe2_present_fence beforeStages:MTLRenderStageFragment]; [r setRenderPipelineState:g_blitp]; [r setFragmentTexture:src atIndex:0]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding];
 }
 M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s->priv) return present12(s, sync, fl); @autoreleasepool { end_enc(); if (fl & 1) return 0; s->layer.displaySyncEnabled = sync != 0; static uint64_t n, t0; id<CAMetalDrawable> dr = pe2_present_surface(s->layer, s->back->tex, cb(), present_draw) ? nil : [s->layer nextDrawable];   /* frames reach the window as IOSurfaces (d9glue.m) */ n++; if (n == 60) fprintf(stderr, "d3d11: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d11: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
     if (dr) { MTLPixelFormat p = s->back->tex.pixelFormat; id<MTLTexture> src = s->back->tex;

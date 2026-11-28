@@ -74,26 +74,27 @@ CAMetalLayer *pe2_window_layer(gp h) {
 #import <objc/runtime.h>
 @interface PE2Ring : NSObject { @public IOSurfaceRef s[3]; id<MTLTexture> t[3]; int n, w, h; MTLPixelFormat f; } @end
 @implementation PE2Ring - (void)dealloc { for (int i = 0; i < 3; i++) { if (s[i]) CFRelease(s[i]); [t[i] release]; } [super dealloc]; } @end
+id<MTLFence> pe2_present_fence;   /* set by a caller whose frame is finished behind a fence (Direct3D 12) */
 int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>)) {   /* draw: converts other formats */
     static char key; PE2Ring *r = objc_getAssociatedObject(ly, &key);
     int w = (int)src.width, h = (int)src.height; MTLPixelFormat f = src.pixelFormat;
-    int copy = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; if (!copy && !draw) return 0;   /* other formats need a drawing pass */
+    int copy = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; if (!copy && !draw) { static int said; if (!said++) fprintf(stderr, "d3d: frames in format %lu cannot be shown through IOSurfaces\n", (unsigned long)f); return 0; }   /* other formats need a drawing pass */
     if (!copy) f = MTLPixelFormatBGRA8Unorm;
     if (!r || r->w != w || r->h != h || r->f != f) {
         r = [[PE2Ring new] autorelease]; r->w = w; r->h = h; r->f = f;
         for (int i = 0; i < 3; i++) {
             NSDictionary *pr = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
-            r->s[i] = IOSurfaceCreate((__bridge CFDictionaryRef)pr); if (!r->s[i]) return 0;
+            r->s[i] = IOSurfaceCreate((__bridge CFDictionaryRef)pr); if (!r->s[i]) { fprintf(stderr, "d3d: IOSurface %dx%d not made\n", w, h); return 0; }
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             d.storageMode = cb.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
-            r->t[i] = [cb.device newTextureWithDescriptor:d iosurface:r->s[i] plane:0]; if (!r->t[i]) return 0;
+            r->t[i] = [cb.device newTextureWithDescriptor:d iosurface:r->s[i] plane:0]; if (!r->t[i]) { fprintf(stderr, "d3d: no texture on IOSurface %dx%d format %lu\n", w, h, (unsigned long)f); return 0; }
         }
         objc_setAssociatedObject(ly, &key, r, OBJC_ASSOCIATION_RETAIN);
         dispatch_async(dispatch_get_main_queue(), ^{ ly.contentsGravity = kCAGravityResize; });
         fprintf(stderr, "d3d: frames shown through IOSurfaces %dx%d\n", w, h);
     }
     int i = r->n++ % 3; if (!copy) draw(src, r->t[i]);
-    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; if (pe2_present_fence) [e waitForFence:pe2_present_fence];
     if (copy) [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:r->t[i] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     if (!cb.device.hasUnifiedMemory) [e synchronizeResource:r->t[i]];   /* a discrete GPU writes the surface's memory only when asked */
     [e endEncoding];

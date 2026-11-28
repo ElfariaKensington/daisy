@@ -1,10 +1,11 @@
 /* The standard controls, drawn by us. Included by win.h. */
 /* WM_PRINTCLIENT / WM_PRINT: the control paints into the caller's DC (wParam) instead of the screen. Programs that
    double-buffer a subclassed control (Notepad++ tab and status bars) send it with a memory DC and blit the result;
-   ignoring it left those bars black. Every CTL proc gets it: the body's own WM_PAINT code runs with that DC. */
+   ignoring it left those bars black. Every CTL proc gets it: the body's own WM_PAINT code runs with that DC. A WM_PAINT
+   whose wParam is a DC means the same (Delphi's double-buffered TToolBar paints this way; ignoring it drew the strip black). */
 static __thread gdc *g_pdc; static __thread w64win *g_pw;
 #define CTL(n) static WINAPI64 int64_t n##_body(w64win *w, uint32_t m, uint64_t wp, int64_t lp); \
-    static WINAPI64 int64_t n(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if ((m == 0x318 || m == 0x317) && wp) { gdc *od = g_pdc; w64win *ow = g_pw; \
+    static WINAPI64 int64_t n(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if ((m == 0x318 || m == 0x317 || m == 0xf) && wp) { gdc *od = g_pdc; w64win *ow = g_pw; \
         g_pdc = (gdc *)wp; g_pw = w; n##_body(w, 0xf, 0, 0); g_pdc = od; g_pw = ow; return 0; } return n##_body(w, m, wp, lp); } \
     static WINAPI64 int64_t n##_body(w64win *w, uint32_t m, uint64_t wp, int64_t lp)
 static int64_t cmdn(w64win *w, int code) { w64win *p = w->parent ? w->parent : w->owner; return p ? wsend(p, 0x111, (uint64_t)(uint16_t)w->id | (uint64_t)code << 16, (int64_t)w) : 0; }

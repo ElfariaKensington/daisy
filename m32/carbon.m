@@ -604,22 +604,11 @@ MAC(RunStandardAlert)       { NSAlert *al = O(a[0]); NSModalResponse r = al ? [a
 MAC(FPShowHideFontPanel)    { NSFontPanel *p = [NSFontPanel sharedFontPanel]; if (p.visible) [p orderOut:nil]; else [p orderFront:nil]; return 0; }
 MAC(FPIsFontPanelVisible)   { return [NSFontPanel sharedFontPanelExists] && [NSFontPanel sharedFontPanel].visible; }
 MAC(SetFontInfoForSelection){ return 0; }
-MAC(NavGetDefaultDialogOptions) { if (a[0]) memset(P(a[0]), 0, 64); return 0; }
-MAC(NavChooseFile)          { return (uint32_t)userCanceledErr; }   /* no open panel yet: the program sees the user cancel */
-MAC(NavDisposeReply)        { return 0; }
 MAC(GetProcessBundleLocation) { CFURLRef u = CFBundleCopyBundleURL(CFBundleGetMainBundle()); Boolean ok = u && CFURLGetFSRef(u, P(a[1])); if (u) CFRelease(u); return ok ? 0 : (uint32_t)fnfErr; }
 MAC(GetIconRefFromFile)     { if (a[1]) *(uint32_t *)P(a[1]) = 0; return (uint32_t)fnfErr; }
 MAC(FSNewAlias)             { if (a[2]) *(uint32_t *)P(a[2]) = 0; return (uint32_t)paramErr; }
 MAC(FSResolveAlias)         { return (uint32_t)fnfErr; }
-MAC(FSpMakeFSRef)           { return (uint32_t)fnfErr; }
-MAC(FSpGetFInfo)            { return (uint32_t)fnfErr; }
-MAC(FSpSetFInfo)            { return 0; }
 MAC(CloseComponent)         { return 0; }
-MAC(AECountItems)           { if (a[1]) *(int32_t *)P(a[1]) = 0; return (uint32_t)errAEDescNotFound; }
-MAC(AECreateDesc)           { return (uint32_t)errAEDescNotFound; }
-MAC(AEDisposeDesc)          { return 0; }
-MAC(AEGetNthPtr)            { return (uint32_t)errAEDescNotFound; }
-MAC(AEGetParamDesc)         { return (uint32_t)errAEDescNotFound; }
 /* QuickTime movies and the Sound Manager do not exist in 64-bit: the program is told sound files cannot be opened
    and that there is no sound channel, which programs of the time handled as "no sound" */
 MAC(EnterMovies)            { return 0; }

@@ -316,6 +316,7 @@ class Rewriter:
         # Delphi exception handlers: an address the program takes (push, or mov into its frame record) of a 5-byte
         # "jmp HandleXxx" is read back at +5 (the finally/except code, or the "on E: X" table), so it stays the
         # original address; the code at handler + 5 is decoded so a branch there can be mapped.
+        reloc_targets = {pe.u32(x) for x in pe.relocs}
         for r in sorted(self.insns):
             ins = self.insns[r]
             if not ins.imm_offset or r + ins.imm_offset not in pe.relocs: continue
@@ -323,16 +324,40 @@ class Rewriter:
             j = self.insns.get(h)
             if j is None or flow_mn(j.mnemonic) != 'jmp' or j.size != 5 or j.bytes[0] != 0xe9: continue
             self.seh.add(h)
+            # handler + 5 is the finally/except code, except for an "on E: X do" handler, where it is a table:
+            # {count, then count x (class or 0, handler)} with the handlers relocated
+            n = pe.u32(h + 5)
+            if n is not None and 1 <= n <= 256 and h + 13 in pe.relocs and (h + 9 in pe.relocs or pe.u32(h + 9) == 0): continue
             if h + 5 not in self.insns and pe.is_exec(h + 5):
                 new = self.decode_from(h + 5, speculative=True)
                 if new is not None: self.commit(new)
             if h + 5 in self.insns: self.entries.add(h + 5)
+            # try/finally: the code after "jmp HandleFinally; jmp finally" is where execution goes on; the program pushes
+            # its address and jumps there through a register, so it is code even when the speculative decode refuses
+            # it (it often ends in a call that never returns, followed by padding)
+            j5 = self.insns.get(h + 5)
+            if j5 is not None and flow_mn(j5.mnemonic) == 'jmp':
+                c = h + 5 + j5.size
+                if c not in self.insns and c + pe.base in reloc_targets and pe.is_exec(c):
+                    self.commit(self.decode_from(c)); self.entries.add(c)
         while self.pending_calls:                     # direct callees of the code decoded there
             todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
             for c in todo:
                 self.commit(self.decode_from(c)); self.entries.add(c)
+        # an address the code reads or writes as memory ([X], [X + reg*4]) is data, even where its bytes were also
+        # decoded as instructions (a constant set or table in the code section); pointers to it stay original
+        for r, ins in self.insns.items():
+            if ins.disp_offset and r + ins.disp_offset in pe.relocs:
+                for op in ins.operands:
+                    if op.type == X.X86_OP_MEM and op.mem.disp and (op.mem.disp & 0xffffffff) == pe.u32(r + ins.disp_offset):
+                        self.data_targets.add((op.mem.disp & 0xffffffff) - pe.base)
         self.stats = dict(instructions=len(self.insns), entries=len(self.entries), reloc_starts_kept=kept,
                           reloc_starts_dropped=dropped)
+
+    def keep_original(self, t):
+        """an address that stays the original one wherever the program holds it (code immediates and data alike, so
+        comparisons between the two still match): exception handlers read at +5, constants and tables that are data"""
+        return t in self.seh or t in self.data_targets or self.pe.is_string_literal(t)
 
     def is_vmt(self, r):
         """r is a VMT's vmtSelfPtr: the class name field (r + 32) is a relocated pointer to a short string that is an
@@ -481,8 +506,7 @@ class Rewriter:
             self.code_imm = None
             if insn.imm_offset and rva + insn.imm_offset in pe.relocs:
                 v = pe.u32(rva + insn.imm_offset)
-                if v - pe.base in self.entries and v - pe.base in self.insns and not pe.is_string_literal(v - pe.base) \
-                        and v - pe.base not in self.seh and v - pe.base not in self.data_targets:
+                if v - pe.base in self.entries and v - pe.base in self.insns and not self.keep_original(v - pe.base):
                     self.code_imm = v
             try:
                 lines = self.emit_insn(rva, insn, nxt)
@@ -511,7 +535,7 @@ class Rewriter:
         w(f'.p2align 3\n_{self.prefix}_fixups:\n'); nf = 0
         for r in sorted(pe.relocs):
             v = pe.u32(r)
-            if v is not None and v - pe.base in self.entries and v - pe.base in self.insns and v - pe.base not in self.data_targets:
+            if v is not None and v - pe.base in self.entries and v - pe.base in self.insns and not self.keep_original(v - pe.base):   # the same address as the code's immediates hold
                 w(f'    .long {r + pe.base:#x}, 0\n    .quad {self.L(v - pe.base)}\n'); nf += 1
         self.stats['fixups'] = nf
         # module descriptor the loader reads: load base, entry points (for exports), code pointers in data

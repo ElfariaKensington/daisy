@@ -54,7 +54,8 @@ class PE64:
     def gs_sites(s):
         """cached by the file's own hash and this code's version"""
         import hashlib, pickle
-        c = os.environ.get('DAISY_CACHE') or os.path.expanduser('~/Library/Caches/DAISY');   # rewritten modules, kept by content os.makedirs(c, exist_ok=True); k = f'{c}/{hashlib.sha256(s.b).hexdigest()[:32]}.{GSVER}'
+        # rewritten modules are kept by content, in the user's caches
+        c = os.environ.get('DAISY_CACHE') or os.path.expanduser('~/Library/Caches/DAISY'); os.makedirs(c, exist_ok=True); k = f'{c}/{hashlib.sha256(s.b).hexdigest()[:32]}.{GSVER}'
         if os.path.exists(k): g, b, s.tables, s.indirect = pickle.load(open(k, 'rb')); return g, b
         g, b = s.gs_find(); pickle.dump((g, b, getattr(s, 'tables', 0), getattr(s, 'indirect', 0)), open(k + '.t', 'wb')); os.replace(k + '.t', k); return g, b
     def gs_find(s):

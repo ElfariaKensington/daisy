@@ -83,7 +83,14 @@ if [ ${#PLUGS[@]} -gt 0 ]; then
             HELPER="$B/o/$(printf '%s' "$t" | tr 'A-Z' 'a-z')"
             [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|FAILED|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
             ln -s ../data "$B/o/data"; DATA="$B/data";;
-        *)  echo "SKIP $t: 64-bit Windows plug-ins are converted by a later DAISY"; rm -rf "$B"; continue;;
+        win64)
+            echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+            "$PY" -I -B "$K/kit/tools/winplug.py" stage "$V" "$B/data" || { echo "SKIP $t: could not copy its files"; rm -rf "$B"; continue; }
+            MACOSX_DEPLOYMENT_TARGET=13.0 DAISY_HOST=local DAISY_OUT="$B/o" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$B/data" "$(basename "$V")" "$n" --plugin > "$B/build.log" 2>&1
+            HELPER="$B/o/$n.app/Contents/MacOS/$n"
+            [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|failed|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
+            ln -s "$B/o/data" "$(dirname "$HELPER")/data"; DATA="$B/o/data";;
+        *)  rm -rf "$B"; continue;;
         esac
         # the rewritten plug-in on its own, once: it must open and answer with its identity before it is installed
         info=$(cd "$(dirname "$HELPER")" && M32_VST_FRAMES=2048 M32_VST_INFO="$B/daisy-plugin.info" "$HELPER" 2>&1); id=$(printf '%s\n' "$info" | sed -n 's/^vst: AEffect at [^,]*, id \(....\),.*/\1/p' | head -1)

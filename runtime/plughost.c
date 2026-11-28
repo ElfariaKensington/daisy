@@ -41,7 +41,7 @@ static void thread_init(void) {
     *teb32(TEB_TID) = (uint32_t)pthread_mach_thread_np(pthread_self());
     pe2_thread_attach(1);
 }
-static uint32_t ed_open(void) { return w64_plug_open(ph_sh, (int)ph_sh->ed_w, (int)ph_sh->ed_h); }
+static uint64_t ed_open(void) { return w64_plug_open(ph_sh, (int)ph_sh->ed_w, (int)ph_sh->ed_h); }
 
 static int g_argc; static char **g_argv; static dispatch_semaphore_t g_ready;
 static void *plugin_thread(void *x) {

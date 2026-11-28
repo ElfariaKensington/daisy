@@ -75,7 +75,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
     [self call:[NSString stringWithFormat:@"daisy.chosen(%@,%@,%@)", js(u.lastPathComponent), js(size), js(kind)]];
 }
 - (void)choose {
-    NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game: its .exe, folder, installer or archive";
+    NSOpenPanel *p = [NSOpenPanel openPanel]; p.canChooseDirectories = YES; p.canChooseFiles = YES; p.message = @"Choose a Windows game or program (its .exe, folder, installer or archive), an old Mac app, or audio plug-ins (.vst, .dll, a folder or zip of them)";
     [p beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse r) { if (r == NSModalResponseOK) [self chosen:p.URL]; }];
 }
 - (void)convert {
@@ -89,7 +89,14 @@ static NSString *js(NSString *s) {   // a JSON string literal
     } then:^(int rc) { me.converting = NO;
         [all appendFormat:@"exit %d\n", rc];
         [all writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/DAISY/last-run.log"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSString *msg = me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
+        /* plug-ins: "DONE <Plug-Ins folder> (<n> plug-ins: A.vst A.component ...)"; Show opens that folder */
+        NSString *plugs = nil; NSRange pr = me.done ? [me.done rangeOfString:@" plug-ins:"] : NSMakeRange(NSNotFound, 0);
+        if (pr.location != NSNotFound) {
+            NSRange open = [me.done rangeOfString:@" (" options:NSBackwardsSearch range:NSMakeRange(0, pr.location)];
+            if (open.location != NSNotFound) { int n = [me.done substringFromIndex:open.location + 2].intValue; me.done = [me.done substringToIndex:open.location];
+                plugs = [NSString stringWithFormat:@"Done. %d plug-in%@ installed in %@ as VST and Audio Unit. Open your music app to use %@.", n, n == 1 ? @" is" : @"s are", me.done.stringByAbbreviatingWithTildeInPath, n == 1 ? @"it" : @"them"]; }
+        }
+        NSString *msg = plugs ?: me.done ? [NSString stringWithFormat:@"Done. %@ is in %@", me.done.lastPathComponent, me.done.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath]
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
     }];

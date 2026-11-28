@@ -25,8 +25,14 @@ G(AddFontMemResourceEx, void *, const void *p, uint32_t n, void *res, uint32_t *
     if (count) *count = 1; return (void *)next++; } }
 G(RemoveFontMemResourceEx, int, void *h) { (void)h; return 1; }       /* it stays registered: drawn text may still use it */
 static int add_font_file(const char *path) { @autoreleasepool { CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false); if (!u) return 0; CFErrorRef e = NULL; int ok = CTFontManagerRegisterFontsForURL(u, kCTFontManagerScopeProcess, &e) || (e && CFErrorGetCode(e) == kCTFontManagerErrorAlreadyRegistered); if (e) CFRelease(e); CFRelease(u); return ok; } }
-extern char *win2host(const char *) __attribute__((weak));   /* the 32-bit runtime's path map (64-bit programs: not linked) */
-G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !win2host) return 0; char w[1024]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; char *h = win2host(w); int ok = h && add_font_file(h); free(h); return ok; }
+#ifdef DAISY_W32
+extern char *win2host(const char *);              /* the 32-bit runtime's path map */
+static int font_path(const char *w, char *o, int n) { char *h = win2host(w); if (!h) return 0; snprintf(o, n, "%s", h); free(h); return 1; }
+#else
+int w64_hpath(const char *w, char *o, int n);       /* the 64-bit layer's (k32.c) */
+static int font_path(const char *w, char *o, int n) { return w64_hpath(w, o, n) > 0; }
+#endif
+G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
 G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
 G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)); }
 G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return mkfont(v[0], v[4], l[20], f); }

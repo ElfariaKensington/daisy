@@ -38,7 +38,7 @@ void m32_plug_input(const pipc_input *in);
 void m32_plug_place(int x, int y);
 void m32_plug_pump(void);
 void m32_plug_service_hook(void (*f)(int));
-static uint32_t ed_open(void) { return m32_plug_open(ph_sh, (int)ph_sh->ed_w, (int)ph_sh->ed_h); }
+static uint64_t ed_open(void) { return m32_plug_open(ph_sh, (int)ph_sh->ed_w, (int)ph_sh->ed_h); }
 
 int m32_plugin_host(void) {
     if (getenv("M32_SERVE")) ph_log_to_file();

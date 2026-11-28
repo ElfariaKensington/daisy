@@ -39,9 +39,13 @@ uint32_t w64_plug_open(pipc_shm *sh, int w, int h) {
     on_main(^{ if (o->win) { o->win.alphaValue = 0; o->win.ignoresMouseEvents = YES; o->win.hasShadow = NO; } });
     w_user32_ShowWindow(r, 4 /* SW_SHOWNOACTIVATE */);
     w64_plug_root = o;
+#ifdef DAISY_W32
     if ((uint64_t)(uintptr_t)r >= 0xc0000000ull) fprintf(stderr, "plug-in: the editor's parent window handle %p is not a 32-bit value\n", r);
+#endif
     return (uint32_t)(uintptr_t)r;
 }
+/* the same for a 64-bit plug-in, which takes the handle whole */
+uint64_t w64_plug_open64(pipc_shm *sh, int w, int h) { w64_plug_open(sh, w, h); return (uint64_t)(uintptr_t)w64_plug_root; }
 /* the plug-in's editor is made; the parent takes its size (it may have chosen a different one while opening) */
 void w64_plug_opened(int w, int h) {
     w64win *o = W(w64_plug_root); if (!o) return;

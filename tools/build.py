@@ -1,5 +1,7 @@
 # Rewrite a program's PE modules and link them with the runtime into one native macOS executable.
 #   build.py <gamedir> <outdir> <exe> <dll> ...
+#   build.py <gamedir> <outdir> <plugin.dll> --auto --plugin   a VST 2 plug-in DLL: the helper a converted plug-in's
+#                                                              shim starts (runtime/plughost.c), with the window layer
 import os, re, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,7 +93,8 @@ def gui_mode(paths):
     return False, (f'game runtime ({len(lack)} lacking: ' + ' '.join(lack) + ')') if lack else 'game runtime'
 
 def main():
-    gamedir, outdir, exe, dlls = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+    plugin = '--plugin' in sys.argv
+    gamedir, outdir, exe, dlls = sys.argv[1], sys.argv[2], sys.argv[3], [a for a in sys.argv[4:] if a != '--plugin']
     os.makedirs(outdir, exist_ok=True); optional = set()
     if dlls == ['--auto']:
         need, opt = auto_modules(gamedir, exe); dlls = need + opt; optional = {prefix(d) for d in opt}
@@ -125,13 +128,15 @@ def main():
         f.write('    {0, 0, 0}};\n')
         f.write(f'const char *pe2_program_exe = "{os.path.basename(find(gamedir, exe))}";\n')
     rt = os.path.join(HERE, 'runtime')
-    gui, why = gui_mode([j[0] for j in jobs]); print('window layer:', 'full (32-bit GUI)' if gui else 'classic', '-', why)
+    gui, why = gui_mode([j[0] for j in jobs])
+    if plugin: gui, why = True, 'a plug-in (its editor is a window)'
+    print('window layer:', 'full (32-bit GUI)' if gui else 'classic', '-', why)
     guifiles = {'gui32.m', 'gui32_font.m', 'w32glue.m'}
     srcs = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith(('.c', '.s', '.m'))
             and (f not in guifiles if not gui else f != 'user32.m')]
     objs = [j[3] + '.o' for j in jobs]
     exe_out = os.path.join(outdir, os.path.splitext(os.path.basename(exe))[0].lower())
-    cmd = CC + ['-O1', '-g', '-w'] + (['-DPE2_GUI32'] if gui else []) + ['-I', rt, f'-ffile-prefix-map={HERE}=.', f'-ffile-prefix-map={os.path.abspath(outdir)}=.', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
+    cmd = CC + ['-O1', '-g', '-w'] + (['-DPE2_GUI32'] if gui else []) + (['-DPE2_PLUGIN'] if plugin else []) + ['-I', rt, f'-ffile-prefix-map={HERE}=.', f'-ffile-prefix-map={os.path.abspath(outdir)}=.', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
           ['-Wl,-U,_pe2_layer_trace', '-Wl,-U,_pe2_present_surface',   # weak hooks of the 64-bit layer (w64/d9glue.m): absent here, so 0
            '-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w',   # without -no_fixup_chains a newer linker ignores the load address
           

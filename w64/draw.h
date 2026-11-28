@@ -1,9 +1,32 @@
 /* Drawing: bitmaps, brushes, pens, regions, text and copies, into memory bitmaps and windows. Included by font.m (it uses its fonts). */
-static gobj *g_one(int k) { gobj *o = calloc(1, sizeof *o); o->kind = k; return o; }
+/* the GDI objects that exist: DeleteObject frees only one of these. Programs delete an object twice (Windows answers
+   the second call with FALSE); freeing it twice gave its memory to two owners at once (measured: a plug-in's editor
+   overwrote the host's audio buffer table with zeros). An open-addressed set of pointers. */
+static pthread_mutex_t g_live_m = PTHREAD_MUTEX_INITIALIZER; static gobj **g_live; static uint32_t g_live_cap, g_live_used;
+#define LIVE_GONE ((gobj *)1)
+static uint32_t live_slot(gobj *o, uint32_t cap) { uint64_t h = (uint64_t)(uintptr_t)o; h ^= h >> 17; h *= 0x9e3779b97f4a7c15ull; return (uint32_t)(h >> 32) & (cap - 1); }
+static void live_put(gobj *o) {
+    pthread_mutex_lock(&g_live_m);
+    if ((g_live_used + 1) * 2 > g_live_cap) {          /* grow (and drop the tombstones) at half full */
+        uint32_t nc = g_live_cap ? g_live_cap * 2 : 1024; gobj **n = calloc(nc, sizeof *n); uint32_t used = 0;
+        for (uint32_t i = 0; i < g_live_cap; i++) if (g_live[i] && g_live[i] != LIVE_GONE) { uint32_t s = live_slot(g_live[i], nc); while (n[s]) s = (s + 1) & (nc - 1); n[s] = g_live[i]; used++; }
+        free(g_live); g_live = n; g_live_cap = nc; g_live_used = used;
+    }
+    uint32_t s = live_slot(o, g_live_cap); while (g_live[s] && g_live[s] != LIVE_GONE) s = (s + 1) & (g_live_cap - 1);
+    if (!g_live[s]) g_live_used++;
+    g_live[s] = o;
+    pthread_mutex_unlock(&g_live_m);
+}
+static int live_take(gobj *o) {
+    int r = 0; pthread_mutex_lock(&g_live_m);
+    if (g_live_cap) for (uint32_t s = live_slot(o, g_live_cap), k = 0; g_live[s] && k < g_live_cap; s = (s + 1) & (g_live_cap - 1), k++) if (g_live[s] == o) { g_live[s] = LIVE_GONE; r = 1; break; }
+    pthread_mutex_unlock(&g_live_m); return r;
+}
+static gobj *g_one(int k) { gobj *o = calloc(1, sizeof *o); o->kind = k; live_put(o); return o; }
 #define OK(o) ((uint64_t)(o) > 0x10000 && (uint64_t)(o) < 0xffff800000000000ull)
 /* ---- regions: lists of separate rectangles */
 gobj *w64_rg(int n, const int32_t *r) { gobj *o = g_one(6); if (n == 1 && (r[0] >= r[2] || r[1] >= r[3])) n = 0; o->nr = n; o->rr = malloc(16 * (n + 1)); if (n) memcpy(o->rr, r, 16 * n); return o; }
-void w64_rg_free(gobj *o) { if (o) { free(o->rr); free(o); } }
+void w64_rg_free(gobj *o) { if (o && live_take(o)) { free(o->rr); free(o); } }
 static void radd(gobj *o, int a, int b, int c, int d) { if (a >= c || b >= d) return; if (!(o->nr & 15)) o->rr = realloc(o->rr, 16 * (o->nr + 17)); int32_t *r = o->rr + 4 * o->nr++; r[0] = a; r[1] = b; r[2] = c; r[3] = d; }
 static int32_t rmax(int32_t a, int32_t b) { return a > b ? a : b; } static int32_t rmin(int32_t a, int32_t b) { return a < b ? a : b; }
 static gobj *rand_(const gobj *a, const gobj *b) { gobj *o = w64_rg(0, 0); for (int i = 0; i < a->nr; i++) for (int j = 0; j < b->nr; j++) { const int32_t *p = a->rr + 4 * i, *q = b->rr + 4 * j; radd(o, rmax(p[0], q[0]), rmax(p[1], q[1]), rmin(p[2], q[2]), rmin(p[3], q[3])); } return o; }
@@ -41,7 +64,8 @@ G(CreateDCA, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0
 G(CreateICW, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateCompatibleDC, void *, void *x) { gdc *d = w64_dc(0, 0, 0, 0); static gobj *one; if (!one) { one = bmp(1, -1, 1); one->stock = 1; } d->bmp = one; return d; }
 G(DeleteDC, int, gdc *d) { w64_dc_free(d); return 1; }
-G(DeleteObject, int, gobj *o) { if (!OK(o) || o->stock) return 1; if (o->kind == 1) { if (o->own) free(o->bits); } else if (o->kind == 6) free(o->rr); else if (o->kind != 2 && o->kind != 3 && o->kind != 5) return 1; o->kind = 0; free(o); return 1; }
+G(DeleteObject, int, gobj *o) { if (!OK(o)) return 1; if (!live_take(o)) return 1;   /* already deleted, or not an object this layer frees (fonts) */
+    if (o->stock) { live_put(o); return 1; } if (o->kind == 1) { if (o->own) free(o->bits); } else if (o->kind == 6) free(o->rr); else if (o->kind != 2 && o->kind != 3 && o->kind != 5) return 1; o->kind = 0; free(o); return 1; }
 G(CreateCompatibleBitmap, void *, gdc *d, int w, int h) { return bmp(w, -h, OK(d) && !d->win && d->bmp && d->bmp->bpp == 1 ? 1 : 32); }
 G(CreateBitmap, void *, int w, int h, uint32_t p, uint32_t b, const void *s) { if (b == 0) b = 32; gobj *o = bmp(w, -h, b); if (s) { int st = ((w * b + 15) / 16) * 2; for (int y = 0; y < abs(h); y++) memcpy(o->bits + (size_t)o->stride * y, (const uint8_t *)s + (size_t)st * y, st < o->stride ? st : o->stride); } return o; }
 G(CreateBitmapIndirect, void *, const uint8_t *b) { int32_t v[4]; memcpy(v, b, 16); uint16_t q[2]; memcpy(q, b + 16, 4); void *p; memcpy(&p, b + 24, 8); return w_gdi32_CreateBitmap(v[1], v[2], q[0], q[1], p); }
@@ -87,7 +111,6 @@ G(ExtCreatePen, void *, uint32_t s, uint32_t w, const uint32_t *b, uint32_t n, c
 G(GetStockObject, void *, int i) { return w64_stock(i); }
 G(SetDIBColorTable, uint32_t, gdc *d, uint32_t s, uint32_t n, const uint32_t *c) { if (d->bmp) for (uint32_t i = 0; i < n && s + i < 256; i++) d->bmp->pal[s + i] = c[i]; return n; }
 G(GetDIBColorTable, uint32_t, gdc *d, uint32_t s, uint32_t n, uint32_t *c) { if (d->bmp) for (uint32_t i = 0; i < n && s + i < 256; i++) c[i] = d->bmp->pal[s + i]; return n; }
-G(AddFontResourceExW, int, void *n, uint32_t f, void *r) { return 0; }
 G(GdiFlush, int, void) { return 1; }
 G(GetNearestColor, uint32_t, void *d, uint32_t c) { return c; }
 /* ---- pixels */
@@ -137,13 +160,18 @@ W64(msimg32, GradientFill, int, gdc *d, const uint8_t *v, uint32_t nv, const uin
 /* straight-alpha picture, scaled */
 void w64_argb(gdc *d, int x, int y, int w, int h, const uint32_t *px, int sw, int sh, int grey) { tgt t; if (!tg(d, &t) || w <= 0 || h <= 0 || !px) return; x += DX(d); y += DY(d); PIECES(d, t, x, y, x + w, y + h) for (int Y = cy0; Y < cy1; Y++) for (int X = cx0; X < cx1; X++) { uint32_t A = 0, R = 0, Gg = 0, B = 0, n = 0; int u0 = (X - x) * sw / w, u1 = (X - x + 1) * sw / w, v0 = (Y - y) * sh / h, v1 = (Y - y + 1) * sh / h; if (u1 <= u0) u1 = u0 + 1; if (v1 <= v0) v1 = v0 + 1; for (int v = v0; v < v1; v++) for (int u = u0; u < u1; u++) { uint32_t c = px[(size_t)v * sw + u], a = c >> 24; A += a; R += (c >> 16 & 255) * a; Gg += (c >> 8 & 255) * a; B += (c & 255) * a; n++; } if (!A) continue; R /= A; Gg /= A; B /= A; A /= n; if (grey) { R = Gg = B = (R * 30 + Gg * 59 + B * 11) / 200 + 110; A = A * 2 / 3; if (R > 255) R = Gg = B = 255; } uint32_t pm = (R * A / 255) << 16 | (Gg * A / 255) << 8 | B * A / 255; setpix(t.real, X, Y, over(pm, pix(t.real, X, Y), A)); } } }
 gobj *w64_icon(const uint8_t *p, uint32_t n) { @autoreleasepool { if (n < 40) return 0; gobj *o = g_one(8); if (p[0] == 0x89 && p[1] == 'P') { CFDataRef dt = CFDataCreate(NULL, p, n); CGDataProviderRef pv = CGDataProviderCreateWithCFData(dt); CGImageRef im = CGImageCreateWithPNGDataProvider(pv, NULL, false, kCGRenderingIntentDefault); CFRelease(dt); CGDataProviderRelease(pv); if (!im) { free(o); return 0; } o->w = (int)CGImageGetWidth(im); o->h = (int)CGImageGetHeight(im); o->px = calloc(o->w * o->h, 4); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(o->px, o->w, o->h, 8, o->w * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little); CGContextDrawImage(c, CGRectMake(0, 0, o->w, o->h), im); CGContextRelease(c); CGColorSpaceRelease(cs); CGImageRelease(im); for (int i = 0; i < o->w * o->h; i++) { uint32_t v = o->px[i], a = v >> 24; if (a && a < 255) o->px[i] = a << 24 | ((v >> 16 & 255) * 255 / a) << 16 | ((v >> 8 & 255) * 255 / a) << 8 | (v & 255) * 255 / a; } return o; }
-    gobj b = dib(0, p, 0); b.h /= 2; if (b.w <= 0 || b.h <= 0 || b.w > 1024) { free(o); return 0; } uint32_t pn = 0; if (b.bpp <= 8) { uint32_t used; memcpy(&used, p + 32, 4); pn = used ? used : 1u << b.bpp; } b.bits = (uint8_t *)p + 40 + 4 * pn; gobj m = {1}; m.w = b.w; m.h = b.h; m.bpp = 1; m.stride = ((b.w + 31) / 32) * 4; m.bits = b.bits + (size_t)b.stride * b.h; m.pal[1] = 0xffffff; int hasm = 40 + 4 * pn + (size_t)(b.stride + m.stride) * b.h <= n; o->w = b.w; o->h = b.h; o->px = calloc(b.w * b.h, 4); int any = 0; for (int y = 0; y < b.h; y++) for (int x = 0; x < b.w; x++) { uint32_t v = pix(&b, x, y); if (b.bpp == 32 && v >> 24) any = 1; o->px[y * b.w + x] = v; } if (!any) for (int y = 0; y < b.h; y++) for (int x = 0; x < b.w; x++) { uint32_t *q = &o->px[y * b.w + x]; *q = (*q & 0xffffff) | (hasm && pix(&m, x, y) ? 0 : 0xff000000); } return o; } }
+    gobj b = dib(0, p, 0); b.h /= 2; if (b.w <= 0 || b.h <= 0 || b.w > 1024) { live_take(o); free(o); return 0; } uint32_t pn = 0; if (b.bpp <= 8) { uint32_t used; memcpy(&used, p + 32, 4); pn = used ? used : 1u << b.bpp; } b.bits = (uint8_t *)p + 40 + 4 * pn; gobj m = {1}; m.w = b.w; m.h = b.h; m.bpp = 1; m.stride = ((b.w + 31) / 32) * 4; m.bits = b.bits + (size_t)b.stride * b.h; m.pal[1] = 0xffffff; int hasm = 40 + 4 * pn + (size_t)(b.stride + m.stride) * b.h <= n; o->w = b.w; o->h = b.h; o->px = calloc(b.w * b.h, 4); int any = 0; for (int y = 0; y < b.h; y++) for (int x = 0; x < b.w; x++) { uint32_t v = pix(&b, x, y); if (b.bpp == 32 && v >> 24) any = 1; o->px[y * b.w + x] = v; } if (!any) for (int y = 0; y < b.h; y++) for (int x = 0; x < b.w; x++) { uint32_t *q = &o->px[y * b.w + x]; *q = (*q & 0xffffff) | (hasm && pix(&m, x, y) ? 0 : 0xff000000); } return o; } }
 /* ---- a window keeps its own picture; it is shown as the layer's contents */
 NSView *w64_view(void *);
 static struct { void *w; uint32_t *px; int W, H, dirty; uint64_t n, t0, last; } g_srf[128];
+extern void *w64_plug_root; extern uint32_t *w64_plug_fb; extern volatile uint32_t *w64_plug_seq;   /* plugwin.h */
+enum { PIPC_FBW_ = 2048, PIPC_FBH_ = 1536 };   /* plugipc.h PIPC_FBW, PIPC_FBH */
 /* a window a game draws into with Metal (its view holds a CAMetalLayer) is the game's: a painted background put on
    that layer covered every frame the game presented */
 static void show(int i) { g_srf[i].dirty = 0; g_srf[i].last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int32_t cr[4] = {0}; w64_caret_box(g_srf[i].w, cr); int W = g_srf[i].W, H = g_srf[i].H; for (int k = 0; k < 2; k++) { for (int y = rmax(cr[1], 0); y < cr[3] && y < H; y++) for (int x = rmax(cr[0], 0); x < cr[2] && x < W; x++) g_srf[i].px[(size_t)y * W + x] ^= 0xffffff; if (k) break;
+    if (w64_plug_fb && g_srf[i].w == w64_plug_root) {   /* a plug-in's editor: its picture goes to the host's view (plugwin.h) */
+        int cw = W < PIPC_FBW_ ? W : PIPC_FBW_, chh = H < PIPC_FBH_ ? H : PIPC_FBH_; for (int y = 0; y < chh; y++) memcpy(w64_plug_fb + (size_t)y * PIPC_FBW_, g_srf[i].px + (size_t)y * W, 4 * (size_t)cw);
+        __atomic_add_fetch(w64_plug_seq, 1, __ATOMIC_RELEASE); }
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(g_srf[i].px, W, H, 8, W * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little); CGImageRef im = CGBitmapContextCreateImage(c); NSView *v = w64_view(g_srf[i].w); if (!v) { CGImageRelease(im); CGContextRelease(c); CGColorSpaceRelease(cs); continue; } if (pthread_main_np()) { [CATransaction begin]; [CATransaction setDisableActions:YES]; if (![v.layer isKindOfClass:[CAMetalLayer class]]) v.layer.contents = (id)im; [CATransaction commit]; [CATransaction flush]; CGImageRelease(im); } else dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; if (![v.layer isKindOfClass:[CAMetalLayer class]]) v.layer.contents = (id)im; [CATransaction commit]; CGImageRelease(im); }); CGContextRelease(c); CGColorSpaceRelease(cs);
     uint64_t n = ++g_srf[i].n; if (n == 60) fprintf(stderr, "gdi: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "gdi: %.1f fps (600 frames)\n", 600e9 / (t - g_srf[i].t0)); g_srf[i].t0 = t; }
     const char *sd = getenv("W64_SHOT"); if (sd && (n % 60 == 0 || getenv("W64_SHOT_ALL") || (n < 60 && W > 300))) { char p[1100]; if (getenv("W64_SHOT_ALL")) snprintf(p, 1100, "%s.%d", sd, i); else snprintf(p, 1100, "%s", sd); FILE *f = fopen(p, "wb"); if (f) { fwrite(g_srf[i].px, 4, (size_t)W * H, f); fclose(f); } snprintf(p + strlen(p), 8, ".size"); if ((f = fopen(p, "w"))) { fprintf(f, "%d %d\n", W, H); fclose(f); } } } }

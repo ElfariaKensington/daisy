@@ -13,6 +13,21 @@ static gobj *mkfont(int height, int weight, int italic, const uint16_t *fc) { @a
     NSFontManager *fm = [NSFontManager sharedFontManager]; NSFont *f = [fm fontWithFamily:fam traits:(italic ? NSItalicFontMask : 0) | (o->weight >= 600 ? NSBoldFontMask : 0) weight:o->weight >= 600 ? 9 : 5 size:100]; if (!f) f = [fm fontWithFamily:fam traits:0 weight:5 size:100]; if (!f) f = [NSFont fontWithName:fam size:100]; if (!f) f = [fm fontWithFamily:@"Arial" traits:o->weight >= 600 ? NSBoldFontMask : 0 weight:5 size:100]; if (!f) f = [NSFont systemFontOfSize:100];
     CTFontRef c = (CTFontRef)f; double a = CTFontGetAscent(c) / 100, d = CTFontGetDescent(c) / 100; double em = height < 0 ? -height : height > 0 ? height / (a + d) : 12; CTFontRef r = CTFontCreateCopyWithAttributes(c, em, NULL, NULL); o->ct = (void *)r; o->em = em; o->asc = ceil(a * em); o->desc = ceil(d * em); o->lead = CTFontGetLeading(r); return o; } }
 static gobj *cur(gdc *d) { static gobj *def; if (!def) { static const uint16_t a[] = {'A', 'r', 'i', 'a', 'l', 0}; def = mkfont(-12, 400, 0, a); } return d && d->font ? d->font : def; }
+/* fonts a program carries (in its resources or beside it): registered for this process, then found by family name
+   like an installed font */
+G(AddFontMemResourceEx, void *, const void *p, uint32_t n, void *res, uint32_t *count) { @autoreleasepool {
+    (void)res; if (count) *count = 0; if (!p || !n) return NULL;
+    CFDataRef d = CFDataCreate(NULL, p, n); CGDataProviderRef dp = CGDataProviderCreateWithCFData(d); CGFontRef f = CGFontCreateWithDataProvider(dp);
+    CGDataProviderRelease(dp); CFRelease(d); if (!f) return NULL;
+    CFErrorRef e = NULL; int ok = CTFontManagerRegisterGraphicsFont(f, &e) || (e && CFErrorGetCode(e) == kCTFontManagerErrorAlreadyRegistered);
+    if (e) CFRelease(e);
+    static uintptr_t next = 0x4600; if (!ok) { CGFontRelease(f); return NULL; }
+    if (count) *count = 1; return (void *)next++; } }
+G(RemoveFontMemResourceEx, int, void *h) { (void)h; return 1; }       /* it stays registered: drawn text may still use it */
+static int add_font_file(const char *path) { @autoreleasepool { CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false); if (!u) return 0; CFErrorRef e = NULL; int ok = CTFontManagerRegisterFontsForURL(u, kCTFontManagerScopeProcess, &e) || (e && CFErrorGetCode(e) == kCTFontManagerErrorAlreadyRegistered); if (e) CFRelease(e); CFRelease(u); return ok; } }
+extern char *win2host(const char *) __attribute__((weak));   /* the 32-bit runtime's path map (64-bit programs: not linked) */
+G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !win2host) return 0; char w[1024]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; char *h = win2host(w); int ok = h && add_font_file(h); free(h); return ok; }
+G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
 G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)); }
 G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return mkfont(v[0], v[4], l[20], f); }
 G(CreateFontW, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const uint16_t *f) { return mkfont(h, wt, it != 0, f); }

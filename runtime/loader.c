@@ -3,6 +3,7 @@
    the native<->game call paths. */
 #include <sys/stat.h>
 #include "pe2.h"
+#include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <mach/mach.h>
@@ -436,11 +437,32 @@ uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
     return pe2_call_game(neu, args, n, sp, ecx, (uint64_t)(uintptr_t)pe2_teb);
 }
+/* the same call for code that returns a float or double: x87 st0, which the x86-64 ABI reads as a long double */
+extern long double pe2_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t) __asm("_pe2_call_game");
+long double pe2_callback_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
+    uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
+    uint32_t a2[16];
+    if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
+    if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
+    if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
+    volatile char here;
+    uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
+    if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;
+    return pe2_call_game_fp(neu, args, n, sp, ecx, (uint64_t)(uintptr_t)pe2_teb);
+}
 
 static void crash(int sig, siginfo_t *si, void *uc_) {
     _STRUCT_X86_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
     fprintf(stderr, "pe2: signal %d rip=%#llx addr=%p r10=%#llx esp=%#llx ebp=%#llx eax=%#llx ecx=%#llx edx=%#llx\n",
             sig, s->__rip, si->si_addr, s->__r10, s->__rsp, s->__rbp, s->__rax, s->__rcx, s->__rdx);
+    /* the native frames (system code keeps its frame pointers): where in the runtime or the system it stopped */
+    { Dl_info di; uint64_t pc = s->__rip, *fp = (uint64_t *)(uintptr_t)s->__rbp;
+      for (int i = 0; i < 16 && pc; i++) {
+          if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname) fprintf(stderr, "pe2:   #%d %#llx %s + %#llx (%s)\n", i, (unsigned long long)pc, di.dli_sname, (unsigned long long)(pc - (uint64_t)(uintptr_t)di.dli_saddr), di.dli_fname ? strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname : "?");
+          else fprintf(stderr, "pe2:   #%d %#llx\n", i, (unsigned long long)pc);
+          if ((uint64_t)(uintptr_t)fp < 0x1000 || ((uint64_t)(uintptr_t)fp & 7) || (uint64_t)(uintptr_t)fp < s->__rsp - 0x100000 || (uint64_t)(uintptr_t)fp > s->__rsp + 0x1000000) break;
+          pc = fp[1]; fp = (uint64_t *)(uintptr_t)fp[0];
+      } }
     if (s->__rsp < 0x100000000ull) {
         uint32_t *st = P(s->__rsp);
         fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", st[0], st[1], st[2], st[3], st[4], st[5]);

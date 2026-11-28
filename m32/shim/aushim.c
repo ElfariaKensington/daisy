@@ -2,11 +2,22 @@
    audio code: the helper process runs the rewritten plug-in (plugclient.h). This file is a plain-C Audio Unit: the
    factory named in Info.plist's AudioComponents entry returns the plug-in interface, and the selectors a host and
    auval use are answered here (formats, parameters from the plug-in's own names, connections and render callbacks,
-   state save and restore through ClassInfo).
-   Build: clang -bundle -arch x86_64 -arch arm64 aushim.c -framework AudioToolbox -framework CoreFoundation -o <Name> */
+   state save and restore through ClassInfo). A plug-in with an editor offers it as the unit's Cocoa view
+   (kAudioUnitProperty_CocoaUI): the view factory class is in editview.m and its view shows the helper's picture.
+   Build: clang -bundle -arch x86_64 -arch arm64 -DDV_AU aushim.c editview.m -framework AudioToolbox -framework Cocoa
+   -framework CoreFoundation -o <Name> */
 #include "plugclient.h"
+#include "editview.h"
 #include <AudioToolbox/AudioToolbox.h>
+#include <AudioUnit/AUCocoaUIView.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#ifndef DV_FACTORY
+#define DV_FACTORY DaisyViewFactory
+#endif
+#define DV_STR2(x) #x
+#define DV_STR(x) DV_STR2(x)
+enum { kDaisyInstanceProperty = 0x44415953 };     /* private: the factory's way from an AudioUnit to its instance */
 
 enum { effSetSampleRate = 10, effSetBlockSize = 11, effMainsChanged = 12 };
 #define MAXLIST 32
@@ -26,8 +37,13 @@ typedef struct {
     int synth;                              /* an instrument: no audio input, MIDI in (type 'aumu') */
     uint8_t midi[256][32]; int nmidi; pthread_mutex_t mlock;   /* VstMidiEvents waiting for the next render */
     int started;                            /* the helper runs (it starts when audio or live values are first needed) */
+    HostCallbackInfo host; int has_host;    /* the host's transport, for plug-ins that follow tempo */
+    void *view;                             /* the editor view the host was given, while it lives */
 } au;
 static int start_helper(au *a);
+void *M32AUFactory(const AudioComponentDescription *desc);
+void au_view_gone(void *ctx);
+static void au_transport(au *a);
 
 /* ---- the helper ---- */
 static void dispatch(au *a, int32_t op, int32_t index, int64_t value, float opt, char *out) {
@@ -97,6 +113,7 @@ static OSStatus Open(void *self, AudioComponentInstance ci) {
 }
 static OSStatus Close(void *self) {
     au *a = self;
+    if (a->view) { dv_set_gone(a->view, NULL, NULL); dv_detach_client(a->view); a->view = NULL; }   /* the host may keep the view a moment longer */
     if (a->started > 0) { dispatch(a, 1, 0, 0, 0, NULL); pc_stop(&a->c); }   /* effClose */
     for (int c = 0; c < PIPC_MAXCH; c++) free(a->inbuf[c]);
     if (a->preset.presetName) CFRelease(a->preset.presetName);
@@ -173,6 +190,8 @@ static OSStatus GetPropertyInfo(void *self, AudioUnitPropertyID id, AudioUnitSco
     case kAudioUnitProperty_LastRenderError: s = sizeof(OSStatus); break;
     case kAudioUnitProperty_FactoryPresets: s = sizeof(CFArrayRef); break;
     case kAudioUnitProperty_HostCallbacks: s = sizeof(HostCallbackInfo); w = true; break;
+    case kAudioUnitProperty_CocoaUI: if (!(a->info.flags & 1)) return kAudioUnitErr_InvalidProperty; s = sizeof(AudioUnitCocoaViewInfo); break;
+    case kDaisyInstanceProperty: s = sizeof(void *); break;
     default: return kAudioUnitErr_InvalidProperty;
     }
     if (size) *size = s; if (wr) *wr = w; return noErr;
@@ -184,6 +203,15 @@ static OSStatus GetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
     if (!size || *size < need) return kAudioUnitErr_InvalidPropertyValue;
     switch (id) {
     case kAudioUnitProperty_ClassInfo: *(CFPropertyListRef *)out = class_info(a); break;
+    case kAudioUnitProperty_CocoaUI: {          /* this bundle (.../X.component/Contents/MacOS/X) and the factory class in it */
+        Dl_info di; if (!dladdr((const void *)M32AUFactory, &di) || !di.dli_fname) return kAudioUnitErr_InvalidProperty;
+        char path[2048]; snprintf(path, sizeof path, "%s", di.dli_fname);
+        for (int i = 0; i < 3; i++) { char *sl = strrchr(path, '/'); if (sl) *sl = 0; }
+        AudioUnitCocoaViewInfo vi;
+        vi.mCocoaAUViewBundleLocation = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), true);
+        vi.mCocoaAUViewClass[0] = CFStringCreateWithCString(NULL, DV_STR(DV_FACTORY), kCFStringEncodingUTF8);
+        *(AudioUnitCocoaViewInfo *)out = vi; break; }
+    case kDaisyInstanceProperty: *(void **)out = a; break;
     case kAudioUnitProperty_SampleRate: *(Float64 *)out = a->rate; break;
     case kAudioUnitProperty_StreamFormat: format(a, sc, out); break;
     case kAudioUnitProperty_ElementCount: *(UInt32 *)out = sc == kAudioUnitScope_Global || sc == kAudioUnitScope_Output || (sc == kAudioUnitScope_Input && !a->synth) ? 1 : 0; break;
@@ -226,6 +254,7 @@ static OSStatus SetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
     if (size < need) return kAudioUnitErr_InvalidPropertyValue;
     switch (id) {
     case kAudioUnitProperty_ClassInfo: return set_class_info(a, *(CFPropertyListRef *)in);
+    case kAudioUnitProperty_HostCallbacks: memcpy(&a->host, in, size < sizeof a->host ? size : sizeof a->host); a->has_host = 1; break;
     case kAudioUnitProperty_MakeConnection: a->conn = *(const AudioUnitConnection *)in; a->has_conn = a->conn.sourceAudioUnit != NULL; break;
     case kAudioUnitProperty_SetRenderCallback: a->input_cb = *(const AURenderCallbackStruct *)in; a->has_cb = a->input_cb.inputProc != NULL; break;
     case kAudioUnitProperty_SampleRate: case kAudioUnitProperty_StreamFormat: {
@@ -299,7 +328,7 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
        input is the MIDI that arrived since the last render, handed to the plug-in first */
     int nin = a->info.numInputs;
     if (a->synth) {
-        pthread_mutex_lock(&a->mlock); int n = a->nmidi; if (n && a->c.sh) memcpy(a->c.sh->chunk, a->midi, 32 * (size_t)n); a->nmidi = 0; pthread_mutex_unlock(&a->mlock);
+        pthread_mutex_lock(&a->mlock); int n = a->nmidi; if (n && a->c.sh) memcpy(a->c.sh->events, a->midi, 32 * (size_t)n); a->nmidi = 0; pthread_mutex_unlock(&a->mlock);
         if (n) { pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_PROCESSEVENTS; m.len = n * 32; pc_call(&a->c, &m); }
     }
     struct { UInt32 n; AudioBuffer b[PIPC_MAXCH]; } in; in.n = nin;
@@ -315,6 +344,7 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
     } else {
         pipc_shm *sh = a->c.sh;
         for (int c = 0; c < nin; c++) memcpy(sh->in[c], in.b[c].mData, frames * 4);
+        au_transport(a);
         pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_PROCESS; m.value = frames;
         int ok = !pc_call(&a->c, &m);
         for (int c = 0; c < a->info.numOutputs; c++) { if (ok) memcpy(io->mBuffers[c].mData, sh->out[c], frames * 4); else memset(io->mBuffers[c].mData, 0, frames * 4); io->mBuffers[c].mDataByteSize = frames * 4; }
@@ -368,6 +398,51 @@ static AudioComponentMethod Lookup(SInt16 sel) {
     case kMusicDeviceStopNoteSelect: return (AudioComponentMethod)StopNote;
     default: return NULL;
     }
+}
+
+/* ---- the editor ---- */
+/* what the plug-in told its host: a value it changed and its edit gestures go to the host's parameter listeners */
+static void au_note(void *ctx, const pipc_note *n) {
+    au *a = ctx;
+    if (n->kind != PN_AUTOMATE && n->kind != PN_BEGIN && n->kind != PN_END) return;
+    if (n->index < 0 || n->index >= a->info.numParams) return;
+    AudioUnitEvent ev; memset(&ev, 0, sizeof ev);
+    ev.mArgument.mParameter.mAudioUnit = a->inst; ev.mArgument.mParameter.mParameterID = (AudioUnitParameterID)n->index;
+    ev.mArgument.mParameter.mScope = kAudioUnitScope_Global; ev.mArgument.mParameter.mElement = 0;
+    ev.mEventType = n->kind == PN_BEGIN ? kAudioUnitEvent_BeginParameterChangeGesture : n->kind == PN_END ? kAudioUnitEvent_EndParameterChangeGesture : kAudioUnitEvent_ParameterValueChange;
+    AUEventListenerNotify(NULL, NULL, &ev);
+}
+/* the factory asks for a view: the helper opens the editor, the view shows it; the editor closes when the host lets
+   the view go */
+void *au_editor_view(void *inst) {
+    au *a = inst; if (!a || start_helper(a)) return NULL;
+    if (a->view) { dv_set_gone(a->view, NULL, NULL); a->view = NULL; pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_EDITCLOSE; pc_call(&a->c, &m); }
+    pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_EDITOPEN;
+    if (pc_call(&a->c, &m) || !m.ret) return NULL;
+    int16_t r[4]; memcpy(r, m.data, sizeof r);
+    a->view = dv_create(&a->c, r[3] - r[1], r[2] - r[0], au_note, a);
+    dv_set_gone(a->view, au_view_gone, a);
+    return a->view;
+}
+void au_view_gone(void *ctx) {
+    au *a = ctx; a->view = NULL;
+    pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_EDITCLOSE; pc_call(&a->c, &m);
+}
+/* the host's transport at the start of a render, for plug-ins that follow tempo */
+static void au_transport(au *a) {
+    pipc_shm *sh = a->c.sh; if (!sh) return;
+    pipc_time t; memset(&t, 0, sizeof t); t.sampleRate = a->rate;
+    if (a->has_host && a->host.beatAndTempoProc) {
+        Float64 beat = 0, tempo = 0;
+        if (!a->host.beatAndTempoProc(a->host.hostUserData, &beat, &tempo)) { t.ppqPos = beat; t.tempo = tempo; t.valid = 1; }
+        UInt32 dsn = 0; Float32 num = 0; UInt32 den = 0; Float64 bar = 0;
+        if (a->host.musicalTimeLocationProc && !a->host.musicalTimeLocationProc(a->host.hostUserData, &dsn, &num, &den, &bar)) { t.num = (int32_t)num; t.den = (int32_t)den; t.barStartPos = bar; }
+        Boolean playing = 0, changed = 0, cycling = 0; Float64 pos = 0, c0 = 0, c1 = 0;
+        if (a->host.transportStateProc && !a->host.transportStateProc(a->host.hostUserData, &playing, &changed, &pos, &cycling, &c0, &c1)) {
+            t.samplePos = pos; t.cycleStart = c0; t.cycleEnd = c1; t.flags = (playing ? 2 : 0) | (changed ? 1 : 0) | (cycling ? 4 | 1 << 12 : 0);
+        }
+    }
+    sh->time = t;
 }
 
 /* the factory named in Info.plist (AudioComponents -> factoryFunction) */

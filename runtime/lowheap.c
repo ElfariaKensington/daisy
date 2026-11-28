@@ -113,6 +113,10 @@ void pages_free(uint32_t addr, uint32_t size) {
 #define NCLS 40
 #define LARGE 0xffffu
 #define MAXSMALL 32768u
+/* a small block's 16-byte header: size, class, and while it is free, the free list's link (bytes 8-15). FREED marks a
+   free block's size word, so a second free of it is caught instead of putting it on the list twice. */
+#define FREED 0x80000000u
+#include <execinfo.h>
 static uint32_t cls_size[NCLS], ncls;
 static void *cls_free[NCLS];
 static void init_classes(void) {
@@ -141,9 +145,9 @@ void *lo_alloc(uint32_t size, int zero) {
         uint32_t span = 256 << 10, bs = cls_size[c];
         uint32_t a = pages_alloc_locked(span);
         if (!a) { pthread_mutex_unlock(&g_lock); return 0; }
-        for (uint32_t o = 0; o + bs <= span; o += bs) { void **p = P(a + o); *p = cls_free[c]; cls_free[c] = p; }
+        for (uint32_t o = 0; o + bs <= span; o += bs) { uint8_t *p = P(a + o); ((uint32_t *)p)[0] = FREED; ((uint32_t *)p)[1] = c; *(void **)(p + 8) = cls_free[c]; cls_free[c] = p; }
     }
-    blk = cls_free[c]; cls_free[c] = *(void **)blk;
+    blk = cls_free[c]; cls_free[c] = *(void **)(blk + 8);
     pthread_mutex_unlock(&g_lock);
     ((uint32_t *)blk)[0] = size; ((uint32_t *)blk)[1] = c;
     if (zero) memset(blk + 16, 0, size);
@@ -154,10 +158,19 @@ void lo_free(void *p) {
     if (!p) return;
     uint8_t *blk = (uint8_t *)p - 16;
     uint32_t c = ((uint32_t *)blk)[1];
-    if (c == LARGE) { pages_free(A32(blk), ((uint32_t *)blk)[0] + 16); return; }
+    if (c == LARGE) {
+        uint32_t sz = ((uint32_t *)blk)[0];
+        if (sz & FREED) { static int told; if (told++ < 8) fprintf(stderr, "pe2: a large block was freed twice (%p); the second free is ignored\n", p); return; }
+        ((uint32_t *)blk)[0] = sz | FREED; pages_free(A32(blk), sz + 16); return;
+    }
     if (c >= ncls) { fprintf(stderr, "pe2: lo_free of bad pointer %p\n", p); return; }
     pthread_mutex_lock(&g_lock);
-    *(void **)blk = cls_free[c]; cls_free[c] = blk;
+    if (((uint32_t *)blk)[0] & FREED) {         /* freed twice: a second owner would get it and both would write it */
+        pthread_mutex_unlock(&g_lock);
+        static int told; if (told++ < 8) { fprintf(stderr, "pe2: a block was freed twice (%p); the second free is ignored\n", p); void *bt[12]; int n = backtrace(bt, 12); backtrace_symbols_fd(bt, n, 2); }
+        return;
+    }
+    ((uint32_t *)blk)[0] |= FREED; *(void **)(blk + 8) = cls_free[c]; cls_free[c] = blk;
     pthread_mutex_unlock(&g_lock);
 }
 

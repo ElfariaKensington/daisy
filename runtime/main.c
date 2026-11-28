@@ -1,4 +1,6 @@
-/* Program entry: map the game, set up its Windows view (command line, its folder as cwd), run its entry point. */
+/* Program entry: map the game, set up its Windows view (command line, its folder as cwd), run its entry point.
+   (A plug-in build has its own entry: plughost.c.) */
+#ifndef PE2_PLUGIN
 #include "pe2.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,4 +39,5 @@ int main(int argc, char **argv) {
     start(argc, argv);
     return 0;
 }
+#endif
 #endif

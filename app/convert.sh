@@ -32,63 +32,94 @@ check >/dev/null || { echo "FAILED: Apple's developer tools are not installed ye
 echo "STAGE Preparing"; echo "PROGRESS 0"
 mkdir -p "$K"; rsync -a --delete "$R/kit/" "$K/kit/" || { echo "FAILED: could not copy the tools"; exit 1; }
 W="$K/work"; rm -rf "$W"; mkdir -p "$W"
-# ---- old 32-bit Mac plug-ins: VST 2 bundles (.vst) given alone, in a folder of plug-ins, or in a disk image ----
-# Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect, an Audio Unit in .../Components.
-# A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host loads is a small shim
-# (kit/m32/shim) and the rewritten plug-in runs beside it as Contents/Helpers/<Name>-host.
+# ---- plug-ins: old 32-bit Mac VST 2 bundles (.vst) and Windows VST 2 plug-ins (.dll), given alone, in a folder, a
+# zip or a disk image. Each becomes a 64-bit VST 2 in ~/Library/Audio/Plug-Ins/VST and, for an effect or instrument,
+# an Audio Unit in .../Components. A 64-bit host reserves the low 4 GB the rewritten code needs, so the plug-in a host
+# loads is a small shim (kit/m32/shim) and the rewritten plug-in runs beside it as Contents/Helpers/<Name>-host (a
+# Windows plug-in's own files beside it in Contents/Helpers/data). Its editor runs in the helper and shows in the
+# host's plug-in window (shim/editview.m).
 PLUGS=(); PD=""
+winscan() { while IFS= read -r l; do PLUGS+=("win${l%% *}|${l#* }"); done < <("$PY" -I -B "$K/kit/tools/winplug.py" scan "$@" 2>/dev/null); }
+macscan() { while IFS= read -r p; do PLUGS+=("mac|$p"); done < <(find "$1" -maxdepth 3 -name '*.vst' -type d 2>/dev/null); }
+noapps() { [ -z "$(find "$1" -maxdepth 3 \( -name '*.app' -o \( -iname '*.exe' ! -iname 'unins*' \) \) 2>/dev/null | head -1)" ]; }
 case "$1" in
-*.vst|*.vst/) PLUGS=("${1%/}");;
+*.vst|*.vst/) PLUGS=("mac|${1%/}");;
+*.[dD][lL][lL]) winscan "$1";;
+*.[zZ][iI][pP])
+    mkdir -p "$W/unzip" && ditto -x -k "$1" "$W/unzip" 2>/dev/null && noapps "$W/unzip" && { macscan "$W/unzip"; winscan "$W/unzip"; };;
 *.[dD][mM][gG])
     PD=$(hdiutil attach -nobrowse -readonly -noautoopen "$1" 2>/dev/null | grep -o '/Volumes/.*' | head -1)
     if [ -n "$PD" ] && [ -z "$(find "$PD" -maxdepth 2 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
-        while IFS= read -r p; do cp -R "$p" "$W/" && PLUGS+=("$W/$(basename "$p")"); done < <(find "$PD" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
+        mkdir -p "$W/dmg"; while IFS= read -r p; do cp -R "$p" "$W/dmg/" && PLUGS+=("mac|$W/dmg/$(basename "$p")"); done < <(find "$PD" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
+        [ ${#PLUGS[@]} -gt 0 ] || { cp -R "$PD/." "$W/dmg/" 2>/dev/null; winscan "$W/dmg"; }
     fi
     [ -n "$PD" ] && hdiutil detach "$PD" -quiet;;
-*)  if [ -d "$1" ] && [ -z "$(find "$1" -maxdepth 3 -name '*.app' -type d 2>/dev/null | head -1)" ]; then
-        while IFS= read -r p; do PLUGS+=("$p"); done < <(find "$1" -maxdepth 3 -name '*.vst' -type d 2>/dev/null)
-    fi;;
+*)  if [ -d "$1" ] && noapps "$1"; then macscan "$1"; winscan "$1"; fi;;
 esac
 if [ ${#PLUGS[@]} -gt 0 ]; then
     PLUG="${DAISY_PLUGINS:-$HOME/Library/Audio/Plug-Ins}"; done_n=0; total=${#PLUGS[@]}; k=0; made=""
-    for V in "${PLUGS[@]}"; do
-        k=$((k + 1)); t=$(basename "$V" .vst); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | cut -c1-48); [ -n "$n" ] || continue
-        exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$V/Contents/Info.plist" 2>/dev/null); [ -f "$V/Contents/MacOS/$exe" ] || exe=$(ls "$V/Contents/MacOS" | head -1)
-        x="$V/Contents/MacOS/$exe"; ar=$(lipo -archs "$x" 2>/dev/null) || continue
-        case " $ar " in *" x86_64 "*|*" arm64 "*) echo "SKIP $t: it already has a 64-bit version"; continue;; esac
-        case " $ar " in *" i386 "*) ;; *) echo "SKIP $t: no 32-bit Intel code"; continue;; esac
-        echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+    for E in "${PLUGS[@]}"; do
+        kind="${E%%|*}"; V="${E#*|}"; k=$((k + 1))
+        case "$kind" in mac) t=$(basename "$V" .vst);; *) t=$(basename "$V"); t="${t%.*}";; esac
+        n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9._ -' | cut -c1-48); [ -n "$n" ] || continue
         B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
-        case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || continue;; esac
-        if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
-            echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
-        fi
+        RES=""; DATA=""
+        case "$kind" in
+        mac)
+            exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$V/Contents/Info.plist" 2>/dev/null); [ -f "$V/Contents/MacOS/$exe" ] || exe=$(ls "$V/Contents/MacOS" | head -1)
+            x="$V/Contents/MacOS/$exe"; ar=$(lipo -archs "$x" 2>/dev/null) || { rm -rf "$B"; continue; }
+            case " $ar " in *" x86_64 "*|*" arm64 "*) echo "SKIP $t: it already has a 64-bit version"; rm -rf "$B"; continue;; esac
+            case " $ar " in *" i386 "*) ;; *) echo "SKIP $t: no 32-bit Intel code"; rm -rf "$B"; continue;; esac
+            echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+            case "$ar" in i386) cp "$x" "$B/thin";; *) lipo -thin i386 "$x" -o "$B/thin" || { rm -rf "$B"; continue; };; esac
+            if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" --plugin "$B/thin" "$B/o" > "$B/build.log" 2>&1 || [ ! -x "$B/o/program" ]; then
+                echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|not supported' "$B/build.log"))"; rm -rf "$B"; continue
+            fi
+            HELPER="$B/o/program"; RES="$V/Contents/Resources";;
+        win32)
+            echo "STAGE Rewriting $t"; echo "PROGRESS $((5 + 85 * (k - 1) / total))"
+            "$PY" -I -B "$K/kit/tools/winplug.py" stage "$V" "$B/data" || { echo "SKIP $t: could not copy its files"; rm -rf "$B"; continue; }
+            if ! MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build.py" "$B/data" "$B/o" "$(basename "$V")" --auto --plugin > "$B/build.log" 2>&1; then :; fi
+            HELPER="$B/o/$(printf '%s' "$t" | tr 'A-Z' 'a-z')"
+            [ -x "$HELPER" ] || { echo "SKIP $t: could not be rewritten ($(grep -m1 -E 'error|FAILED|not supported' "$B/build.log"))"; rm -rf "$B"; continue; }
+            ln -s ../data "$B/o/data"; DATA="$B/data";;
+        *)  echo "SKIP $t: 64-bit Windows plug-ins are converted by a later DAISY"; rm -rf "$B"; continue;;
+        esac
         # the rewritten plug-in on its own, once: it must open and answer with its identity before it is installed
-        info=$(M32_VST_FRAMES=2048 M32_VST_INFO="$B/daisy-plugin.info" "$B/o/program" 2>&1); id=$(printf '%s\n' "$info" | sed -n 's/^vst: AEffect at [^,]*, id \(....\),.*/\1/p' | head -1)
+        info=$(cd "$(dirname "$HELPER")" && M32_VST_FRAMES=2048 M32_VST_INFO="$B/daisy-plugin.info" "$HELPER" 2>&1); id=$(printf '%s\n' "$info" | sed -n 's/^vst: AEffect at [^,]*, id \(....\),.*/\1/p' | head -1)
         flags=$(printf '%s\n' "$info" | sed -n 's/.*flags 0x\([0-9a-f]*\)$/\1/p' | head -1); vendor=$(printf '%s\n' "$info" | sed -n "s/.*vendor '\(.*\)'$/\1/p" | head -1)
         nin=$(printf '%s\n' "$info" | sed -n 's/.*parameters, \([0-9]*\) in,.*/\1/p' | head -1)
-        [ -n "$id" ] || { echo "SKIP $t: the rewritten plug-in did not open"; rm -rf "$B"; continue; }
+        [ -n "$id" ] || { echo "SKIP $t: the rewritten plug-in did not open"; printf '%s\n' "$info" | tail -3 >> "$B/build.log"; cp "$B/build.log" "$K/last-build.log" 2>/dev/null; rm -rf "$B"; continue; }
         printf '%s' "$id" | LC_ALL=C grep -q '^[ -~]\{4\}$' || id=dsy0
         manu=$(printf '%s' "$vendor" | LC_ALL=C tr -cd 'A-Za-z0-9' | cut -c1-4); manu=$(printf '%-4s' "$manu" | tr ' ' '0'); manu="$(printf '%s' "${manu:0:1}" | tr a-z A-Z)${manu:1}"
         [ "$manu" = 0000 ] && manu=Dsy0
+        # each plug-in's editor classes get names of their own: a host loads many converted plug-ins at once
+        cls=$(printf '%s%s' "$n" "$id" | LC_ALL=C tr -cd 'A-Za-z0-9'); VIEW=(-DDV_CLASS="DaisyEditView_$cls" -DDV_FACTORY="DaisyViewFactory_$cls")
+        helper_in() {   # helper_in <bundle Contents>: the rewritten plug-in and, for a Windows one, its files
+            cp "$HELPER" "$1/Helpers/$n-host"; strip -S "$1/Helpers/$n-host" 2>/dev/null
+            [ -n "$DATA" ] && cp -R "$DATA" "$1/Helpers/data"
+            codesign -s - -f "$1/Helpers/$n-host" >/dev/null 2>&1
+        }
         # VST 2: the shim, the helper, the plug-in's own Info.plist and resources
         S="$B/$n.vst/Contents"; mkdir -p "$S/MacOS" "$S/Helpers" "$S/Resources"
-        cp -R "$V/Contents/Resources/." "$S/Resources/" 2>/dev/null; cp "$V/Contents/Info.plist" "$S/Info.plist" 2>/dev/null || printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$S/Info.plist"
+        [ -n "$RES" ] && cp -R "$RES/." "$S/Resources/" 2>/dev/null
+        if [ "$kind" = mac ] && cp "$V/Contents/Info.plist" "$S/Info.plist" 2>/dev/null; then :; else printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$S/Info.plist"; fi
         plutil -convert xml1 "$S/Info.plist" 2>/dev/null
-        for kv in "CFBundleExecutable string $n" "CFBundlePackageType string BNDL" "CFBundleIdentifier string daisy.vst.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')"; do set -- $kv
+        for kv in "CFBundleExecutable string $n" "CFBundlePackageType string BNDL" "CFBundleIdentifier string daisy.vst.$(printf '%s' "$n" | tr -cd 'A-Za-z0-9')" "CFBundleName string $n"; do set -- $kv
             /usr/libexec/PlistBuddy -c "Set :$1 $3" "$S/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$S/Info.plist" >/dev/null 2>&1
         done
-        cp "$B/o/program" "$S/Helpers/$n-host"; strip -S "$S/Helpers/$n-host" 2>/dev/null
-        clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "$K/kit/m32/shim/vstshim.c" -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 \
-            || clang -bundle -O2 -mmacosx-version-min=11.0 "$K/kit/m32/shim/vstshim.c" -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 || { echo "SKIP $t: the shim did not build"; rm -rf "$B"; continue; }
-        codesign -s - -f "$S/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.vst" >/dev/null 2>&1
+        printf 'BNDL????' > "$S/PkgInfo"; helper_in "$S"
+        clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "${VIEW[@]}" "$K/kit/m32/shim/vstshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 \
+            || clang -bundle -O2 -mmacosx-version-min=11.0 "${VIEW[@]}" "$K/kit/m32/shim/vstshim.c" "$K/kit/m32/shim/editview.m" -framework Cocoa -o "$S/MacOS/$n" >> "$B/build.log" 2>&1 || { echo "SKIP $t: the shim did not build"; rm -rf "$B"; continue; }
+        codesign -s - -f --deep "$B/$n.vst" >/dev/null 2>&1
         mkdir -p "$PLUG/VST"; rm -rf "$PLUG/VST/$n.vst"; mv "$B/$n.vst" "$PLUG/VST/$n.vst" || { echo "FAILED: could not install $n in $PLUG/VST"; exit 1; }
         made="$made $n.vst"
         # Audio Unit: an effect ('aufx') or, for a synth (effFlagsIsSynth), an instrument ('aumu') played by MIDI
         autype=""; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && autype=aumu; [ -z "$autype" ] && [ "${nin:-0}" -gt 0 ] && autype=aufx
         if [ -n "$autype" ]; then
             C="$B/$n.component/Contents"; mkdir -p "$C/MacOS" "$C/Helpers" "$C/Resources"
-            cp -R "$V/Contents/Resources/." "$C/Resources/" 2>/dev/null; cp "$B/daisy-plugin.info" "$C/Resources/"   # what the unit tells hosts before its helper runs
+            [ -n "$RES" ] && cp -R "$RES/." "$C/Resources/" 2>/dev/null
+            cp "$B/daisy-plugin.info" "$C/Resources/"   # what the unit tells hosts before its helper runs
             cat > "$C/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -100,15 +131,15 @@ if [ ${#PLUGS[@]} -gt 0 ]; then
 <key>CFBundleVersion</key><string>1.0</string>
 <key>AudioComponents</key><array><dict>
 <key>type</key><string>$autype</string><key>subtype</key><string>$id</string><key>manufacturer</key><string>$manu</string>
-<key>name</key><string>${vendor:-DAISY}: $n</string><key>description</key><string>$n (converted 32-bit plug-in)</string>
+<key>name</key><string>${vendor:-DAISY}: $n</string><key>description</key><string>$n (converted plug-in)</string>
 <key>version</key><integer>65536</integer><key>factoryFunction</key><string>M32AUFactory</string>
 </dict></array>
 </dict></plist>
 PLIST
-            cp "$B/o/program" "$C/Helpers/$n-host"; strip -S "$C/Helpers/$n-host" 2>/dev/null
-            if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 "$K/kit/m32/shim/aushim.c" -framework AudioToolbox -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1 \
-               || clang -bundle -O2 -mmacosx-version-min=11.0 "$K/kit/m32/shim/aushim.c" -framework AudioToolbox -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; then
-                codesign -s - -f "$C/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.component" >/dev/null 2>&1
+            helper_in "$C"
+            if clang -bundle -O2 -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1 \
+               || clang -bundle -O2 -mmacosx-version-min=11.0 -DDV_AU "${VIEW[@]}" "$K/kit/m32/shim/aushim.c" "$K/kit/m32/shim/editview.m" -framework AudioToolbox -framework AudioUnit -framework Cocoa -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; then
+                codesign -s - -f --deep "$B/$n.component" >/dev/null 2>&1
                 mkdir -p "$PLUG/Components"; rm -rf "$PLUG/Components/$n.component"; mv "$B/$n.component" "$PLUG/Components/$n.component" && made="$made $n.component"
                 echo "AU $n $autype $id $manu"
             fi
@@ -120,6 +151,7 @@ PLIST
     killall -9 AudioComponentRegistrar >/dev/null 2>&1    # the system rereads the Components folder
     echo "PROGRESS 100"; echo "DONE $PLUG ($done_n plug-ins:$made)"; exit 0
 fi
+rm -rf "$W/unzip" "$W/dmg"
 # ---- an old 32-bit Mac program: an .app (or a disk image holding one) whose code is 32-bit Intel only ----
 MA="$1"; DMG=""
 case "$1" in *.[dD][mM][gG])

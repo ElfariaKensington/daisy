@@ -50,6 +50,14 @@ SSE_QWORD = {'addsd', 'subsd', 'mulsd', 'divsd', 'sqrtsd', 'maxsd', 'minsd', 'co
 _SIZE_RE = __import__('re').compile(r'\b(xmmword|qword|dword) ptr')
 
 
+def flow_mn(m):
+    """The mnemonic of a branch without the prefixes that do not change it: 'repz ret' (the AMD two-byte return
+    that compilers emit after a jump target) and MPX 'bnd' are plain ret/jmp/call/jcc."""
+    for p in ('repz ', 'rep ', 'bnd '):
+        if m.startswith(p) and m[len(p):].split(' ')[0] in {'ret', 'jmp', 'call'} | JCC:
+            return m[len(p):]
+    return m
+
 def fix_sse_size(m, text):
     if 'ptr [' not in text or not ('xmm' in text or 'mm' in text):
         return text
@@ -104,6 +112,29 @@ class PE:
     def u32(self, rva):
         o = self.off(rva)
         return None if o is None else struct.unpack_from('<I', self.b, o)[0]
+
+    def u16(self, rva):
+        o = self.off(rva)
+        return None if o is None or o + 2 > len(self.b) else struct.unpack_from('<H', self.b, o)[0]
+
+    def is_string_literal(self, rva):
+        """A string constant kept in the code section: a Delphi string (2009 and later: the header before it is
+        {code page, element size 1 or 2, reference count -1, length}, the characters end in a NUL) or a plain
+        4-aligned C string. A pushed or moved address of one is data, even when its bytes decode as instructions."""
+        o = self.off(rva)
+        if o is not None and not rva & 3:
+            # a plain C string constant (PAnsiChar / PWideChar literal), 4-aligned, printable, NUL-terminated
+            k = 0
+            while o + k < len(self.b) and 0x20 <= self.b[o + k] < 0x7f and k < 4096: k += 1
+            if k >= 4 and o + k < len(self.b) and self.b[o + k] == 0: return True
+            k = 0
+            while o + 2 * k + 1 < len(self.b) and 0x20 <= self.b[o + 2 * k] < 0x7f and self.b[o + 2 * k + 1] == 0 and k < 4096: k += 1
+            if k >= 3 and o + 2 * k + 1 < len(self.b) and self.b[o + 2 * k] == 0 and self.b[o + 2 * k + 1] == 0: return True
+        if self.u32(rva - 8) != 0xffffffff: return False
+        n, es = self.u32(rva - 4), self.u16(rva - 10)
+        if n is None or es not in (1, 2) or not 0 < n < 0x100000: return False
+        end = rva + n * es
+        return (self.u16(end) == 0) if es == 2 else (self.off(end) is not None and self.b[self.off(end)] == 0)
 
     def is_exec(self, rva):
         return any(va <= rva < va + max(vs, rs) and ch & 0x20000000 for _, va, vs, rs, _, ch in self.sections)
@@ -161,6 +192,8 @@ class Rewriter:
         self.drop_why = {}
         self.pending_calls = set()
         self.import_targets = ()    # branch targets that are import stubs, not code (32-bit Mac images)
+        self.seh = set()           # exception handlers pushed into an SEH frame: their address stays the original
+        self.data_targets = set()  # addresses relocations point at that are data (Delphi class-record tables)
 
     # ---------- discovery ----------
     def decode_from(self, start, speculative=False):
@@ -200,7 +233,7 @@ class Rewriter:
                 if speculative and insn.mnemonic in UNSUPPORTED:
                     self.why = 'unsupported'; return None
                 new[rva] = insn
-                m = insn.mnemonic
+                m = flow_mn(insn.mnemonic)
                 if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
                     if op.type == X.X86_OP_IMM and op.imm - pe.base in self.import_targets:
@@ -237,7 +270,19 @@ class Rewriter:
         kept = 0
         # A candidate's acceptance can depend on what is already decoded (its path merges into known code instead of
         # running on into data), so passes repeat until nothing new is accepted.
-        pending = [c for c in cands if pe.is_exec(c) and c not in reloc_sites]
+        # Delphi class records (VMTs) sit in the code section: vmtSelfPtr points just past the negative fields
+        # (88 bytes in Delphi 2009 and later, 76 before), and the fields after it point at data tables (interfaces,
+        # init/field/method/dynamic tables, type info, class name, parent) whose bytes may decode as instructions.
+        self.data_targets = set()
+        for r in reloc_sites:
+            v = pe.u32(r)
+            if v is None: continue
+            for neg in (88, 76):
+                if v - pe.base == r + neg and self.is_vmt(r):
+                    for f in range(r + 4, r + neg - 40, 4):
+                        t = pe.u32(f)
+                        if t and f in reloc_sites: self.data_targets.add(t - pe.base)
+        pending = [c for c in cands if pe.is_exec(c) and c not in reloc_sites and not pe.is_string_literal(c) and c not in self.data_targets]
         for _pass in range(4):
             dropped_now, progress = [], False
             self.drop_why = {}
@@ -268,8 +313,38 @@ class Rewriter:
         for c in cands:
             if c in self.insns:
                 self.entries.add(c)
+        # Delphi exception handlers: an address the program takes (push, or mov into its frame record) of a 5-byte
+        # "jmp HandleXxx" is read back at +5 (the finally/except code, or the "on E: X" table), so it stays the
+        # original address; the code at handler + 5 is decoded so a branch there can be mapped.
+        for r in sorted(self.insns):
+            ins = self.insns[r]
+            if not ins.imm_offset or r + ins.imm_offset not in pe.relocs: continue
+            h = (pe.u32(r + ins.imm_offset) or 0) - pe.base
+            j = self.insns.get(h)
+            if j is None or flow_mn(j.mnemonic) != 'jmp' or j.size != 5 or j.bytes[0] != 0xe9: continue
+            self.seh.add(h)
+            if h + 5 not in self.insns and pe.is_exec(h + 5):
+                new = self.decode_from(h + 5, speculative=True)
+                if new is not None: self.commit(new)
+            if h + 5 in self.insns: self.entries.add(h + 5)
+        while self.pending_calls:                     # direct callees of the code decoded there
+            todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+            for c in todo:
+                self.commit(self.decode_from(c)); self.entries.add(c)
         self.stats = dict(instructions=len(self.insns), entries=len(self.entries), reloc_starts_kept=kept,
                           reloc_starts_dropped=dropped)
+
+    def is_vmt(self, r):
+        """r is a VMT's vmtSelfPtr: the class name field (r + 32) is a relocated pointer to a short string that is an
+        identifier, and the instance size (r + 36) is plausible"""
+        pe = self.pe
+        if r + 32 not in pe.relocs: return False
+        nm, size = pe.u32(r + 32), pe.u32(r + 36)
+        if nm is None or size is None or not 4 <= size < 0x1000000: return False
+        o = pe.off(nm - pe.base)
+        if o is None or not 1 <= pe.b[o] < 64: return False
+        name = pe.b[o + 1:o + 1 + pe.b[o]]
+        return all(c == 95 or 48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 for c in name)
 
     # ---------- emission ----------
     def L(self, rva):
@@ -278,7 +353,9 @@ class Rewriter:
     def mem(self, op):
         m = op.mem
         parts = []
-        if m.segment == X.X86_REG_FS:
+        if m.segment == X.X86_REG_FS and getattr(self, 'in_lea', False):
+            pass                               # lea ignores the segment ("lea ax, fs:[eax]" is padding in Delphi's Move)
+        elif m.segment == X.X86_REG_FS:
             parts.append('r15d')
         elif m.segment not in (0, X.X86_REG_DS, X.X86_REG_SS, X.X86_REG_ES, X.X86_REG_CS):
             raise ValueError(f'segment {REG(m.segment)}')
@@ -286,7 +363,7 @@ class Rewriter:
             parts.append(REG(m.base))
         if m.index:
             parts.append(f'{REG(m.index)}*{m.scale}')
-        if len([p for p in parts if '*' not in p]) > 2 or (m.segment == X.X86_REG_FS and m.base and m.index):
+        if len([p for p in parts if '*' not in p]) > 2 or (m.segment == X.X86_REG_FS and m.base and m.index and parts[0] == 'r15d'):
             raise ValueError('fs: with base and index')
         expr = ' + '.join(parts) if parts else ''
         d = m.disp & 0xffffffff
@@ -308,7 +385,8 @@ class Rewriter:
         return self.mem(op)
 
     def emit_insn(self, rva, insn, nxt):
-        m, ops = insn.mnemonic, insn.operands
+        m, ops = flow_mn(insn.mnemonic), insn.operands
+        self.in_lea = m == 'lea'
         out = []
         push_ret = [f'lea r11, [rip + {self.L(nxt)}]', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d']
         if m in UNSUPPORTED:
@@ -337,9 +415,12 @@ class Rewriter:
             if ops[0].type == X.X86_OP_IMM:
                 return push_ret + [f'jmp {self.L(ops[0].imm - self.pe.base)}']
             # every code pointer the program can hold already is the address of rewritten code; r11 builds the return address
-            return [f'mov r9d, {self.operand(ops[0])}'] + push_ret + ['jmp r9']
+            # an address below the runtime is an original one the program computed: the runtime maps it
+            k = self.L(rva) + '_x'
+            return [f'mov r9d, {self.operand(ops[0])}', 'cmp r9d, 0xa0000000', f'jae {k}', 'call _pe2_fix_r9', f'{k}:'] + push_ret + ['jmp r9']
         if m == 'jmp':
-            return [f'mov r11d, {self.operand(ops[0])}', 'jmp r11']
+            k = self.L(rva) + '_x'
+            return [f'mov r11d, {self.operand(ops[0])}', 'cmp r11d, 0xa0000000', f'jae {k}', 'call _pe2_fix_r11', f'{k}:', 'jmp r11']
         if m == 'ret':
             n = ops[0].imm if ops else 0
             return ['mov r11d, dword ptr [esp]', f'lea esp, [esp + {4 + n}]', 'jmp r11']
@@ -400,7 +481,8 @@ class Rewriter:
             self.code_imm = None
             if insn.imm_offset and rva + insn.imm_offset in pe.relocs:
                 v = pe.u32(rva + insn.imm_offset)
-                if v - pe.base in self.entries and v - pe.base in self.insns:
+                if v - pe.base in self.entries and v - pe.base in self.insns and not pe.is_string_literal(v - pe.base) \
+                        and v - pe.base not in self.seh and v - pe.base not in self.data_targets:
                     self.code_imm = v
             try:
                 lines = self.emit_insn(rva, insn, nxt)
@@ -412,7 +494,7 @@ class Rewriter:
             for ln in lines:
                 w(f'    {ln}\n')
             # fall-through must reach the instruction at nxt; with overlapping streams that may not be the next label
-            falls = insn.mnemonic not in ('ret', 'jmp', 'int3', 'hlt', 'ud2') and insn.mnemonic not in UNSUPPORTED
+            falls = flow_mn(insn.mnemonic) not in ('ret', 'jmp', 'int3', 'hlt', 'ud2') and insn.mnemonic not in UNSUPPORTED
             if falls:
                 following = order[i + 1] if i + 1 < len(order) else None
                 if nxt not in self.insns:
@@ -429,7 +511,7 @@ class Rewriter:
         w(f'.p2align 3\n_{self.prefix}_fixups:\n'); nf = 0
         for r in sorted(pe.relocs):
             v = pe.u32(r)
-            if v is not None and v - pe.base in self.entries and v - pe.base in self.insns:
+            if v is not None and v - pe.base in self.entries and v - pe.base in self.insns and v - pe.base not in self.data_targets:
                 w(f'    .long {r + pe.base:#x}, 0\n    .quad {self.L(v - pe.base)}\n'); nf += 1
         self.stats['fixups'] = nf
         # module descriptor the loader reads: load base, entry points (for exports), code pointers in data

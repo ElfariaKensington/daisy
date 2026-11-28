@@ -37,6 +37,9 @@ static void reg_load(void) {
         regval *v = &g_rv[g_nrv++]; v->key = lk; v->name = lower_dup(strcmp(n, "@") ? n : ""); v->type = atoi(t);
         if (!d) d = "";
         if (v->type == 4) { uint32_t x = strtoul(d, 0, 0); v->data = malloc(4); memcpy(v->data, &x, 4); v->len = 4; }
+        else if (v->type == 3 || v->type == 7 || v->type == 11) {   /* binary, multi-string, 64-bit: hex bytes */
+            size_t n = strlen(d) / 2; v->data = malloc(n + 1); v->len = (uint32_t)n;
+            for (size_t i = 0; i < n; i++) { unsigned x = 0; sscanf(d + 2 * i, "%2x", &x); v->data[i] = (uint8_t)x; } v->data[n] = 0; }
         else { v->len = strlen(d) + 1; v->data = (uint8_t *)strdup(d); }
     }
     fclose(f);
@@ -49,6 +52,7 @@ static void reg_save(void) {
         regval *v = &g_rv[i];
         if (v->type == 4) fprintf(f, "%s\t%s\t4\t%u\n", v->key, *v->name ? v->name : "@", *(uint32_t *)v->data);
         else if (v->type == 1 || v->type == 2) fprintf(f, "%s\t%s\t%u\t%.*s\n", v->key, *v->name ? v->name : "@", v->type, (int)(v->len ? v->len - 1 : 0), v->data);
+        else if (v->type == 3 || v->type == 7 || v->type == 11) { fprintf(f, "%s\t%s\t%u\t", v->key, *v->name ? v->name : "@", v->type); for (uint32_t k = 0; k < v->len; k++) fprintf(f, "%02x", v->data[k]); fputc('\n', f); }
     }
     fclose(f); rename(t, p);
 }
@@ -114,9 +118,91 @@ NATIVE(advapi32, RegSetValueExA, 6) {
     if (v) { free(v->data); v->type = a[3]; v->len = a[5]; v->data = malloc(a[5] + 1); memcpy(v->data, P(a[4]), a[5]); v->data[a[5]] = 0; reg_save(); }
     pthread_mutex_unlock(&g_rl); return 0;
 }
-NATIVE(advapi32, RegDeleteValueA, 2) { return 0; }
+static uint32_t val_delete(uint32_t h, const char *name) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(h, 0); regval *v = k ? val_find(k, name) : 0; free(k);
+    if (!v) { pthread_mutex_unlock(&g_rl); return 2; }
+    free(v->key); free(v->name); free(v->data); *v = g_rv[--g_nrv]; reg_save();
+    pthread_mutex_unlock(&g_rl); return 0;
+}
+NATIVE(advapi32, RegDeleteValueA, 2) { return val_delete(a[0], P(a[1])); }
 NATIVE(advapi32, RegEnumKeyExA, 8) { return 259; }
 NATIVE(advapi32, RegEnumValueA, 8) { return 259; }
+/* The W functions keep strings as UTF-8 in the same store, so the A and W views agree. */
+static char *wlow(uint32_t w) { if (!w) return 0; char *u = w2u(P(w)); char *l = lo_strdup(u); free(u); return l; }
+NATIVE(advapi32, RegOpenKeyExW, 5) { char *s = wlow(a[1]); uint32_t b[5] = {a[0], A32(s), a[2], a[3], a[4]}; uint32_t r = (uint32_t)n_advapi32_RegOpenKeyExA(b); if (s) lo_free(s); return r; }
+NATIVE(advapi32, RegOpenKeyW, 3) { char *s = wlow(a[1]); uint32_t b[5] = {a[0], A32(s), 0, 0, a[2]}; uint32_t r = (uint32_t)n_advapi32_RegOpenKeyExA(b); if (s) lo_free(s); return r; }
+NATIVE(advapi32, RegCreateKeyExW, 9) { char *s = wlow(a[1]); uint32_t b[9]; memcpy(b, a, sizeof b); b[1] = A32(s); uint32_t r = (uint32_t)n_advapi32_RegCreateKeyExA(b); if (s) lo_free(s); return r; }
+NATIVE(advapi32, RegQueryValueExW, 6) {
+    char *nm = a[1] ? w2u(P(a[1])) : 0;
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], 0); regval *v = k ? val_find(k, nm) : 0; free(k); free(nm);
+    if (!v) { pthread_mutex_unlock(&g_rl); return 2; }
+    if (a[3]) *(uint32_t *)P(a[3]) = v->type;
+    uint32_t ret = 0;
+    if (v->type == 1 || v->type == 2) {   /* stored as UTF-8: handed out as UTF-16 */
+        uint16_t *w = malloc(2 * (v->len + 1)); uint32_t n = u2w((const char *)v->data, w, v->len + 1), need = 2 * (n + 1);
+        if (a[5]) { uint32_t cap = *(uint32_t *)P(a[5]); if (a[4] && cap < need) ret = 234; else if (a[4]) { memcpy(P(a[4]), w, 2 * n); ((uint16_t *)P(a[4]))[n] = 0; } *(uint32_t *)P(a[5]) = need; }
+        free(w);
+    } else if (a[5]) { uint32_t cap = *(uint32_t *)P(a[5]); if (a[4] && cap < v->len) ret = 234; else if (a[4]) memcpy(P(a[4]), v->data, v->len); *(uint32_t *)P(a[5]) = v->len; }
+    pthread_mutex_unlock(&g_rl); return ret;
+}
+NATIVE(advapi32, RegSetValueExW, 6) {
+    char *nm = wlow(a[1]); uint32_t ty = a[3], len = a[5]; uint8_t *data = P(a[4]); char *s = 0;
+    if ((ty == 1 || ty == 2) && data) {
+        uint16_t *w = malloc(len + 2); memcpy(w, data, len); w[len / 2] = 0; char *u = w2u(w); free(w);
+        s = lo_strdup(u); free(u); data = (uint8_t *)s; len = (uint32_t)strlen(s) + 1;
+    }
+    uint32_t b[6] = {a[0], A32(nm), 0, ty, A32(data), len}; uint32_t r = (uint32_t)n_advapi32_RegSetValueExA(b);
+    if (nm) lo_free(nm); if (s) lo_free(s); return r;
+}
+NATIVE(advapi32, RegDeleteValueW, 2) { char *n = a[1] ? w2u(P(a[1])) : 0; uint32_t r = val_delete(a[0], n); free(n); return r; }
+NATIVE(advapi32, RegDeleteKeyW, 2) {
+    char *sub = a[1] ? w2u(P(a[1])) : 0;
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], sub); free(sub); uint32_t r = 2;
+    if (k && key_exists(k)) {
+        size_t kl = strlen(k); r = 0;
+        for (uint32_t i = 0; i < g_nkeys; i++) if (!strncmp(g_keys[i], k, kl) && g_keys[i][kl] == '\\') { r = 5; break; }   /* Windows refuses a key that still has subkeys */
+        if (!r) {
+            for (uint32_t i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) { free(g_keys[i]); g_keys[i] = g_keys[--g_nkeys]; break; }
+            for (uint32_t i = 0; i < g_nrv;) if (!strcmp(g_rv[i].key, k)) { free(g_rv[i].key); free(g_rv[i].name); free(g_rv[i].data); g_rv[i] = g_rv[--g_nrv]; } else i++;
+            reg_save();
+        }
+    }
+    free(k); pthread_mutex_unlock(&g_rl); return r;
+}
+/* the direct subkeys of a key, in the store's order */
+static const char *subkey(const char *k, uint32_t idx, uint32_t *count, uint32_t *maxlen) {
+    size_t kl = strlen(k); uint32_t n = 0; const char *hit = 0; if (maxlen) *maxlen = 0;
+    for (uint32_t i = 0; i < g_nkeys; i++) {
+        const char *s = g_keys[i]; if (strncmp(s, k, kl) || s[kl] != '\\' || strchr(s + kl + 1, '\\')) continue;
+        if (n == idx) hit = s + kl + 1; if (maxlen && strlen(s + kl + 1) > *maxlen) *maxlen = (uint32_t)strlen(s + kl + 1); n++;
+    }
+    if (count) *count = n; return hit;
+}
+NATIVE(advapi32, RegEnumKeyExW, 8) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], 0); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
+    const char *s = subkey(k, a[1], 0, 0); uint32_t r = 259;
+    if (s) { uint32_t cap = *(uint32_t *)P(a[3]), n = (uint32_t)strlen(s); if (cap <= n) r = 234; else { u2w(s, P(a[2]), cap); *(uint32_t *)P(a[3]) = n; r = 0; } }
+    if (!r && a[6]) *(uint32_t *)P(a[6]) = 0;
+    if (!r && a[7]) memset(P(a[7]), 0, 8);
+    free(k); pthread_mutex_unlock(&g_rl); return r;
+}
+NATIVE(advapi32, RegQueryInfoKeyW, 12) {
+    pthread_mutex_lock(&g_rl); reg_load();
+    char *k = key_path(a[0], 0); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
+    uint32_t ns = 0, ml = 0, nv = 0, mvn = 0, mv = 0; subkey(k, 0xffffffffu, &ns, &ml);
+    for (uint32_t i = 0; i < g_nrv; i++) if (!strcmp(g_rv[i].key, k)) { nv++; if (strlen(g_rv[i].name) > mvn) mvn = (uint32_t)strlen(g_rv[i].name); uint32_t l = g_rv[i].type == 1 || g_rv[i].type == 2 ? 2 * g_rv[i].len : g_rv[i].len; if (l > mv) mv = l; }
+    free(k); pthread_mutex_unlock(&g_rl);
+    if (a[2]) *(uint32_t *)P(a[2]) = 0; if (a[1] && a[2]) *(uint16_t *)P(a[1]) = 0;
+    uint32_t out[8] = {ns, ml, 0, nv, mvn, mv, 0, 0};
+    for (int i = 0; i < 6; i++) if (a[4 + i]) *(uint32_t *)P(a[4 + i]) = out[i];
+    if (a[11]) memset(P(a[11]), 0, 8);
+    return 0;
+}
+NATIVE(advapi32, RegFlushKey, 1) { pthread_mutex_lock(&g_rl); reg_load(); reg_save(); pthread_mutex_unlock(&g_rl); return 0; }
 NATIVE(advapi32, GetUserNameA, 2) { strcpy(P(a[0]), "Player"); *(uint32_t *)P(a[1]) = 7; return 1; }
 
 /* ---------------- sockets ---------------- */

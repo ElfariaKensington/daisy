@@ -86,6 +86,10 @@ NATIVE(kernel32, VirtualQuery, 3) {
     pthread_mutex_lock(&g_vl); resv *r = resv_find(a[0]); pthread_mutex_unlock(&g_vl);
     m[0] = page; m[1] = r ? r->base : page; m[2] = 4;
     m[3] = r ? r->base + r->size - page : 0x1000; m[4] = 0x1000; m[5] = 4; m[6] = 0x20000;
+    /* inside a module image: its allocation base is the module handle (Delphi finds a class's module this way) */
+    extern const pe2_modreg pe2_modules[];
+    for (const pe2_modreg *mr = pe2_modules; mr->name; mr++)
+        if (a[0] - mr->desc->base < mr->size) { m[1] = mr->desc->base; m[2] = 0x80; m[3] = ((mr->desc->base + mr->size + 0xfff) & ~0xfffu) - page; m[5] = 0x80; m[6] = 0x1000000; break; }
     return 28;
 }
 NATIVE(kernel32, VirtualLock, 2) { return 1; }
@@ -426,7 +430,7 @@ NATIVE(kernel32, LoadLibraryA, 1) {
     return h;
 }
 NATIVE(kernel32, LoadLibraryExA, 3) { uint32_t h = pe2_load_library(P(a[0])); if (!h) { fprintf(stderr, "pe2: LoadLibraryEx(%s) failed\n", (char *)P(a[0])); set_last_error(126); } return h; }
-NATIVE(kernel32, LoadLibraryW, 1) { char *n = w2u(P(a[0])); uint32_t h = pe2_load_library(n); if (!h) fprintf(stderr, "pe2: LoadLibraryW(%s) failed\n", n); free(n); return h; }
+NATIVE(kernel32, LoadLibraryW, 1) { char *n = w2u(P(a[0])); uint32_t h = n && *n ? pe2_load_library(n) : 0; if (!h) { fprintf(stderr, "pe2: LoadLibraryW(%s) failed\n", n ? n : ""); set_last_error(n && *n ? 126 : 87); } free(n); return h; }
 NATIVE(kernel32, FreeLibrary, 1) { return pe2_free_library(a[0]); }
 NATIVE(kernel32, DisableThreadLibraryCalls, 1) { return 1; }
 NATIVE(kernel32, GetProcAddress, 2) {

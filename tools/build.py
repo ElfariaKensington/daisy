@@ -21,9 +21,13 @@ def one(job):
         return f'{os.path.basename(path)}: up to date'
     r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'pe2mac', 'rewrite.py'), path, pfx, s, '--base', hex(base)],
                        capture_output=True, text=True)
-    if r.returncode: return f'REWRITE FAILED {path}\n{r.stderr}'
+    if r.returncode:
+        if os.path.exists(out + '.o'): os.remove(out + '.o')   # a stale object from an older rewrite must not be linked
+        return f'REWRITE FAILED {path}\n{r.stderr}'
     c = subprocess.run(CC + ['-c', s, '-o', out + '.o'], capture_output=True, text=True)
-    if c.returncode: return f'ASSEMBLE FAILED {path}\n{c.stderr[:3000]}'
+    if c.returncode:
+        if os.path.exists(out + '.o'): os.remove(out + '.o')
+        return f'ASSEMBLE FAILED {path}\n{c.stderr[:3000]}'
     open(out + '.base', 'w').write(hex(base))
     return r.stdout.strip()
 
@@ -53,6 +57,38 @@ def auto_modules(gamedir, exe):
             if d.endswith('.dll') and d not in seen and d != 'dbghelp.dll' and is32(idx[d]) and (d.encode() in raw or d.encode('utf-16le') in raw or d[:-4].encode() + b'\0' in raw):
                 seen.add(d); opt.append(d); q.append(d)
     return need, opt
+
+def os_imports(paths):
+    """{dll: set(names)} the given modules import by name"""
+    sys.path.insert(0, HERE); from pe2mac.rewrite import PE
+    import struct
+    out = {}
+    for p in paths:
+        pe = PE(p); rva = pe.dirs[1][0]
+        while rva:
+            oft, _, _, nm, ft = struct.unpack_from('<IIIII', pe.b, pe.off(rva)); rva += 20
+            if not nm: break
+            dll = pe.b[pe.off(nm):].split(b'\0')[0].decode('latin1').lower(); t = oft or ft
+            while True:
+                e = pe.u32(t); t += 4
+                if not e: break
+                if not e & 0x80000000: out.setdefault(dll, set()).add(pe.b[pe.off(e) + 2:].split(b'\0')[0].decode('latin1'))
+    return out
+
+def gui_mode(paths):
+    """A program with a real window interface (common controls, common dialogs, or many window and drawing functions
+    the classic game runtime does not have) is built with the full 32-bit window layer (runtime/gui32*.m). Games keep
+    the classic runtime (runtime/user32.m). DAISY_GUI32=1/0 forces the choice."""
+    f = os.environ.get('DAISY_GUI32')
+    if f in ('0', '1'): return f == '1', 'forced by DAISY_GUI32'
+    imp = os_imports(paths)
+    if 'comctl32.dll' in imp or 'comdlg32.dll' in imp: return True, 'imports common controls or dialogs'
+    rt = os.path.join(HERE, 'runtime'); have = set()
+    for fn, dll in (('user32.m', 'user32'), ('client_misc.c', 'gdi32')):
+        for m in re.finditer(r'^\s*(?:NATIVE|CDECL)\(' + dll + r', *([A-Za-z0-9_]+)', open(os.path.join(rt, fn)).read(), re.M): have.add((dll + '.dll', m.group(1)))
+    lack = sorted(n for d in ('user32.dll', 'gdi32.dll') for n in imp.get(d, ()) if (d, n) not in have)
+    if len(lack) >= 8: return True, f'{len(lack)} window or drawing functions the game runtime lacks'
+    return False, (f'game runtime ({len(lack)} lacking: ' + ' '.join(lack) + ')') if lack else 'game runtime'
 
 def main():
     gamedir, outdir, exe, dlls = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
@@ -89,13 +125,16 @@ def main():
         f.write('    {0, 0, 0}};\n')
         f.write(f'const char *pe2_program_exe = "{os.path.basename(find(gamedir, exe))}";\n')
     rt = os.path.join(HERE, 'runtime')
-    srcs = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith(('.c', '.s', '.m'))]
+    gui, why = gui_mode([j[0] for j in jobs]); print('window layer:', 'full (32-bit GUI)' if gui else 'classic', '-', why)
+    guifiles = {'gui32.m', 'gui32_font.m', 'w32glue.m'}
+    srcs = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith(('.c', '.s', '.m'))
+            and (f not in guifiles if not gui else f != 'user32.m')]
     objs = [j[3] + '.o' for j in jobs]
     exe_out = os.path.join(outdir, os.path.splitext(os.path.basename(exe))[0].lower())
-    cmd = CC + ['-O1', '-g', '-w', '-I', rt, f'-ffile-prefix-map={HERE}=.', f'-ffile-prefix-map={os.path.abspath(outdir)}=.', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
+    cmd = CC + ['-O1', '-g', '-w'] + (['-DPE2_GUI32'] if gui else []) + ['-I', rt, f'-ffile-prefix-map={HERE}=.', f'-ffile-prefix-map={os.path.abspath(outdir)}=.', '-o', exe_out] + srcs + [os.path.join(outdir, 'modules.c')] + objs + \
           ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w',   # without -no_fixup_chains a newer linker ignores the load address
           
-           '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'ImageIO', '-framework', 'CoreServices', '-framework', 'AudioToolbox']
+           '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'ImageIO', '-framework', 'CoreServices', '-framework', 'AudioToolbox', '-framework', 'Security'] + (['-framework', 'CoreText'] if gui else [])
     r = subprocess.run(cmd, capture_output=True, text=True)
     print('@P compile 1.0', flush=True); print(r.stderr[-4000:] if r.returncode else 'linked ' + exe_out)
     sys.exit(r.returncode)

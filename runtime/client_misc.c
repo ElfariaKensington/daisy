@@ -7,6 +7,7 @@
 #include <time.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+#ifndef PE2_GUI32   /* a program with a window interface gets the full gdi32 of the window layer (gui32_font.m) */
 /* ---------------- gdi32 (fonts/DIBs are rasterized by D3DX through these; minimal for now) ---------------- */
 static uint32_t g_gdi = 0x00060000;
 NATIVE(gdi32, GetDeviceCaps, 2) {
@@ -57,6 +58,7 @@ NATIVE(gdi32, GetCharacterPlacementA, 6) { return 0; }
 NATIVE(gdi32, GetCharacterPlacementW, 6) { return 0; }
 NATIVE(gdi32, GetFontLanguageInfo, 1) { return 0; }
 
+#endif
 /* ---------------- dinput8 ---------------- */
 static const char *DI_M[] = {"QueryInterface", "AddRef", "Release", "CreateDevice", "EnumDevices", "GetDeviceStatus", "RunControlPanel",
                              "Initialize", "FindDevice", "EnumDevicesBySemantics", "ConfigureDevices"};
@@ -174,7 +176,9 @@ NATIVE(ole32, CoUninitialize, 0) { return 0; }
 extern uint32_t dxdiag_create(void);
 NATIVE(ole32, CoCreateInstance, 5) {
     uint32_t *g = P(a[0]);
-    if (g[0] == 0xA65B8071) { *(uint32_t *)P(a[4]) = dxdiag_create(); return 0; }    /* CLSID_DxDiagProvider */ fprintf(stderr, "pe2: CoCreateInstance %08x not available\n", g[0]); *(uint32_t *)P(a[4]) = 0; return 0x80040154; }
+    if (g[0] == 0xA65B8071) { *(uint32_t *)P(a[4]) = dxdiag_create(); return 0; }    /* CLSID_DxDiagProvider */
+    extern uint32_t pe2_wic_create(void);   /* runtime/wic.m: the imaging factory (CLSID_WICImagingFactory, ...Factory2) */
+    if (g[0] == 0xcacaf262u || g[0] == 0x317d06e8u) { *(uint32_t *)P(a[4]) = pe2_wic_create(); return 0; } fprintf(stderr, "pe2: CoCreateInstance %08x not available\n", g[0]); *(uint32_t *)P(a[4]) = 0; return 0x80040154; }
 NATIVE(ole32, StringFromGUID2, 3) {
     uint8_t *g = P(a[0]); char t[48];
     snprintf(t, sizeof t, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6),

@@ -24,6 +24,14 @@ uint64_t w32_invoke(w32_desc *d, uint32_t *a);
         {#regdll ".dll", #nm, n_##regdll##_##nm##tag, 0, 0, W32_WEAK};                                             \
     __attribute__((used, section("__DATA,w32desc"))) static w32_desc *const dp_##regdll##_##nm##tag[2] =           \
         {&d_##regdll##_##nm##tag, (w32_desc *)&r_##regdll##_##nm##tag};
+/* an entry exported by ordinal only */
+#define W32_ORD(dll, n, fnp, sigstr)                                                                              \
+    static w32_desc d_ord_##dll##_##fnp = {#dll ".dll", "#" #n, (void *)(fnp), sigstr, "", 0, -1, 0, 0};             \
+    static uint64_t n_ord_##dll##_##fnp(uint32_t *a) { return w32_invoke(&d_ord_##dll##_##fnp, a); }               \
+    __attribute__((used, section("__DATA,pe2nat"))) static w32_reg r_ord_##dll##_##fnp =                          \
+        {#dll ".dll", "#" #n, n_ord_##dll##_##fnp, 0, n, W32_WEAK};                                                 \
+    __attribute__((used, section("__DATA,w32desc"))) static w32_desc *const dp_ord_##dll##_##fnp[2] =              \
+        {&d_ord_##dll##_##fnp, (w32_desc *)&r_ord_##dll##_##fnp};
 #define W64(dll, nm, ret, ...) static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__);                                \
     W32_ENTRY(dll, dll, nm, #__VA_ARGS__, #ret, w_##dll##_##nm, )                                               \
     static WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)

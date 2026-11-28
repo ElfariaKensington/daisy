@@ -83,6 +83,8 @@ uint32_t pe2_module_by_name(const char *name);
 const char *pe2_module_name(uint32_t hmod);
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n);
 uint32_t pe2_native_addr(const char *dll, const char *name);
+int      pe2_is_program_code(uint64_t addr);           /* inside a module's rewritten code */
+pe2_fn   pe2_native_fn(const char *dll, const char *name);   /* C entry of a registered native, 0 if none */
 /* COM: an object in low memory whose first dword points at a vtable of native stubs.
    Methods are natives registered under the interface name (dll "<Iface>.dll"), stdcall with `this` first. */
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);

@@ -70,7 +70,7 @@ typedef struct cwin {
     uint32_t magic, self;            /* the WindowRef (and its port) is this block's own low address */
     uint32_t target[2];              /* {magic, window}: the window's event target */
     uint32_t refcon, wclass, visible;
-    NSWindow *win; NSView *view; CGContextRef ctx; int w, h;
+    NSWindow *win; NSView *view; CGContextRef ctx; int w, h, bw, bh;    /* port size; bitmap size (the port is its top left) */
     whandler hs[MAXH]; int nh;
 } cwin;
 static cwin *g_wins[256]; static int g_nwins;
@@ -78,31 +78,38 @@ static cwin *win_of(uint32_t h) { cwin *c = P(h); return h && c->magic == (uint3
 static cwin *target_win(uint32_t t) { uint32_t *p = P(t); if (!t || ((uintptr_t)HP(t) >> 32)) return NULL; return p[0] == (uint32_t)WIN_MAGIC + 1 ? win_of(p[1]) : NULL; }
 static CGFloat screen_h(void) { return NSScreen.screens.count ? NSScreen.screens[0].frame.size.height : 1080; }
 
+/* The program keeps the context QDBeginCGContext gave it (often for its whole run), so the context must never be
+   replaced: the bitmap is made once, as large as the screen, and the port is its top-left part. A port's origin is
+   its bottom left, so each QDBeginCGContext moves the origin to the port's bottom edge inside the bitmap.
+   (Replacing the bitmap on a resize left a program drawing into the old one: measured with Angband 3.0.9b.) */
 static void make_backing(cwin *c, int w, int h) {
     if (w < 1) w = 1; if (h < 1) h = 1;
+    if (c->ctx && w <= c->bw && h <= c->bh) { c->w = w; c->h = h; return; }
+    NSRect sf = NSScreen.screens.count ? NSScreen.screens[0].frame : NSMakeRect(0, 0, 1920, 1080);
+    int bw = MAX(w, (int)sf.size.width), bh = MAX(h, (int)sf.size.height);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef n = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+    CGContextRef n = CGBitmapContextCreate(NULL, bw, bh, 8, 0, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
     CGColorSpaceRelease(cs);
-    CGContextSetRGBFillColor(n, 1, 1, 1, 1); CGContextFillRect(n, CGRectMake(0, 0, w, h));     /* a new window is white */
-    if (c->ctx) {               /* keep what was drawn, anchored at the top left as a Carbon window keeps it */
+    CGContextSetRGBFillColor(n, 1, 1, 1, 1); CGContextFillRect(n, CGRectMake(0, 0, bw, bh));     /* a new window is white */
+    if (c->ctx) {               /* a port larger than the screen: what was drawn moves to the new bitmap's top left */
         CGImageRef old = CGBitmapContextCreateImage(c->ctx);
-        CGContextDrawImage(n, CGRectMake(0, h - c->h, c->w, c->h), old); CGImageRelease(old);
-        /* the program may hold the old context: it keeps working, but the window shows the new one */
+        CGContextDrawImage(n, CGRectMake(0, bh - c->bh, c->bw, c->bh), old); CGImageRelease(old);
     }
-    c->ctx = n; c->w = w; c->h = h;
+    c->ctx = n; c->w = w; c->h = h; c->bw = bw; c->bh = bh;
 }
 
 static void send_window_event(cwin *c, UInt32 kind, void (^fill)(EventRef));
+static cwin *cwin_of_nswindow(NSWindow *w);
 @interface M32CarbonView : NSView { @public cwin *cw; } @end
 @implementation M32CarbonView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isOpaque { return YES; }
 - (void)drawRect:(NSRect)r {
     if (!cw || !cw->ctx) return;
-    CGImageRef img = CGBitmapContextCreateImage(cw->ctx);
+    CGImageRef all = CGBitmapContextCreateImage(cw->ctx), img = CGImageCreateWithImageInRect(all, CGRectMake(0, 0, cw->w, cw->h));
     CGContextRef g = NSGraphicsContext.currentContext.CGContext;
     CGContextDrawImage(g, CGRectMake(0, self.bounds.size.height - cw->h, cw->w, cw->h), img);
-    CGImageRelease(img);
+    CGImageRelease(img); CGImageRelease(all);
 }
 static UInt32 carbon_mods(NSEventModifierFlags f) {
     UInt32 m = 0;
@@ -274,7 +281,17 @@ MAC(ReceiveNextEvent) {     /* (count, list, EventTimeout seconds, pull, EventRe
 }
 MAC(SendEventToEventTarget) {
     EventRef ev = HP(a[0]);
-    if (ev && GetEventClass(ev) == NSEV_CLASS) { NSEvent *e = g_nsev; g_nsev = nil; if (e) { [NSApp sendEvent:e]; [NSApp updateWindows]; [e release]; } return 0; }
+    if (ev && GetEventClass(ev) == NSEV_CLASS) {
+        NSEvent *e = g_nsev; g_nsev = nil;
+        if (e) {
+            /* a key for one of the program's windows that is not the key window (the app is in the background, as
+               when it is driven by a script) goes to that window, as Carbon delivered keys to the focused window */
+            NSWindow *w = e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp ? [NSApp windowWithWindowNumber:e.windowNumber] : nil;
+            if (w && !NSApp.keyWindow && cwin_of_nswindow(w)) [w sendEvent:e]; else [NSApp sendEvent:e];
+            [NSApp updateWindows]; [e release];
+        }
+        return 0;
+    }
     cwin *c = target_win(a[1]);
     if (c) return (uint32_t)m32_dispatch(c, ev);
     return (uint32_t)SendEventToEventTarget(ev, HP(a[1]));
@@ -288,7 +305,22 @@ MAC(WaitNextEvent) {        /* (mask, EventRecord *, sleep ticks, mouse region):
     if (a[1]) memset(P(a[1]), 0, 16);
     return 0;
 }
-MAC(ConvertEventRefToEventRecord) { if (a[1]) memset(P(a[1]), 0, 16); return 0; }
+/* the classic EventRecord {what, message, when, where, modifiers}, packed: keys carry (key code << 8) | character */
+MAC(ConvertEventRefToEventRecord) {
+    uint8_t *r = P(a[1]); EventRef ev = HP(a[0]); if (!r) return 0;
+    memset(r, 0, 16);
+    if (!ev || GetEventClass(ev) != kEventClassKeyboard) return 0;
+    UInt32 k = GetEventKind(ev), code = 0, mods = 0; char ch = 0;
+    if (k != kEventRawKeyDown && k != kEventRawKeyRepeat && k != kEventRawKeyUp) return 0;
+    GetEventParameter(ev, kEventParamKeyMacCharCodes, typeChar, NULL, 1, NULL, &ch);
+    GetEventParameter(ev, kEventParamKeyCode, typeUInt32, NULL, 4, NULL, &code);
+    GetEventParameter(ev, kEventParamKeyModifiers, typeUInt32, NULL, 4, NULL, &mods);
+    *(uint16_t *)r = k == kEventRawKeyDown ? keyDown : k == kEventRawKeyRepeat ? autoKey : keyUp;
+    *(uint32_t *)(r + 2) = (code & 0xff) << 8 | (uint8_t)ch;
+    *(uint32_t *)(r + 6) = (uint32_t)(GetEventTime(ev) * 60);
+    *(uint16_t *)(r + 14) = (uint16_t)mods;
+    return 1;
+}
 MAC(RunApplicationEventLoop) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp activateIgnoringOtherApps:YES];
     x_RunApplicationEventLoop(); return 0;
@@ -362,7 +394,6 @@ MAC(GetMBarHeight)          { NSScreen *s = NSScreen.screens.firstObject; return
    kEventMenuEnableItems handler has enabled, checked and renamed items), and choosing an item sends the Carbon
    command event the item would have sent: to the menu, then the focused window, then the application. */
 @interface M32MenuMirror : NSObject <NSMenuDelegate> { @public MenuRef m; } @end
-static cwin *cwin_of_nswindow(NSWindow *w);
 static void fill_mirror(NSMenu *nm, MenuRef m);
 static void send_command(MenuRef m, UInt16 index, UInt32 cmd) {
     EventRef ev = NULL;
@@ -394,6 +425,7 @@ static void send_command(MenuRef m, UInt16 index, UInt32 cmd) {
 }
 - (void)choose:(NSMenuItem *)it {
     UInt32 cmd = kHICommandQuit; if (it.tag) x_GetMenuItemCommandID(m, (UInt16)it.tag, &cmd);
+    CT("menu item %ld '%s' chosen\n", (long)it.tag, it.title.UTF8String);
     send_command(it.tag ? m : NULL, (UInt16)it.tag, cmd);
 }
 @end
@@ -427,7 +459,12 @@ static void fill_mirror(NSMenu *nm, MenuRef m) {
         [nm addItem:it]; [it release];
     }
 }
+static void app_ready(void) {    /* a pure Carbon program never starts Cocoa itself: the menu bar and windows need it */
+    if (NSApp) return;
+    NSApplicationLoad(); [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+}
 static void mirror_menubar(void) {
+    app_ready();
     MenuRef root = x_AcquireRootMenu(); if (!root) return;
     NSMenu *bar = [[NSMenu alloc] initWithTitle:@"Main"];
     for (UInt16 i = 1, n = x_CountMenuItems(root); i <= n; i++) {
@@ -439,6 +476,7 @@ static void mirror_menubar(void) {
             NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(choose:) keyEquivalent:@"q"]; q.target = nm.delegate; q.tag = 0; [nm addItem:q]; [q release];
         }
         NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:nm.title action:NULL keyEquivalent:@""]; top.submenu = nm; [bar addItem:top]; [top release];
+        CT("menu '%s', %ld items\n", nm.title.UTF8String, (long)nm.numberOfItems);
     }
     NSApp.mainMenu = bar;
     CT("menu bar: %ld menus\n", (long)bar.numberOfItems);
@@ -446,9 +484,18 @@ static void mirror_menubar(void) {
 
 /* ---------------------------------------------------------------- windows (Cocoa) */
 static NSRect ns_content(const int16_t *r) {     /* a QuickDraw rectangle {top, left, bottom, right} in global coordinates */
-    return NSMakeRect(r[1], screen_h() - r[2], r[3] - r[1], r[2] - r[0]);
+    /* an empty or inverted rectangle (a program that sizes the window afterwards) becomes 1x1 at its top left */
+    int w = r[3] - r[1], h = r[2] - r[0]; if (w < 1) w = 1; if (h < 1) h = 1;
+    return NSMakeRect(r[1], screen_h() - r[0] - h, w, h);
+}
+/* show a window: also when the app is not (yet) frontmost, as a Carbon window was shown */
+static void show(cwin *c) {
+    [c->win orderFrontRegardless]; [c->win makeKeyWindow]; c->visible = 1; [NSApp activateIgnoringOtherApps:YES];
+    CT("show window %#x: visible %d, frame %s, app hidden %d, active space %d, occlusion %#lx, level %ld, alpha %g\n", c->self, c->win.visible, NSStringFromRect(c->win.frame).UTF8String,
+       NSApp.hidden, c->win.onActiveSpace, (unsigned long)c->win.occlusionState, (long)c->win.level, c->win.alphaValue);
 }
 MAC(CreateNewWindow) {      /* (class, attributes, const Rect *content, WindowRef *out) */
+    app_ready();
     cwin *c = lo_alloc(sizeof *c, 1);
     c->magic = (uint32_t)WIN_MAGIC; c->self = A32(c); c->target[0] = (uint32_t)WIN_MAGIC + 1; c->target[1] = A32(c); c->wclass = a[0];
     NSWindowStyleMask st = NSWindowStyleMaskTitled;
@@ -469,10 +516,10 @@ MAC(CreateNewWindow) {      /* (class, attributes, const Rect *content, WindowRe
     return 0;
 }
 MAC(DisposeWindow)          { cwin *c = win_of(a[0]); if (c) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
-MAC(ShowWindow)             { cwin *c = win_of(a[0]); if (c) { [c->win makeKeyAndOrderFront:nil]; c->visible = 1; [NSApp activateIgnoringOtherApps:YES]; } return 0; }
+MAC(ShowWindow)             { cwin *c = win_of(a[0]); if (c) show(c); return 0; }
 MAC(HideWindow)             { cwin *c = win_of(a[0]); if (c) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
-MAC(TransitionWindow)       { cwin *c = win_of(a[0]); if (!c) return 0; if (a[2] == kWindowShowTransitionAction) { [c->win makeKeyAndOrderFront:nil]; c->visible = 1; } else if (a[2] == kWindowHideTransitionAction) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
-MAC(SelectWindow)           { cwin *c = win_of(a[0]); if (c) [c->win makeKeyAndOrderFront:nil]; return 0; }
+MAC(TransitionWindow)       { cwin *c = win_of(a[0]); if (!c) return 0; if (a[2] == kWindowShowTransitionAction) show(c); else if (a[2] == kWindowHideTransitionAction) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
+MAC(SelectWindow)           { cwin *c = win_of(a[0]); if (c) show(c); return 0; }
 MAC(IsWindowVisible)        { cwin *c = win_of(a[0]); return c && c->win.visible; }
 MAC(SetWRefCon)             { cwin *c = win_of(a[0]); if (c) c->refcon = a[1]; return 0; }
 MAC(GetWRefCon)             { cwin *c = win_of(a[0]); return c ? c->refcon : 0; }
@@ -512,7 +559,11 @@ MAC(SizeWindow)             { cwin *c = win_of(a[0]); if (c) { NSPoint tl = NSMa
 MAC(GetPortBounds)          { cwin *c = win_of(a[0]); int16_t *r = P(a[1]); if (r) { r[0] = r[1] = 0; r[2] = c ? c->h : 0; r[3] = c ? c->w : 0; } return a[1]; }
 /* the port's drawing context: the window's bitmap, origin at the bottom left like a Carbon port's CG context */
 static cwin *cwin_of_ctx(CGContextRef g) { for (int i = 0; i < g_nwins; i++) if (g_wins[i]->ctx == g) return g_wins[i]; return NULL; }
-MAC(QDBeginCGContext)       { cwin *c = win_of(a[0]); if (!c) return (uint32_t)paramErr; CGContextSaveGState(c->ctx); *(uint32_t *)P(a[1]) = H(c->ctx); return 0; }
+MAC(QDBeginCGContext) {
+    cwin *c = win_of(a[0]); if (!c) return (uint32_t)paramErr;
+    CGContextSaveGState(c->ctx); CGContextTranslateCTM(c->ctx, 0, c->bh - c->h); CGContextClipToRect(c->ctx, CGRectMake(0, 0, c->w, c->h));
+    *(uint32_t *)P(a[1]) = H(c->ctx); return 0;
+}
 MAC(QDEndCGContext)         { cwin *c = win_of(a[0]); CGContextRef g = a[1] ? O(*(uint32_t *)P(a[1])) : NULL; if (g) CGContextRestoreGState(g); if (c) c->view.needsDisplay = YES; return 0; }
 MAC(CGContextSynchronize)   { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c) c->view.needsDisplay = YES; else CGContextSynchronize(g); return 0; }
 MAC(CGContextFlush)         { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c) [c->view display]; else CGContextFlush(g); return 0; }
@@ -544,6 +595,7 @@ MAC(GetQDGlobalsScreenBits) {   /* BitMap {baseAddr, rowBytes, bounds}: the main
 MAC(ExitToShell)            { fflush(0); exit(0); }
 MAC(CreateStandardAlert) {  /* (type, CFString error, CFString explanation, param, DialogRef *out) */
     NSAlert *al = [NSAlert new]; al.messageText = O(a[1]) ?: @""; if (a[2]) al.informativeText = O(a[2]);
+    CT("alert: %s / %s\n", [O(a[1]) UTF8String], a[2] ? [O(a[2]) UTF8String] : "");
     al.alertStyle = a[0] == kAlertStopAlert ? NSAlertStyleCritical : NSAlertStyleWarning;
     if (a[4]) *(uint32_t *)P(a[4]) = H(al);
     return 0;
@@ -568,6 +620,23 @@ MAC(AECreateDesc)           { return (uint32_t)errAEDescNotFound; }
 MAC(AEDisposeDesc)          { return 0; }
 MAC(AEGetNthPtr)            { return (uint32_t)errAEDescNotFound; }
 MAC(AEGetParamDesc)         { return (uint32_t)errAEDescNotFound; }
+/* QuickTime movies and the Sound Manager do not exist in 64-bit: the program is told sound files cannot be opened
+   and that there is no sound channel, which programs of the time handled as "no sound" */
+MAC(EnterMovies)            { return 0; }
+MAC(ExitMovies)             { return 0; }
+MAC(OpenMovieFile)          { if (a[1]) *(int16_t *)P(a[1]) = 0; return (uint32_t)fnfErr; }
+MAC(CloseMovieFile)         { return 0; }
+MAC(NewMovieFromFile)       { if (a[0]) *(uint32_t *)P(a[0]) = 0; return (uint32_t)fnfErr; }
+MAC(DisposeMovie)           { return 0; }
+MAC(DisposeMovieTrack)      { return 0; }
+MAC(GetMovieIndTrackType)   { return 0; }
+MAC(GetTrackDuration)       { return 0; }
+MAC(PutMovieIntoTypedHandle){ return (uint32_t)paramErr; }
+MAC(SndNewChannel)          { if (a[0]) *(uint32_t *)P(a[0]) = 0; return (uint32_t)notEnoughHardwareErr; }
+MAC(SndDisposeChannel)      { return 0; }
+MAC(SndDoImmediate)         { return (uint32_t)badChannel; }
+MAC(SndPlay)                { return (uint32_t)badChannel; }
+MAC(SndChannelStatus)       { return (uint32_t)badChannel; }
 /* QuickTime graphics importers do not exist in 64-bit: images are not imported (tile graphics stay off) */
 MAC(GetGraphicsImporterForFile) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return (uint32_t)-2003; }   /* cantFindHandler */
 MAC(GraphicsImportCreateCGImage) { return (uint32_t)-2003; }
@@ -748,4 +817,19 @@ MAC(ATSUDrawText) {           /* (layout, start, length, Fixed x, Fixed y) in th
     CFRelease(f); return 0;
 }
 
+/* test switch (M32_SCRIPT "shot <file>"): the first window's own bitmap as a PNG, which is what the program drew even
+   when the window is covered and AppKit has not shown it yet */
+#include <ImageIO/ImageIO.h>
+int m32_carbon_shot(const char *path) {
+    for (int i = 0; i < g_nwins; i++) {
+        cwin *c = g_wins[i]; if (!c->visible || !c->ctx) continue;
+        CGImageRef all = CGBitmapContextCreateImage(c->ctx), img = CGImageCreateWithImageInRect(all, CGRectMake(0, 0, c->w, c->h));
+        CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+        CGImageDestinationRef d = CGImageDestinationCreateWithURL(u, CFSTR("public.png"), 1, NULL);
+        int ok = 0; if (d) { CGImageDestinationAddImage(d, img, NULL); ok = CGImageDestinationFinalize(d); CFRelease(d); }
+        CFRelease(u); CGImageRelease(img); CGImageRelease(all);
+        return ok;
+    }
+    return 0;
+}
 __attribute__((constructor)) static void carbon_trace_init(void) { g_ctrace = getenv("M32_TRACE") != NULL; }

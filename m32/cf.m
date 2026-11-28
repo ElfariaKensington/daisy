@@ -112,11 +112,17 @@ MAC(CFStringCreateMutableCopy) { return H(CFStringCreateMutableCopy(NULL, i32(a[
 MAC(CFStringCreateCopy) { return H(CFStringCreateCopy(NULL, CF(a[1]))); }
 MAC(CFStringGetPascalString) { return ret_bool(CFStringGetPascalString(CF(a[0]), P(a[1]), i32(a[2]), a[3])); }
 MAC(CFStringGetCString) { return ret_bool(CFStringGetCString(CF(a[0]), P(a[1]), i32(a[2]), a[3])); }
+/* A range past the end of the string was cut short by the CoreFoundation of the time; today's raises an exception
+   that would end the program, so the range is cut here (measured: Angband 3.0.9b asks for 200 of 6 characters). */
+static CFRange clamp(CFStringRef s, int32_t loc, int32_t len) {
+    CFIndex n = s ? CFStringGetLength(s) : 0; if (loc < 0) loc = 0; if (loc > n) loc = (int32_t)n; if (len < 0 || loc + len > n) len = (int32_t)(n - loc);
+    return CFRangeMake(loc, len);
+}
 MAC(CFStringGetLength) { return (uint32_t)CFStringGetLength(CF(a[0])); }
-MAC(CFStringGetCharacters) { CFStringGetCharacters(CF(a[0]), CFRangeMake(i32(a[1]), i32(a[2])), P(a[3])); return 0; }
+MAC(CFStringGetCharacters) { CFStringGetCharacters(CF(a[0]), clamp(CF(a[0]), i32(a[1]), i32(a[2])), P(a[3])); return 0; }
 MAC(CFStringGetMaximumSizeForEncoding) { return (uint32_t)CFStringGetMaximumSizeForEncoding(i32(a[0]), a[1]); }
 MAC(CFStringGetBytes) {   /* (str, CFRange{loc,len}, enc, lossByte, isExternal, buffer, maxBufLen, CFIndex *usedBufLen) */
-    CFIndex used = 0, n = CFStringGetBytes(CF(a[0]), CFRangeMake(i32(a[1]), i32(a[2])), a[3], a[4] & 0xff, a[5] & 0xff, P(a[6]), i32(a[7]), &used);
+    CFIndex used = 0, n = CFStringGetBytes(CF(a[0]), clamp(CF(a[0]), i32(a[1]), i32(a[2])), a[3], a[4] & 0xff, a[5] & 0xff, P(a[6]), i32(a[7]), &used);
     if (a[8]) *(int32_t *)P(a[8]) = (int32_t)used; return (uint32_t)n;
 }
 MAC(CFStringTrimWhitespace) { CFStringTrimWhitespace((CFMutableStringRef)CF(a[0])); return 0; }

@@ -35,6 +35,10 @@ void m32_bad_target(uint32_t a) { m32_fatal("jump to %#x, which is not code this
 static uint32_t native_addr(const char *sym) {
     char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
     char *v = strchr(n, '$'); if (v) *v = 0;                 /* name$UNIX2003 and the like: a variant of the same function */
+    if (strstr(sym, "$INODE64")) {                            /* except the 64-bit file number variant: its structures differ */
+        char n64[160]; snprintf(n64, sizeof n64, "%s_INODE64", n);
+        for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n64)) return A32(pe2_native_tab + 16 * i);
+    }
     for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n)) return A32(pe2_native_tab + 16 * i);
     for (const m32_mod *const *m = m32_modules; *m; m++)          /* another rewritten image of the program offers it */
         for (uint64_t i = 0; i < (*m)->nexports; i++) if (!strcmp((*m)->exports[i].name, sym)) return (uint32_t)(*m)->exports[i].addr;

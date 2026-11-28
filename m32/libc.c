@@ -280,7 +280,14 @@ C1(isspace) C1(isalpha) C1(isdigit) C1(isalnum) C1(isupper) C1(islower) C1(ispri
    64-bit file numbers is the same for 32-bit programs) ---- */
 typedef struct { DIR *d; struct dirent e; } dproxy;
 MAC(opendir)  { DIR *d = opendir(S(0)); if (!d) return ERR(0); dproxy *p = lo_alloc(sizeof *p, 1); p->d = d; return A32(p); }
-MAC(readdir)  { dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0; memcpy(&p->e, e, sizeof p->e); return A32(&p->e); }
+MAC(readdir_INODE64) { dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0; memcpy(&p->e, e, sizeof p->e); return A32(&p->e); }
+/* plain readdir (before 10.5): ino 4, reclen 2, type 1, namlen 1, name[256] */
+MAC(readdir)  {
+    dproxy *p = P(a[0]); struct dirent *e = readdir(p->d); if (!e) return 0;
+    uint8_t *o = (uint8_t *)&p->e; memset(o, 0, 264);
+    *(uint32_t *)o = (uint32_t)e->d_ino; *(uint16_t *)(o + 4) = 264; o[6] = e->d_type; o[7] = (uint8_t)(e->d_namlen > 255 ? 255 : e->d_namlen);
+    memcpy(o + 8, e->d_name, o[7]); return A32(o);
+}
 MAC(closedir) { dproxy *p = P(a[0]); int r = closedir(p->d); lo_free(p); return (uint32_t)r; }
 
 /* ---- time, users, signals, file status: structures with the 32-bit layout ---- */
@@ -330,6 +337,29 @@ static uint32_t stat_out(int r, const struct stat *st, uint32_t out) {
     *(uint32_t *)(o + 76) = (uint32_t)st->st_blksize; *(uint32_t *)(o + 80) = st->st_flags; *(uint32_t *)(o + 84) = st->st_gen;
     return 0;
 }
-MAC(stat)      { struct stat st; return stat_out(stat(S(0), &st), &st, a[1]); }
-MAC(lstat)     { struct stat st; return stat_out(lstat(S(0), &st), &st, a[1]); }
-MAC(fstat)     { struct stat st; return stat_out(fstat((int)a[0], &st), &st, a[1]); }
+MAC(stat_INODE64)  { struct stat st; return stat_out(stat(S(0), &st), &st, a[1]); }
+MAC(lstat_INODE64) { struct stat st; return stat_out(lstat(S(0), &st), &st, a[1]); }
+MAC(fstat_INODE64) { struct stat st; return stat_out(fstat((int)a[0], &st), &st, a[1]); }
+/* plain stat (programs built before 10.5): 32-bit file numbers, 96 bytes: dev, ino, mode, nlink, uid, gid, rdev,
+   3 timespecs, size(8), blocks(8), blksize, flags, gen, spare. Writing the 108-byte layout here overran the
+   program's stack (measured: Angband 3.0.9b died in fstat). */
+static uint32_t stat_out_old(int r, const struct stat *st, uint32_t out) {
+    if (r) return ERR(0xffffffffu);
+    uint8_t *o = P(out); memset(o, 0, 96);
+    *(uint32_t *)(o + 0) = (uint32_t)st->st_dev; *(uint32_t *)(o + 4) = (uint32_t)st->st_ino; *(uint16_t *)(o + 8) = st->st_mode; *(uint16_t *)(o + 10) = st->st_nlink;
+    *(uint32_t *)(o + 12) = st->st_uid; *(uint32_t *)(o + 16) = st->st_gid; *(uint32_t *)(o + 20) = (uint32_t)st->st_rdev;
+    const struct timespec ts[3] = {st->st_atimespec, st->st_mtimespec, st->st_ctimespec};
+    for (int i = 0; i < 3; i++) { *(uint32_t *)(o + 24 + 8 * i) = (uint32_t)ts[i].tv_sec; *(uint32_t *)(o + 28 + 8 * i) = (uint32_t)ts[i].tv_nsec; }
+    memcpy(o + 48, &st->st_size, 8); memcpy(o + 56, &st->st_blocks, 8);
+    *(uint32_t *)(o + 64) = (uint32_t)st->st_blksize; *(uint32_t *)(o + 68) = st->st_flags; *(uint32_t *)(o + 72) = st->st_gen;
+    return 0;
+}
+MAC(stat)      { struct stat st; return stat_out_old(stat(S(0), &st), &st, a[1]); }
+MAC(lstat)     { struct stat st; return stat_out_old(lstat(S(0), &st), &st, a[1]); }
+MAC(fstat)     { struct stat st; return stat_out_old(fstat((int)a[0], &st), &st, a[1]); }
+/* the user this process runs as: getlogin() names the login session, which for an app started from another
+   session can be root (measured: a converted game then looked for its files under /var/root) */
+MAC(getlogin)  { static uint32_t b; struct passwd *p = getpwuid(getuid()); const char *n = p ? p->pw_name : getlogin(); if (!n) return 0; if (!b) b = A32(lo_strdup(n)); return b; }
+MAC(fdopen)    { return wrap(fdopen((int)a[0], S(1))); }
+MAC(mkstemp)   { int fd = mkstemp(P(a[0])); return fd < 0 ? ERR((uint32_t)-1) : (uint32_t)fd; }
+MAC(pause)     { return (uint32_t)pause(); }

@@ -3,6 +3,7 @@
    M32_SCRIPT="4:menu Game/New;8:keys yes\r;12:keys \e"   (seconds after launch : action)
    Nothing happens unless the variable is set. */
 #import <Cocoa/Cocoa.h>
+#include <objc/runtime.h>
 
 static NSMenuItem *find_item(NSMenu *m, NSArray<NSString *> *path, NSUInteger k) {
     for (NSMenuItem *it in m.itemArray) {
@@ -13,21 +14,31 @@ static NSMenuItem *find_item(NSMenu *m, NSArray<NSString *> *path, NSUInteger k)
     return nil;
 }
 static void post_key(unichar c) {
-    NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow ?: NSApp.windows.firstObject;
+    NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
+    if (!w) for (NSWindow *x in NSApp.orderedWindows) if (x.visible && x.canBecomeKeyWindow) { w = x; break; }   /* the frontmost of the app's own */
     NSString *s = [NSString stringWithCharacters:&c length:1];
     unsigned short code = c == '\r' ? 36 : c == 27 ? 53 : 0;
     for (int up = 0; up < 2; up++) {
         NSEvent *e = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                                   windowNumber:w.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
-        [NSApp postEvent:e atStart:NO];
+        [NSApp postEvent:e atStart:NO];    /* queued, so a program waiting for its next event receives it */
     }
 }
 static void run_step(NSString *act) {
     if ([act hasPrefix:@"menu "]) {
         NSArray *path = [[act substringFromIndex:5] componentsSeparatedByString:@"/"];
         NSMenuItem *it = find_item(NSApp.mainMenu, path, 0);
-        fprintf(stderr, "m32 script: menu %s: %s\n", [act substringFromIndex:5].UTF8String, it ? "chosen" : "not found");
+        fprintf(stderr, "m32 script: menu %s: %s\n", [act substringFromIndex:5].UTF8String, !it ? "not found" : it.enabled ? "chosen" : "disabled");
+        if (!it) for (NSMenuItem *t in NSApp.mainMenu.itemArray) {
+            fprintf(stderr, "m32 script:   [%s]", t.title.UTF8String);
+            for (NSMenuItem *x in t.submenu.itemArray) fprintf(stderr, " '%s'", x.title.UTF8String);
+            fprintf(stderr, "\n");
+        }
+        if (it) fprintf(stderr, "m32 script:   target %s action %s\n", object_getClassName(it.target), sel_getName(it.action));
         if (it) [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
+    } else if ([act hasPrefix:@"shot "]) {       /* a Carbon window's bitmap (carbon.m) */
+        extern int m32_carbon_shot(const char *);
+        fprintf(stderr, "m32 script: shot %s: %s\n", [act substringFromIndex:5].UTF8String, m32_carbon_shot([act substringFromIndex:5].UTF8String) ? "written" : "no window");
     } else if ([act hasPrefix:@"keys "]) {
         NSString *k = [act substringFromIndex:5];
         k = [[k stringByReplacingOccurrencesOfString:@"\\r" withString:@"\r"] stringByReplacingOccurrencesOfString:@"\\e" withString:@"\x1b"];

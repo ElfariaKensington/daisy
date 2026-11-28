@@ -211,6 +211,8 @@ echo "PROGRESS 12"
 # the title is what the user dropped: a folder's name, an archive's or installer's name, or a bare .exe's folder
 in="${1%/}"
 if [ -d "$in" ]; then in=$(basename "$in")
+     # a folder with a generic name is titled after its program instead (Compil32.exe in "data" becomes Compil32)
+     case "$(printf '%s' "$in" | tr 'A-Z' 'a-z')" in data|bin|bin64|bin32|x64|x86|x86_64|win64|win32|binaries|program|programs|app|files|game|release|tmp|'') e0=$(basename "$exe"); in="${e0%.*}";; esac
 else n0=$(basename "$in"); n0="${n0%.*}"; in=$(basename "$(dirname "$in")")
      case "$1" in *.[eE][xX][eE]) case "$in" in Downloads|Desktop|Documents|bin|x64|x86_64|Win64|Binaries|tmp|'') in="$n0";; esac;; *) in="$n0";; esac
 fi

@@ -152,7 +152,21 @@ U(IsClipboardFormatAvailable, int, uint32_t f) { cbsync(); for (int i = 0; i < g
 U(EnumClipboardFormats, uint32_t, uint32_t f) { cbsync(); if (!f) return g_ncb ? g_cb[0].f : w_user32_IsClipboardFormatAvailable(13) ? 13 : 0; for (int i = 0; i + 1 < g_ncb; i++) if (g_cb[i].f == f) return g_cb[i + 1].f; return 0; }
 U(CountClipboardFormats, int, void) { cbsync(); return g_ncb; } U(GetClipboardOwner, void *, void) { return 0; } U(AddClipboardFormatListener, int, void *h) { if (W(h)) W(h)->cblis = 1; return 1; } U(RemoveClipboardFormatListener, int, void *h) { if (W(h)) W(h)->cblis = 0; return 1; }
 /* ---- comctl32 entry points without names */
+#ifdef DAISY_W32
+/* the 32-bit build registers each ordinal with its parameter list, so the arguments are widened correctly */
+#define W32SIG_icc "void *p"
+#define W32SIG_icv "void"
+#define W32SIG_taskdlg "const uint8_t *c, int *btn_, int *rad, int *ver"
+#define W32SIG_loadmetric "void *m, const uint16_t *n, int k, void **o"
+#define W32SIG_loadscaled "void *m, const uint16_t *n, int cx, int cy, void **o"
+#define W32SIG_setsub "void *h, subp p, uint64_t id, uint64_t ref"
+#define W32SIG_getsub "void *h, subp p, uint64_t id, uint64_t *ref"
+#define W32SIG_remsub "void *h, subp p, uint64_t id"
+#define W32SIG_defsub "void *h, uint32_t m, uint64_t a, int64_t b"
+#define ORD(dl, n, fn) W32_ORD(dl, n, fn, W32SIG_##fn)
+#else
 #define ORD(dl, n, fn) __attribute__((used, section("__DATA,w64nat"))) static const w64_native ro_##dl##_##fn = {#dl ".dll", "#" #n, (void *)fn};
+#endif
 typedef WINAPI64 int64_t (*subp)(void *, uint32_t, uint64_t, int64_t, uint64_t, uint64_t); typedef struct sub { struct sub *next; subp p; uint64_t id, ref; } sub;
 static __thread struct { sub *s; w64win *w; } g_sub; static WINAPI64 int64_t defsub(void *h, uint32_t m, uint64_t a, int64_t b) { w64win *w = W(h); if (!w) return 0; sub *s = g_sub.w == w ? g_sub.s : 0; if (s && s->next && 1) { sub *n = s->next; sub *os = g_sub.s; g_sub.s = n; int64_t r = GCALL(int64_t, n->p, 6, h, m, a, b, n->id, n->ref); g_sub.s = os; g_sub.w = w; return r; } return w->subold ? WCALL(w->subold, h, m, a, b) : defp(w, m, a, b); }
 static WINAPI64 int64_t subproc(void *h, uint32_t m, uint64_t a, int64_t b) { w64win *w = W(h); if (!w) return 0; sub *s = w->subs; wndproc old = (wndproc)w->subold; if (!s) return old ? WCALL(old, h, m, a, b) : 0; sub *os = g_sub.s; w64win *ow = g_sub.w; g_sub.s = s; g_sub.w = w; int64_t r = GCALL(int64_t, s->p, 6, h, m, a, b, s->id, s->ref); g_sub.s = os; g_sub.w = ow; return r; }

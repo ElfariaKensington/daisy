@@ -4,7 +4,7 @@
 .text
 
 # uint64_t pe2_call_game(uint64_t newaddr, const uint32_t *args, uint32_t nargs,
-#                        uint64_t stacktop, uint64_t table, uint64_t teb)        returns edx:eax
+#                        uint64_t stacktop, uint64_t ecx, uint64_t teb)          returns edx:eax
 .globl _pe2_call_game
 _pe2_call_game:
     push rbp
@@ -39,26 +39,29 @@ _pe2_call_game:
     inc eax
     mov dword ptr [r15 + 0x1000], eax
     xor ebx, ebx
-    xor ecx, ecx
+    mov ecx, r8d               # ecx for the callee: 0, or the data pointer a window-procedure thunk passes
     xor edx, edx
     xor esi, esi
     xor edi, edi
     xor ebp, ebp
     cld
     jmp r12
-3:  # A C++ catch can jump out of a callback past native frames, so r13 may be stale. Entries whose game esp is
-    # below the current esp belong to abandoned inner calls; pop them, then the top entry is this call.
+3:  # An exception handler can jump out of a callback past native frames (a C++ catch, a Delphi except block), so
+    # the chain can hold abandoned entries both above and below this call's. This call's entry is the one whose game
+    # esp (recorded with the return address pushed) is the current esp - 4; it and everything above it are popped.
     mov r10d, dword ptr [r15 + 0x1000]
-4:  cmp r10d, 2
-    jb 5f
-    lea r11d, [r10d - 2]
-    shl r11, 4
-    cmp dword ptr [r15 + r11 + 0x1010], esp
-    jae 5f
+    lea r9d, [esp - 4]
+4:  test r10d, r10d
+    jz 6f
     dec r10d
-    jmp 4b
-5:  dec r10d
-    mov dword ptr [r15 + 0x1000], r10d
+    mov r11d, r10d
+    shl r11, 4
+    cmp dword ptr [r15 + r11 + 0x1010], r9d
+    jne 4b
+    jmp 5f
+6:  mov r10d, dword ptr [r15 + 0x1000]   # no entry matches (should not happen): the top one, as before
+    dec r10d
+5:  mov dword ptr [r15 + 0x1000], r10d
     shl r10, 4
     mov rsp, qword ptr [r15 + r10 + 0x1008]
     mov edx, edx
@@ -104,6 +107,83 @@ _pe2_bridge:
     mov r10d, dword ptr [esp]
     lea esp, [esp + r11d + 4]
     jmp r10
+
+# An indirect call or jump to an address below the runtime (an original program address the program computed, such
+# as a Delphi exception handler + 5): \reg is replaced by the rewritten code for it. Every register but \reg,
+# the flags and the SSE registers are kept.
+.macro fixtarget name, reg, other
+.globl \name
+\name:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r10
+    push \other
+    mov rsi, rsp
+    and rsp, -16
+    sub rsp, 272
+    movdqu [rsp], xmm0
+    movdqu [rsp + 16], xmm1
+    movdqu [rsp + 32], xmm2
+    movdqu [rsp + 48], xmm3
+    movdqu [rsp + 64], xmm4
+    movdqu [rsp + 80], xmm5
+    movdqu [rsp + 96], xmm6
+    movdqu [rsp + 112], xmm7
+    movdqu [rsp + 128], xmm8
+    movdqu [rsp + 144], xmm9
+    movdqu [rsp + 160], xmm10
+    movdqu [rsp + 176], xmm11
+    movdqu [rsp + 192], xmm12
+    movdqu [rsp + 208], xmm13
+    movdqu [rsp + 224], xmm14
+    movdqu [rsp + 240], xmm15
+    mov [rsp + 256], rsi
+    mov rsi, qword ptr [rsi + 72]      # where the branch is (for the error message)
+    cld
+    mov edi, \reg\()d
+    call _pe2_fix_target
+    mov \reg, rax
+    bt rdx, 32                         # a window-procedure thunk: it also sets ecx
+    jnc 1f
+    mov rcx, [rsp + 256]
+    mov dword ptr [rcx + 48], edx
+    mov dword ptr [rcx + 52], 0
+1:
+    movdqu xmm0, [rsp]
+    movdqu xmm1, [rsp + 16]
+    movdqu xmm2, [rsp + 32]
+    movdqu xmm3, [rsp + 48]
+    movdqu xmm4, [rsp + 64]
+    movdqu xmm5, [rsp + 80]
+    movdqu xmm6, [rsp + 96]
+    movdqu xmm7, [rsp + 112]
+    movdqu xmm8, [rsp + 128]
+    movdqu xmm9, [rsp + 144]
+    movdqu xmm10, [rsp + 160]
+    movdqu xmm11, [rsp + 176]
+    movdqu xmm12, [rsp + 192]
+    movdqu xmm13, [rsp + 208]
+    movdqu xmm14, [rsp + 224]
+    movdqu xmm15, [rsp + 240]
+    mov rsp, [rsp + 256]
+    pop \other
+    pop r10
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+.endm
+fixtarget _pe2_fix_r9, r9, r11
+fixtarget _pe2_fix_r11, r11, r9
 
 # Unresolved import: r10d = index into the missing-name table.
 .globl _pe2_missing

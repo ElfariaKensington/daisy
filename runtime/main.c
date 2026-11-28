@@ -5,11 +5,36 @@
 extern const char *pe2_program_exe;            /* generated */
 void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
 void pe2_set_cwd_win(const char *w);
-int main(int argc, char **argv) {
-    pe2_init(argc, argv);
+static void start(int argc, char **argv) {
     char exe_win[300]; snprintf(exe_win, sizeof exe_win, "%s\\%s", pe2_gamedir_win, pe2_program_exe);
     pe2_set_cmdline(exe_win, argc - 1, argv + 1);
     pe2_set_cwd_win(pe2_gamedir_win);
     pe2_run(pe2_program_exe);
+}
+#ifdef PE2_GUI32
+/* A program with a window interface runs on a thread of its own; the Mac main thread serves its windows (Cocoa
+   works on the main thread only). The main thread waits until the loader has claimed the low address ranges, so
+   nothing the system maps meanwhile lands where a module goes. */
+#include <pthread.h>
+#include <dispatch/dispatch.h>
+void w64_main_loop(void);
+static int g_argc; static char **g_argv; static dispatch_semaphore_t g_ready;
+static void *program(void *x) {
+    (void)x; pe2_init(g_argc, g_argv); dispatch_semaphore_signal(g_ready);
+    start(g_argc, g_argv); fflush(0); exit(0);
+}
+int main(int argc, char **argv) {
+    g_argc = argc; g_argv = argv; g_ready = dispatch_semaphore_create(0);
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64 << 20);
+    if (pthread_create(&t, &at, program, 0)) { fprintf(stderr, "pe2: cannot start the program thread\n"); return 1; }
+    dispatch_semaphore_wait(g_ready, DISPATCH_TIME_FOREVER);
+    w64_main_loop();
     return 0;
 }
+#else
+int main(int argc, char **argv) {
+    pe2_init(argc, argv);
+    start(argc, argv);
+    return 0;
+}
+#endif

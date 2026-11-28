@@ -61,6 +61,8 @@ uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
     if (tf0 >= 0) { extern uint64_t pe2_frame_no(void) __attribute__((weak)); long f = pe2_frame_no ? (long)pe2_frame_no() : 0; if (f < tf0 || f > tf1) return g_nat[idx].fn(args); }
     int hit = 0; for (int i = 0; i < nf && !hit; i++) hit = filt[i][0] == '*' || strstr(g_nat[idx].name, filt[i]) != 0;
     if (!hit) return g_nat[idx].fn(args);
+    static int pre = -1; if (pre < 0) pre = getenv("PE2_TRACE_PRE") != 0;   /* also name the call before it runs (a call that crashes) */
+    if (pre) fprintf(stderr, "[%u] > %s\n", *teb32(TEB_TID), g_nat[idx].name);
     uint64_t r = g_nat[idx].fn(args);
     fprintf(stderr, "[%u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
     return r;
@@ -92,16 +94,36 @@ static uint32_t missing_stub(const char *dll, const char *name) {
     return A32(pe2_missing_tab + 16 * i);
 }
 
+/* DLL names compare without their extension: winspool.drv is registered as winspool.dll */
+static int dll_cmp(const char *a, const char *b) {
+    size_t la = strcspn(a, "."), lb = strcspn(b, ".");
+    return la != lb || strncasecmp(a, b, la);
+}
 static int native_dll_known(const char *dll) {
-    for (uint32_t i = 0; i < g_nnat; i++) if (!strcasecmp(g_nat[i].dll, dll)) return 1;
+    for (uint32_t i = 0; i < g_nnat; i++) if (!dll_cmp(g_nat[i].dll, dll)) return 1;
     return 0;
 }
-static uint32_t native_lookup(const char *dll, const char *name, uint32_t ordinal) {
+/* An entry with flag 2 (weak) is a generic one from the 32-bit window layer; a hand-written entry of the same
+   name is preferred over it. */
+static int native_index(const char *dll, const char *name, uint32_t ordinal) {
+    int weak = -1;
     for (uint32_t i = 0; i < g_nnat; i++) {
-        if (strcasecmp(g_nat[i].dll, dll)) continue;
-        if (name ? !strcmp(g_nat[i].name, name) : g_nat[i].ordinal == ordinal) return native_stub(i);
+        if (dll_cmp(g_nat[i].dll, dll)) continue;
+        if (name ? !strcmp(g_nat[i].name, name) : g_nat[i].ordinal == ordinal) {
+            if (!(g_nat[i].flags & 2)) return (int)i;
+            if (weak < 0) weak = (int)i;
+        }
     }
-    return 0;
+    return weak;
+}
+static uint32_t native_lookup(const char *dll, const char *name, uint32_t ordinal) {
+    int i = native_index(dll, name, ordinal);
+    return i < 0 ? 0 : native_stub((uint32_t)i);
+}
+/* the C entry of a registered native, for runtime code that calls another native directly */
+pe2_fn pe2_native_fn(const char *dll, const char *name) {
+    int i = native_index(dll, name, 0);
+    return i < 0 ? 0 : g_nat[i].fn;
 }
 /* pseudo HMODULEs for native DLLs: unique non-zero values in the stub page that no code is placed at */
 static const char *g_natdlls[128]; static uint32_t g_nnatdlls;
@@ -161,6 +183,24 @@ static const pe2_modreg *find_reg(const char *name) {
     /* the system msvcrt.dll is served by the game's own (rewritten) msvcr71.dll, which exports the same names */
     if (!strcasecmp(name, "msvcrt.dll")) name = "msvcr71.dll";
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name)) return r;
+    return 0;
+}
+
+/* Whether an address is the program's rewritten code. A code pointer the program holds is the address of its
+   rewritten code (inside this binary's text, like the runtime's own functions), so the runtime tells the two apart
+   by each module's range of rewritten code. */
+int pe2_is_program_code(uint64_t a) {
+    static uint64_t lo[64], hi[64]; static int n = -1;
+    if (n < 0) {
+        int k = 0;
+        for (const pe2_modreg *r = pe2_modules; r->name && k < 64; r++, k++) {
+            uint64_t l = ~0ull, h = 0;
+            for (uint32_t i = 0; i < r->desc->count; i++) { uint64_t v = r->desc->map[i].neu; if (v < l) l = v; if (v > h) h = v; }
+            lo[k] = l; hi[k] = h;
+        }
+        n = k;
+    }
+    for (int i = 0; i < n; i++) if (a >= lo[i] && a <= hi[i]) return 1;
     return 0;
 }
 
@@ -361,13 +401,40 @@ uint8_t *pe2_new_teb(uint32_t stack_size) {
     return P(teb);
 }
 
+/* Window-procedure thunks a program builds at run time in memory it allocated (Delphi's MakeObjectInstance:
+   "call rel32" to "pop ecx; jmp StdWndProc" with the method after the call; ATL: "mov dword [esp+4], this;
+   jmp WndProc"). Their x86 bytes cannot run here, so the call they make is made directly: the jump target is
+   already rewritten code (the program computed it from the address of its own function). */
+static uint32_t thunk_target(uint32_t a, uint32_t *ecx, uint32_t *this_arg) {
+    if (a < PE2_HEAP_LO || a >= PE2_HEAP_HI) return 0;
+    const uint8_t *p = P(a);
+    if (p[0] == 0xe8) {
+        uint32_t t = a + 5 + rd32(p + 1); const uint8_t *q = P(t);
+        if (t >= PE2_HEAP_LO && t < PE2_HEAP_HI && q[0] == 0x59 && q[1] == 0xe9) { *ecx = a + 5; return t + 6 + rd32(q + 2); }
+    }
+    if (p[0] == 0xc7 && p[1] == 0x44 && p[2] == 0x24 && p[3] == 0x04 && p[8] == 0xe9) { *this_arg = rd32(p + 4); return a + 13 + rd32(p + 9); }
+    return 0;
+}
+/* the rewritten code for an original address the program branches to indirectly (see glue.s fixtarget) */
+static uint32_t thunk_target(uint32_t a, uint32_t *ecx, uint32_t *this_arg);
+typedef struct { uint64_t target, ecx; } fixres;   /* ecx: bit 32 set = load the low half into ecx */
+fixres pe2_fix_target(uint32_t orig, uint64_t from) {
+    uint32_t ecx = 0, self = 0, t = thunk_target(orig, &ecx, &self);
+    if (t && !self && ecx) { if (!(t >= g_text_lo && t < g_text_hi)) t = code_at(t); if (t) return (fixres){t, (1ull << 32) | ecx}; }
+    uint32_t neu = code_at(orig);
+    if (!neu) { fprintf(stderr, "pe2: indirect branch to %#x (from %#llx), which has no rewritten code\n", orig, (unsigned long long)from); fflush(stderr); _exit(73); }
+    return (fixres){neu, 0};
+}
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
-    uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig);
+    uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
+    uint32_t a2[16];
+    if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
+    if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
     if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
-    return pe2_call_game(neu, args, n, sp, 0, (uint64_t)(uintptr_t)pe2_teb);
+    return pe2_call_game(neu, args, n, sp, ecx, (uint64_t)(uintptr_t)pe2_teb);
 }
 
 static void crash(int sig, siginfo_t *si, void *uc_) {

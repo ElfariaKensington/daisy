@@ -139,10 +139,16 @@ static int devmode(uint32_t i, uint8_t *o) { static const int m[][2] = {{0, 0}, 
 U(EnumDisplaySettingsW, int, const void *d, uint32_t i, uint8_t *o) { return devmode(i, o); }
 U(EnumDisplaySettingsExW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { return devmode(i, o); }
 U(ChangeDisplaySettingsExW, int, const void *d, void *m, void *w, uint32_t f, void *l) { return 0; }
-static struct { void *w; char n[48]; void *v; } g_prop[64];
-U(SetPropW, int, void *w, const uint16_t *n, void *v) { char b[48]; nrw(n, b, 48); int f = -1; for (int i = 0; i < 64; i++) { if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) { g_prop[i].v = v; return 1; } if (!g_prop[i].w && f < 0) f = i; } if (f < 0) return 0; g_prop[f].w = w; strcpy(g_prop[f].n, b); g_prop[f].v = v; return 1; }
-U(GetPropW, void *, void *w, const uint16_t *n) { char b[48]; nrw(n, b, 48); for (int i = 0; i < 64; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) return g_prop[i].v; return 0; }
-U(RemovePropW, void *, void *w, const uint16_t *n) { char b[48]; nrw(n, b, 48); for (int i = 0; i < 64; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) { g_prop[i].w = 0; return g_prop[i].v; } return 0; }
+/* window properties: an atom (a value below 0x10000, as VCL programs use) is named "#<atom>"; the table grows as
+   needed (a program with many windows set more than the 64 it used to hold) */
+typedef struct { void *w; char n[48]; void *v; } wprop; static wprop *g_prop; static int g_nprop, g_cprop; static pthread_mutex_t g_pm = PTHREAD_MUTEX_INITIALIZER;
+static void propname(const uint16_t *n, char *b) { if ((uintptr_t)n < 0x10000) snprintf(b, 48, "#%u", (unsigned)(uintptr_t)n); else nrw(n, b, 48); }
+static int propfind(void *w, const char *b) { for (int i = 0; i < g_nprop; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) return i; return -1; }
+U(SetPropW, int, void *w, const uint16_t *n, void *v) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b);
+    if (i < 0) { for (i = 0; i < g_nprop && g_prop[i].w; i++) {} if (i == g_nprop) { if (g_nprop == g_cprop) { int c = g_cprop ? 2 * g_cprop : 256; wprop *q = realloc(g_prop, c * sizeof *q); if (!q) { pthread_mutex_unlock(&g_pm); return 0; } g_prop = q; g_cprop = c; } g_nprop++; } g_prop[i].w = w; strcpy(g_prop[i].n, b); }
+    g_prop[i].v = v; pthread_mutex_unlock(&g_pm); return 1; }
+U(GetPropW, void *, void *w, const uint16_t *n) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b); void *v = i < 0 ? 0 : g_prop[i].v; pthread_mutex_unlock(&g_pm); return v; }
+U(RemovePropW, void *, void *w, const uint16_t *n) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b); void *v = 0; if (i >= 0) { g_prop[i].w = 0; v = g_prop[i].v; } pthread_mutex_unlock(&g_pm); return v; }
 U(MapVirtualKeyW, uint32_t, uint32_t c, uint32_t t) { for (int i = 0; i < 128; i++) { if (t == 0 && km[i][0] == c) return km[i][1] & 0xff; if ((t == 1 || t == 3) && (km[i][1] & 0xff) == c && !(km[i][1] >> 8)) return km[i][0]; } return t == 2 ? c : 0; }
 U(GetKeyboardLayout, void *, uint32_t t) { return (void *)0x4090409; }
 U(ToUnicode, int, uint32_t k, uint32_t s, void *st, uint16_t *o, int n, uint32_t f) { if (n < 1) return 0; if (k >= 'A' && k <= 'Z') o[0] = k + 32; else if (k >= '0' && k <= '9') o[0] = k; else { o[0] = 0; return 0; } return 1; }

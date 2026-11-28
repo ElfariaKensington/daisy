@@ -13,7 +13,12 @@ static int g_ac; static char **g_av;
 static void *prog(void *x) { w64_init(); int i = 0; while (app_mods[i + 1]) i++; w64_prepare(app_mods[i], g_ac, g_av); i = 0; for (; app_mods[i + 1]; i++) if (w64_load(app_mods[i])) exit(1); int r = w64_run(app_mods[i], g_ac, g_av); fflush(0); exit(r); }
 int main(int argc, char **argv) {
     /* a bundled app finds the program's files in the data folder next to it */
-    char p[2048]; uint32_t n = sizeof p; char *a; if (!getenv("W64_ROOT") && !_NSGetExecutablePath(p, &n) && (a = strstr(p, ".app/Contents/MacOS/"))) { *a = 0; char *s = strrchr(p, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", p, 1);
+    char p[2048]; uint32_t n = sizeof p; char *a; if (!getenv("W64_ROOT") && !_NSGetExecutablePath(p, &n) && (a = strstr(p, ".app/Contents/MacOS/"))) {
+        /* an installed app names the folder that holds its files in Contents/Resources/daisy-root */
+        { char rf[2100], line[1500] = ""; snprintf(rf, sizeof rf, "%.*s.app/Contents/Resources/daisy-root", (int)(a - p), p); FILE *rfp = fopen(rf, "r");
+          if (rfp) { if (!fgets(line, sizeof line, rfp)) line[0] = 0; fclose(rfp); } line[strcspn(line, "\n")] = 0;
+          if (line[0]) { snprintf(p, sizeof p, "%s/z.app/Contents/MacOS/", line); a = strstr(p, ".app/Contents/MacOS/"); } }
+        *a = 0; char *s = strrchr(p, '/'); if (s) { strcpy(s, "/data"); setenv("W64_ROOT", p, 1);
         strcpy(s, "/learn"); if (!getenv("W64_LEARN_DIR") && !access(p, W_OK)) setenv("W64_LEARN_DIR", p, 1); } }   /* where shaders met for the first time are recorded and their Metal source kept */
     
 #ifdef EXE_SUB

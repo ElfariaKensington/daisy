@@ -95,7 +95,12 @@ int main(int argc, char **argv) {
     char p[4096], real[4096]; uint32_t n = sizeof p;
     if (!getenv("M32_ROOT") && !_NSGetExecutablePath(p, &n) && realpath(p, real)) {
         char *a = strstr(real, ".app/Contents/MacOS/");
-        if (a) { *a = 0; char *s = strrchr(real, '/'); if (s) { strcpy(s, "/data"); chdir(real); } }
+        /* an installed app names the folder that holds its files in Contents/Resources/daisy-root */
+        char rf[4200], line[4096] = ""; FILE *rfp = 0;
+        if (a) { snprintf(rf, sizeof rf, "%.*s.app/Contents/Resources/daisy-root", (int)(a - real), real); rfp = fopen(rf, "r"); }
+        if (rfp) { if (!fgets(line, sizeof line - 8, rfp)) line[0] = 0; fclose(rfp); line[strcspn(line, "\n")] = 0; }
+        if (line[0]) { strcat(line, "/data"); chdir(line); }
+        else if (a) { *a = 0; char *s = strrchr(real, '/'); if (s) { strcpy(s, "/data"); chdir(real); } }
     } else if (getenv("M32_ROOT")) chdir(getenv("M32_ROOT"));
     /* its main(argc, argv): argv is an array of 32-bit pointers in low memory */
     uint32_t *av = lo_alloc(4 * (argc + 1), 1);

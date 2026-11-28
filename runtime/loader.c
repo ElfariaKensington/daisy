@@ -423,7 +423,13 @@ void pe2_init(int argc, char **argv) {
     /* inside an app bundle the game folder sits next to the .app: X.app/Contents/MacOS/exe -> dir of X.app */
     size_t el = strlen(exe_dir);
     if (el > 20 && !strcmp(exe_dir + el - 15, "/Contents/MacOS")) {
-        exe_dir[el - 15] = 0; char *b = strrchr(exe_dir, '/'); if (b) *b = 0; else strcpy(exe_dir, ".");
+        /* an installed app names the folder that holds its files in Contents/Resources/daisy-root; an app that was
+           not installed keeps them next to itself */
+        char rf[1200], line[1024] = ""; snprintf(rf, sizeof rf, "%.*s/Resources/daisy-root", (int)(el - 6), exe_dir);
+        FILE *rfp = fopen(rf, "r"); if (rfp) { if (!fgets(line, sizeof line, rfp)) line[0] = 0; fclose(rfp); }
+        line[strcspn(line, "\n")] = 0;
+        if (line[0]) { free(exe_dir); exe_dir = strdup(line); }
+        else { exe_dir[el - 15] = 0; char *b = strrchr(exe_dir, '/'); if (b) *b = 0; else strcpy(exe_dir, "."); }
     }
     char *abs_root = realpath(root ? root : exe_dir, 0);      /* absolute: the game changes the cwd */
     if (!abs_root) fatal("cannot resolve root %s", root ? root : exe_dir);

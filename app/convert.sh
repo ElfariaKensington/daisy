@@ -1,10 +1,20 @@
 #!/bin/bash
 # convert.sh <Windows game folder, installer or archive | old 32-bit Mac .app or .dmg>   |   --check   |   --install-tools
 # What DAISY.app runs: unpack the game (intake.py), rewrite and build it for the Mac (daisy64.py, on this Mac),
-# and leave "<title>/<title>.app" plus its data folder in ~/Applications/DAISY Games.
+# and install <title>.app in /Applications (~/Applications when that is not writable), its files in
+# ~/Library/Application Support/DAISY/Games/<title>.
 # Python, capstone and 7-Zip ship inside the app; only Apple's compiler (Command Line Tools) comes from the system.
 # Output the app reads: "STAGE <text>", "PROGRESS <0-100>", and last "DONE <folder>" or "FAILED: <reason>".
-R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY"; OUT="${DAISY_GAMES:-$HOME/Applications/DAISY Games}"
+R="$(cd "$(dirname "$0")" && pwd)"; K="$HOME/Library/Application Support/DAISY"; OUT="${DAISY_GAMES:-$HOME/Library/Application Support/DAISY/Games}"
+# the app goes where Mac software goes, so Launchpad and Spotlight list it; the program's own files (game data,
+# saves it writes, learned shaders) stay in Application Support, named by Contents/Resources/daisy-root
+APPS="${DAISY_APPS:-/Applications}"; [ -w "$APPS" ] || APPS="$HOME/Applications"
+install_app() {   # install_app <title> <work folder>: the .app in $1.app moves to $APPS, signed in place
+    printf '%s\n' "$2" > "$1.app/Contents/Resources/daisy-root"
+    mkdir -p "$APPS"; rm -rf "$APPS/$1.app"; mv "$1.app" "$APPS/$1.app" || { echo "FAILED: could not install $1 in $APPS"; exit 1; }
+    codesign -s - -f --deep "$APPS/$1.app" >/dev/null 2>&1 || codesign -s - -f "$APPS/$1.app" >/dev/null 2>&1
+    echo "PROGRESS 100"; echo "DONE $APPS/$1.app"
+}
 PY="${DAISY_PY:-$R/py/$(uname -m)/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # system tools only, as on any Mac
 
 check() {
@@ -61,8 +71,7 @@ if [ -d "$MA/Contents/MacOS" ]; then
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
     [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
-    strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f "$t.app" >/dev/null 2>&1
-    echo "PROGRESS 100"; echo "DONE $D"; exit 0
+    strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"; exit 0
 fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"
 # unpacking reports by size: a folder copies 1:1; an installer or archive is assumed to expand to about 2.5x
@@ -137,5 +146,4 @@ cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
 [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
-strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; codesign -s - -f --deep "$t.app" >/dev/null 2>&1 || codesign -s - -f "$t.app" >/dev/null 2>&1
-echo "PROGRESS 100"; echo "DONE $D"
+strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"

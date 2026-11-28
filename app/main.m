@@ -59,7 +59,7 @@ static NSString *js(NSString *s) {   // a JSON string literal
         [self run:@[@"--install-tools"] line:^(NSString *l) {} then:^(int rc) {}];
         [self.poll invalidate]; __weak App *me = self;
         self.poll = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *t) { if (!me.task.running) [me check]; }]; }
-    else if ([cmd isEqual:@"reveal"] && self.done) [[NSWorkspace sharedWorkspace] selectFile:nil inFileViewerRootedAtPath:self.done];
+    else if ([cmd isEqual:@"reveal"] && self.done) [[NSWorkspace sharedWorkspace] selectFile:self.done inFileViewerRootedAtPath:@""];
 }
 - (void)webView:(WKWebView *)v decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))h {
     h(a.request.URL.isFileURL ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel); }   // the page never leaves the bundle

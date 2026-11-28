@@ -5,7 +5,7 @@ C="$O/Contents"; mkdir -p "$C/MacOS" "$C/Resources/kit/tests/d3d11"
 clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-prefix-map="$H"=. -framework Cocoa -framework WebKit "$H/app/main.m" -o "$C/MacOS/DAISY"
 cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/tools" "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$C/Resources/kit/"
-mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$C/Resources/kit/tests/w64/"
+mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
 # shader tools for Direct3D 12 and for Direct3D 11 tessellation/geometry stages: the DirectX shader compiler (LLVM licence),
 # our DXIL assembler, bytecode converter and Metal converter front end, Apple's Metal shader converter library

@@ -83,6 +83,17 @@ class MachO:
                         continue                                      # scattered: a difference of two addresses
                     if (info >> 25) & 3 == 2 and not (info >> 24) & 1 and (info >> 28) == 0:
                         self.relocs.add(addr)
+        # words that hold another image's symbol plus an addend (C++ type_info vtables, pure-virtual slots): bound by
+        # adding the symbol's address at load (r_extern relocations of the dynamic symbol table)
+        self.xrelocs = {}
+        if dys:
+            for i in range(dys[15]):
+                addr, info = struct.unpack_from('<II', b, dys[14] + 8 * i)
+                if addr & 0x80000000 or not (info >> 27) & 1 or (info >> 25) & 3 != 2 or (info >> 24) & 1:
+                    continue                                          # only plain 32-bit absolute words
+                k = info & 0xffffff
+                if k < len(self.syms):
+                    self.xrelocs[addr] = self.syms[k][0]
         if slide:
             self.move(slide)
         # defined symbols in code: what other images and the loader may call by name
@@ -109,6 +120,7 @@ class MachO:
             if o is not None:
                 struct.pack_into('<I', self.b, o, (struct.unpack_from('<I', self.b, o)[0] + slide) & 0xffffffff)
         self.relocs = {a + slide for a in self.relocs}
+        self.xrelocs = {a + slide: n for a, n in self.xrelocs.items()}
         self.sections = [(n, va + slide, vs, rs, rp, ch) for n, va, vs, rs, rp, ch in self.sections]
         for m in self.msects:
             m['addr'] += slide
@@ -525,7 +537,7 @@ class MRewriter(Rewriter):
         w('.p2align 3\n')
         for a in sorted(img.stubs):
             w(f'{self.prefix}_imp_{a:08x}: .quad 0\n')
-        names = sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()})
+        names = sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()} | {'+' + n for n in img.xrelocs.values()})
         w('.section __TEXT,__cstring\n')
         for k, n in enumerate(names):
             w(f'{self.prefix}_n{k}: .asciz "{n}"\n')
@@ -538,6 +550,8 @@ class MRewriter(Rewriter):
         w(f'{self.prefix}_slots:\n')
         for a in sorted(img.slots):
             w(f'    .quad {self.prefix}_n{idx[img.slots[a][0]]}, {a:#x}\n')
+        for a in sorted(img.xrelocs):                                 # '+name': the symbol's address is added to the word
+            w(f'    .quad {self.prefix}_n{idx["+" + img.xrelocs[a]]}, {a:#x}\n')
         exps = [n for n in sorted(img.exports) if img.exports[n] in self.insns]
         w('.section __TEXT,__cstring\n')
         for k, n in enumerate(exps):
@@ -547,7 +561,7 @@ class MRewriter(Rewriter):
             w(f'    .quad {self.prefix}_x{k}, {img.exports[n]:#x}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
         w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
-          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n'
+          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots) + len(img.xrelocs)}\n'
           f'    .quad {self.prefix}_exports, {len(exps)}, {img.text_vmaddr:#x}\n')     # the image's own header is at its __TEXT address
         self.stats['stubs'] = ns
         self.stats['slots'] = len(img.slots)

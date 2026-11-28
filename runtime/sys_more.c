@@ -685,11 +685,16 @@ NATIVE(kernel32, GetModuleHandleExW, 3) {
 NATIVE(kernel32, SearchPathW, 6) {
     char *f = w2u(P(a[1])), *e = a[2] ? w2u(P(a[2])) : strdup(""), *pp = a[0] ? w2u(P(a[0])) : 0; char name[700];
     snprintf(name, sizeof name, "%s%s", f ? f : "", f && strchr(f, '.') ? "" : e);
-    const char *dirs[3] = {pp, pe2_gamedir_win, "C:\\WINDOWS\\system32"}; uint32_t r = 0;
-    for (int i = 0; i < 3 && !r; i++) { if (!dirs[i]) continue; char win[1400]; snprintf(win, sizeof win, "%s\\%s", dirs[i], name); char *h = win2host(win); struct stat s;
+    /* a full path is checked as it is; otherwise each directory of the given list (';'), the program's, system32 */
+    int full = name[0] == '\\' || (name[0] && name[1] == ':');
+    char *dirs[66] = {0}; int nd = 0; char *pc = pp ? strdup(pp) : 0;
+    if (full) dirs[nd++] = "";
+    else { for (char *t = pc ? strtok(pc, ";") : 0; t && nd < 64; t = strtok(0, ";")) dirs[nd++] = t; dirs[nd++] = (char *)pe2_gamedir_win; dirs[nd++] = "C:\\WINDOWS\\system32"; }
+    uint32_t r = 0;
+    for (int i = 0; i < nd && !r; i++) { char win[1400]; if (full) snprintf(win, sizeof win, "%s", name); else snprintf(win, sizeof win, "%s%s%s", dirs[i], dirs[i][0] && dirs[i][strlen(dirs[i]) - 1] != '\\' ? "\\" : "", name); char *h = win2host(win); struct stat s;
         if (!stat(h, &s)) { uint16_t w[1400]; uint32_t n = u2w(win, w, 1400); r = n; if (a[3] > n) { memcpy(P(a[4]), w, 2 * n + 2); if (a[5]) { uint32_t k = n; while (k && w[k - 1] != '\\') k--; *(uint32_t *)P(a[5]) = a[4] + 2 * k; } } else r = n + 1; }
         free(h); }
-    free(f); free(e); free(pp); if (!r) set_last_error(2); return r;
+    free(f); free(e); free(pp); free(pc); if (!r) set_last_error(2); return r;
 }
 /* file mappings: the file's pages mapped at a low address the program can see */
 typedef struct { int fd; uint32_t size, prot; } fmap;
@@ -784,3 +789,44 @@ NATIVE(ole32, DoDragDrop, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 0; return 0x0004
 NATIVE(ole32, RegisterDragDrop, 2) { return 0; }
 NATIVE(ole32, RevokeDragDrop, 1) { return 0; }
 NATIVE(ole32, ReleaseStgMedium, 1) { uint32_t *m = P(a[0]); if (m[0] == 1 && m[1]) lo_free(P(m[1])); if (m[2]) com_release(m[2]); memset(m, 0, 12); return 0; }
+
+/* ---------------- console colours and size: a terminal is a console of its window size; a pipe or file is not
+   a console (ERROR_INVALID_HANDLE, as Windows reports for a redirected handle) ---------------- */
+#include <sys/ioctl.h>
+NATIVE(kernel32, GetConsoleScreenBufferInfo, 2) {
+    int fd = file_fd(a[0]); struct winsize ws;
+    if (fd < 0 || !isatty(fd) || ioctl(fd, TIOCGWINSZ, &ws) || !ws.ws_col) { set_last_error(6); return 0; }
+    int16_t *o = P(a[1]); memset(o, 0, 22);
+    o[0] = (int16_t)ws.ws_col; o[1] = (int16_t)ws.ws_row; o[4] = 7;   /* size, cursor 0,0, attributes: light grey */
+    o[5] = 0; o[6] = 0; o[7] = (int16_t)(ws.ws_col - 1); o[8] = (int16_t)(ws.ws_row - 1); o[9] = (int16_t)ws.ws_col; o[10] = (int16_t)ws.ws_row;
+    return 1;
+}
+NATIVE(kernel32, SetConsoleTextAttribute, 2) {
+    int fd = file_fd(a[0]); if (fd < 0 || !isatty(fd)) { set_last_error(6); return 0; }
+    static const int map[8] = {0, 4, 2, 6, 1, 5, 3, 7};   /* Windows BGR bits to ANSI colour numbers */
+    uint32_t at = a[1]; char s[32]; int n = snprintf(s, sizeof s, "\033[0;%s3%dm", at & 8 ? "1;" : "", map[at & 7]);
+    if (write(fd, s, (size_t)n) < 0) { host_errno_to_win(); return 0; }
+    return 1;
+}
+/* WritePrivateProfileString: a plain INI file rewritten whole (sections and keys kept in order) */
+NATIVE(kernel32, WritePrivateProfileStringW, 4) {
+    char *sec = a[0] ? w2u(P(a[0])) : 0, *key = a[1] ? w2u(P(a[1])) : 0, *val = a[2] ? w2u(P(a[2])) : 0, *fn = a[3] ? w2u(P(a[3])) : 0;
+    if (!sec || !fn) { free(sec); free(key); free(val); free(fn); set_last_error(87); return 0; }
+    char win[700]; snprintf(win, sizeof win, "%s%s", strchr(fn, '\\') || strchr(fn, ':') ? "" : "C:\\WINDOWS\\", fn); char *h = win2host(win);
+    FILE *f = fopen(h, "r"); size_t cap = 1 << 16, len = 0; char *out = malloc(cap); out[0] = 0;
+#define EMIT(...) do { int k_ = snprintf(0, 0, __VA_ARGS__); while (len + k_ + 1 > cap) out = realloc(out, cap *= 2); snprintf(out + len, cap - len, __VA_ARGS__); len += k_; } while (0)
+    int in = 0, done = 0, seen = 0; char line[4096];
+    while (f && fgets(line, sizeof line, f)) {
+        char t[4096]; snprintf(t, sizeof t, "%s", line); t[strcspn(t, "\r\n")] = 0; char *l = t; while (*l == ' ' || *l == '\t') l++;
+        if (*l == '[') { if (in && !done && key && val) { EMIT("%s=%s\r\n", key, val); done = 1; } char *e = strchr(l, ']'); if (e) *e = 0; in = !strcasecmp(l + 1, sec); seen |= in; if (in && !key) continue; EMIT("%s", line); continue; }
+        if (in) { if (!key) continue; char *eq = strchr(l, '='); if (eq) { char k[4096]; snprintf(k, sizeof k, "%.*s", (int)(eq - l), l); size_t kl = strlen(k); while (kl && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = 0;
+            if (!strcasecmp(k, key)) { if (val && !done) { EMIT("%s=%s\r\n", key, val); done = 1; } continue; } } }
+        EMIT("%s", line);
+    }
+    if (f) fclose(f);
+    if (key && val && !done) { if (!seen || !in) EMIT("[%s]\r\n", sec); EMIT("%s=%s\r\n", key, val); }
+#undef EMIT
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", h); FILE *o = fopen(tmp, "w"); int ok = o && fwrite(out, 1, len, o) == len; if (o) fclose(o);
+    if (ok) ok = rename(tmp, h) == 0; if (!ok) host_errno_to_win();
+    free(out); free(h); free(sec); free(key); free(val); free(fn); return ok;
+}

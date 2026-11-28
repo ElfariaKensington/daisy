@@ -478,6 +478,8 @@ void pe2_init(int argc, char **argv) {
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
     { unsigned long tsz = 0; uint8_t *t = getsectiondata(&_mh_execute_header, "__TEXT", "__text", &tsz); g_text_lo = (uint64_t)(uintptr_t)t; g_text_hi = g_text_lo + tsz; }
     g_peb = pages_alloc(0x1000);
+    /* PEB->ProcessParameters (+0x10): C runtimes read its flags; an empty RTL_USER_PROCESS_PARAMETERS */
+    ((uint32_t *)P(g_peb))[4] = pages_alloc(0x1000);
     pe2_teb = pe2_new_teb(8u << 20);
     const char *root = getenv("PE2_ROOT");
     /* the real path of the executable: a Desktop alias or symlink to the app must still find the game next to it */

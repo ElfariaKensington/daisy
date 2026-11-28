@@ -54,10 +54,10 @@ uint32_t m32_export_addr(const char *sym) {          /* a function one of the re
 }
 
 /* ---- data the program imports by name: each is a variable in low memory ---- */
-static struct { const char *name; uint32_t addr; } g_data[64]; static int g_ndata;
+static struct { const char *name; uint32_t addr; } g_data[512]; static int g_ndata;
 uint32_t m32_data(const char *name, uint32_t size) {
     for (int i = 0; i < g_ndata; i++) if (!strcmp(g_data[i].name, name)) return g_data[i].addr;
-    if (g_ndata >= 64) m32_fatal("too many data imports");
+    if (g_ndata >= 512) m32_fatal("too many data imports");
     g_data[g_ndata].name = name; g_data[g_ndata].addr = A32(lo_alloc(size < 16 ? 16 : size, 1)); return g_data[g_ndata++].addr;
 }
 static int is_data(const char *s) {
@@ -117,6 +117,34 @@ uint8_t *m32_new_thread_block(uint32_t stack_size) {
     return P(teb);
 }
 
+/* Each image's static initializers (__mod_init_func: C++ constructors of globals), in image order, as dyld ran
+   them before main. The load commands give the old addresses of an image the build moved: the difference to where
+   its header is now is added. */
+#include <mach-o/loader.h>
+static void run_initializers(void) {
+    for (const m32_mod *const *mp = m32_modules; *mp; mp++) {
+        const struct mach_header *h = P((*mp)->header);
+        if (!(*mp)->header || h->magic != MH_MAGIC) continue;
+        uint32_t slide = 0; const uint8_t *lc = (const uint8_t *)(h + 1);
+        for (uint32_t i = 0; i < h->ncmds; i++) { const struct segment_command *sg = (const void *)lc; if (sg->cmd == LC_SEGMENT && !strncmp(sg->segname, "__TEXT", 16)) slide = (uint32_t)(*mp)->header - sg->vmaddr; lc += sg->cmdsize; }
+        lc = (const uint8_t *)(h + 1);
+        for (uint32_t i = 0; i < h->ncmds; i++) {
+            const struct segment_command *sg = (const void *)lc;
+            if (sg->cmd == LC_SEGMENT) {
+                const struct section *x = (const void *)(sg + 1);
+                for (uint32_t k = 0; k < sg->nsects; k++, x++)
+                    if ((x->flags & SECTION_TYPE) == S_MOD_INIT_FUNC_POINTERS)
+                        for (uint32_t a = x->addr + slide; a < x->addr + slide + x->size; a += 4) {
+                            uint32_t fn = *(uint32_t *)P(a), args[4] = {0, 0, 0, 0};
+                            if (getenv("M32_TRACE")) fprintf(stderr, "m32: static initializer %#x\n", fn);
+                            if (fn) m32_call(fn, args, 4);
+                        }
+            }
+            lc += sg->cmdsize;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     unsigned long sz = 0; g_nat = (const pe2_native *)getsectiondata(&_mh_execute_header, "__DATA", "pe2nat", &sz); g_nnat = (uint32_t)(sz / sizeof *g_nat);
     if (g_nnat > 8192) m32_fatal("too many natives");
@@ -131,6 +159,14 @@ int main(int argc, char **argv) {
         }
         for (uint64_t i = 0; i < m->nslots; i++) {
             const char *n = m->slots[i].name; uint32_t v;
+            if (n[0] == '+') {        /* symbol + addend already in the word: a vtable of the C++ runtime, a function */
+                n++;
+                if (!strncmp(n, "__ZTV", 5) || !strncmp(n, "__ZTI", 5)) v = m32_data(n, 256);   /* the C++ runtime's own type objects */
+                else if (have_native(n)) v = native_addr(n);
+                else if (!(v = m32_objc_data(n))) v = m32_data(n, 64);
+                *(uint32_t *)P(m->slots[i].addr) += v;
+                continue;
+            }
             if (!strcmp(n, "_NSApp")) v = m32_objc_data(n);
             else if (is_data(n)) v = m32_data(n, 16);
             else if (!have_native(n) && (v = m32_objc_data(n))) ;     /* a framework constant: a variable holding its value */
@@ -138,7 +174,8 @@ int main(int argc, char **argv) {
             *(uint32_t *)P(m->slots[i].addr) = v;
         }
     }
-    if (m32_main_kind) m32_objc_init();       /* (kind 2, a plug-in, may carry Objective-C too) */                              /* an SDL program's own Objective-C stub is not used */
+    if (m32_main_kind) m32_objc_init();
+    run_initializers();       /* (kind 2, a plug-in, may carry Objective-C too) */                              /* an SDL program's own Objective-C stub is not used */
     if (g_nmissing && getenv("M32_TRACE")) for (uint32_t i = 0; i < g_nmissing; i++) fprintf(stderr, "m32: not implemented: %s\n", g_missing[i]);
     /* the program's files are in "data" next to the app; it starts there */
     char p[4096], real[4096]; uint32_t n = sizeof p;

@@ -12,17 +12,33 @@ def put(path, text):   # whole file or nothing: the app may be reading the folde
     with open(path + '.tmp', 'w') as f: f.write(text)
     os.replace(path + '.tmp', path)
 
-src, base = sys.argv[1], sys.argv[2]; name = os.path.basename(base); b = open(src, 'rb').read()
-try:
-    if len(sys.argv) > 3:
-        r = dxbc.slice_gs(dxbc.Shader(open(sys.argv[3], 'rb').read()))
-        if not r: sys.exit('geometry shader form not handled')
-        text, bind = dxbc.rewrite(b, name, layer=(r[1], r[2]))
-    else:
-        text, bind = dxbc.rewrite(b, name)
-    put(base + '.metal', text); put(base + '.json', json.dumps(bind))
-except dxbc.Bad as e:
-    if str(e) == 'geometry shader' and len(sys.argv) == 3 and dxbc.slice_gs(dxbc.Shader(b)):
-        put(base + '.json', json.dumps({'pass': 1}))
-    else:
-        sys.exit(f'{name}: {e}')
+def one(src, base, gs=None):
+    """rewrite one shader; returns None when done, else the reason it was not"""
+    name = os.path.basename(base); b = open(src, 'rb').read()
+    try:
+        if gs:
+            r = dxbc.slice_gs(dxbc.Shader(open(gs, 'rb').read()))
+            if not r: return 'geometry shader form not handled'
+            text, bind = dxbc.rewrite(b, name, layer=(r[1], r[2]))
+        else:
+            text, bind = dxbc.rewrite(b, name)
+        put(base + '.metal', text); put(base + '.json', json.dumps(bind))
+    except dxbc.Bad as e:
+        if str(e) == 'geometry shader' and not gs and dxbc.slice_gs(dxbc.Shader(b)):
+            put(base + '.json', json.dumps({'pass': 1}))
+        else:
+            return f'{name}: {e}'
+    except Exception as e:   # a shader this tool cannot read must not end the helper the program keeps running
+        return f'{name}: {type(e).__name__}: {e}'
+    return None
+
+if sys.argv[1:] == ['--serve']:
+    # the program starts this once and sends one request per line, "<shader>\t<out base>[\t<geometry shader>]";
+    # each answer is one line, "ok" or "fail <reason>". Saves an interpreter start for every new shader.
+    for line in sys.stdin:
+        f = line.rstrip('\n').split('\t')
+        why = one(*f[:3]) if len(f) >= 2 else 'bad request'
+        sys.stdout.write('ok\n' if why is None else 'fail ' + why.replace('\n', ' ') + '\n'); sys.stdout.flush()
+else:
+    why = one(*sys.argv[1:4])
+    if why: sys.exit(why)

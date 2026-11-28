@@ -30,6 +30,7 @@ from capstone import x86_const as X
 SIZE_PTR = {1: 'byte', 2: 'word', 4: 'dword', 6: 'fword', 8: 'qword', 10: 'tbyte', 16: 'xmmword'}
 REG = None  # filled with the capstone instance's reg_name
 
+HIGH8 = {X.X86_REG_AH, X.X86_REG_BH, X.X86_REG_CH, X.X86_REG_DH}
 JCC = {'je', 'jne', 'ja', 'jae', 'jb', 'jbe', 'jg', 'jge', 'jl', 'jle', 'jo', 'jno', 'js', 'jns', 'jp', 'jnp'}
 # Instructions that do not exist in 64-bit mode or change the meaning of rcx/rsp upper halves. Reaching one is an
 # error the rewriter reports by name instead of emitting something subtly wrong.
@@ -315,6 +316,13 @@ class Rewriter:
             return ['ud2']
         if m in ('int3', 'hlt', 'int', 'ud2', 'int1', 'icebp', 'into'):
             return ['ud2']
+        if m.startswith('bnd '):
+            m = m[4:]                          # the MPX prefix on a branch changes nothing without MPX
+        if insn.prefix[3] == 0x67:
+            raise ValueError('16-bit addressing')  # no 32-bit program addresses memory this way; bytes of data
+        if any(op.type == X.X86_OP_MEM and op.mem.segment == X.X86_REG_FS for op in ops) and \
+                any(op.type == X.X86_OP_REG and op.reg in HIGH8 for op in ops):
+            raise ValueError('high byte register with fs:')  # [r15d + x] needs a REX prefix, which ah..dh cannot take
         if m in ('jmp', 'call') and ops and ops[0].type == X.X86_OP_MEM and ops[0].size == 6:
             return ['ud2']                     # far transfer through a 16:32 pointer: never real code here
         if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):

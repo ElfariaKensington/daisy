@@ -22,7 +22,7 @@ rt = [f'{H}/m32/{x}' for x in sorted(os.listdir(H + '/m32')) if x.endswith(('.c'
 cmd = ['clang', '-target', 'x86_64-apple-macos13', '-O1', '-g', '-w', '-I', H + '/m32', '-I', H + '/runtime', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.',
        '-o', out + '/program', out + '/m0.s', out + '/image.s', out + '/gen.c'] + rt + flags + \
       ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w',
-       '-framework', 'Cocoa', '-framework', 'AudioToolbox', '-framework', 'QuartzCore', '-framework', 'ImageIO', '-framework', 'CoreGraphics']
+       '-framework', 'Cocoa', '-framework', 'AudioToolbox', '-framework', 'AVFoundation', '-framework', 'QuartzCore', '-framework', 'ImageIO', '-framework', 'CoreGraphics']
 r = subprocess.run(cmd, capture_output=True, text=True)
-print('\n'.join(l for l in r.stderr.splitlines() if 'error' in l or 'ndefined' in l or '"_' in l)[:3000] if r.returncode else 'linked ' + out + '/program')
+print('\n'.join(l for l in r.stderr.splitlines() if 'error' in l or 'ndefined' in l or '"_' in l or 'referenced from' in l)[:3000] if r.returncode else 'linked ' + out + '/program')
 sys.exit(r.returncode)

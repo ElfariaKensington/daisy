@@ -3,6 +3,7 @@
    every structure in the 32-bit layout the program was compiled against. */
 #import <Cocoa/Cocoa.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
 #include <mach/mach_time.h>
@@ -310,13 +311,118 @@ MAC(Mix_UnregisterAllEffects) { int c = (int)a[0]; if (c >= 0 && c < NCH) g_ch[c
 MAC(Mix_Volume) { return 128; }
 MAC(Mix_SetPostMix) { g_post_arg = a[1]; g_post_cb = getenv("M32_NO_MUSIC") ? 0 : a[0]; return 0; }
 MAC(Mix_HookMusic) { g_music_arg = a[1]; g_music_cb = getenv("M32_NO_MUSIC") ? 0 : a[0]; return 0; }
-MAC(Mix_LoadMUS) { return 0; }
-MAC(Mix_PlayMusic) { return 0xffffffffu; }
-MAC(Mix_HaltMusic) { return 0; }
-MAC(Mix_FreeMusic) { return 0; }
-MAC(Mix_PlayingMusic) { return 0; }
-MAC(Mix_VolumeMusic) { return 128; }
-MAC(Mix_Linked_Version) { static uint32_t v; if (!v) { v = A32(lo_alloc(4, 1)); memcpy(P(v), "\x01\x02\x08", 3); } return v; }
+/* Music from a file: MIDI plays through the system's General MIDI synthesizer (a MusicPlayer), anything else
+   (Ogg, MP3, WAV, AIFF) through AVAudioPlayer. The program's Mix_Music * is a token in low memory holding the slot. */
+#define NMUS 64
+static struct { MusicSequence seq; AVAudioPlayer *ap; MusicTimeStamp len; } g_mus[NMUS];
+static MusicPlayer g_mp; static int g_mplaying = -1, g_mvol = 128, g_mpaused;
+static pthread_mutex_t g_mus_lock = PTHREAD_MUTEX_INITIALIZER;
+static int mus_slot(uint32_t tok) { if (!tok) return -1; uint32_t i = *(uint32_t *)P(tok); return i < NMUS && (g_mus[i].seq || g_mus[i].ap) ? (int)i : -1; }
+static void mus_apply_volume(void) {
+    if (g_mplaying < 0) return;
+    if (g_mus[g_mplaying].ap) { g_mus[g_mplaying].ap.volume = g_mvol / 128.0f; return; }
+    AUGraph gr; UInt32 nn = 0;
+    if (MusicSequenceGetAUGraph(g_mus[g_mplaying].seq, &gr) || AUGraphGetNodeCount(gr, &nn)) return;
+    for (UInt32 k = 0; k < nn; k++) {
+        AUNode nd; AudioComponentDescription d; AudioUnit u;
+        if (!AUGraphGetIndNode(gr, k, &nd) && !AUGraphNodeInfo(gr, nd, &d, &u) && d.componentType == kAudioUnitType_Output)
+            AudioUnitSetParameter(u, kHALOutputParam_Volume, kAudioUnitScope_Global, 0, g_mvol / 128.0f, 0);
+    }
+}
+static void mus_stop(void) {
+    if (g_mplaying < 0) return;
+    if (g_mus[g_mplaying].ap) [g_mus[g_mplaying].ap stop]; else if (g_mp) MusicPlayerStop(g_mp);
+    g_mplaying = -1; g_mpaused = 0;
+}
+MAC(Mix_LoadMUS) {
+    if (getenv("M32_NO_MUSIC")) return 0;
+    NSString *path = [NSString stringWithUTF8String:S(0)]; if (!path) return 0;
+    NSData *head = [[NSFileHandle fileHandleForReadingAtPath:path] readDataOfLength:4]; if (head.length < 4) return 0;
+    pthread_mutex_lock(&g_mus_lock);
+    int i = 0; while (i < NMUS && (g_mus[i].seq || g_mus[i].ap)) i++;
+    uint32_t tok = 0;
+    if (i < NMUS) {
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (!memcmp(head.bytes, "MThd", 4)) {
+            MusicSequence s = 0;
+            if (!NewMusicSequence(&s) && !MusicSequenceFileLoad(s, (__bridge CFURLRef)url, kMusicSequenceFile_MIDIType, 0)) {
+                UInt32 nt = 0; MusicSequenceGetTrackCount(s, &nt); MusicTimeStamp len = 0;
+                for (UInt32 t = 0; t < nt; t++) {
+                    MusicTrack tr; MusicTimeStamp l = 0; UInt32 sz = sizeof l;
+                    if (!MusicSequenceGetIndTrack(s, t, &tr) && !MusicTrackGetProperty(tr, kSequenceTrackProperty_TrackLength, &l, &sz) && l > len) len = l;
+                }
+                g_mus[i].seq = s; g_mus[i].len = len;
+            } else if (s) DisposeMusicSequence(s);
+        } else {
+            AVAudioPlayer *ap = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
+            if (ap && [ap prepareToPlay]) g_mus[i].ap = ap; else [ap release];
+        }
+        if (g_mus[i].seq || g_mus[i].ap) { tok = A32(lo_alloc(4, 1)); *(uint32_t *)P(tok) = (uint32_t)i; }
+    }
+    pthread_mutex_unlock(&g_mus_lock);
+    if (!tok) fprintf(stderr, "m32: music %s could not be read\n", S(0));
+    return tok;
+}
+static uint32_t mus_play(uint32_t tok, int loops) {
+    pthread_mutex_lock(&g_mus_lock);
+    int i = mus_slot(tok); uint32_t r = 0xffffffffu;
+    if (i >= 0) {
+        mus_stop();
+        if (g_mus[i].ap) {
+            g_mus[i].ap.numberOfLoops = loops < 0 ? -1 : (loops > 1 ? loops - 1 : 0); g_mus[i].ap.currentTime = 0;
+            if ([g_mus[i].ap play]) r = 0;
+        } else {
+            UInt32 nt = 0; MusicSequenceGetTrackCount(g_mus[i].seq, &nt);
+            for (UInt32 t = 0; t < nt; t++) {   /* each track repeats over the whole piece's length; 0 loops = forever */
+                MusicTrack tr; MusicTrackLoopInfo li = {g_mus[i].len, loops < 0 ? 0 : (loops > 1 ? loops : 1)};
+                if (!MusicSequenceGetIndTrack(g_mus[i].seq, t, &tr)) MusicTrackSetProperty(tr, kSequenceTrackProperty_LoopInfo, &li, sizeof li);
+            }
+            if (!g_mp) NewMusicPlayer(&g_mp);
+            if (g_mp && !MusicPlayerSetSequence(g_mp, g_mus[i].seq) && !MusicPlayerSetTime(g_mp, 0) && !MusicPlayerPreroll(g_mp) && !MusicPlayerStart(g_mp)) r = 0;
+        }
+        if (!r) { g_mplaying = i; mus_apply_volume(); }
+        if (r || getenv("M32_TRACE")) fprintf(stderr, "m32: music %s %s\n", g_mus[i].ap ? "audio file" : "MIDI", r ? "did not start" : "playing");
+    }
+    pthread_mutex_unlock(&g_mus_lock); return r;
+}
+MAC(Mix_PlayMusic) { return mus_play(a[0], (int)a[1]); }
+MAC(Mix_FadeInMusic) { return mus_play(a[0], (int)a[1]); }
+MAC(Mix_HaltMusic) { pthread_mutex_lock(&g_mus_lock); mus_stop(); pthread_mutex_unlock(&g_mus_lock); return 0; }
+MAC(Mix_FadeOutMusic) { pthread_mutex_lock(&g_mus_lock); mus_stop(); pthread_mutex_unlock(&g_mus_lock); return 1; }
+MAC(Mix_FreeMusic) {
+    pthread_mutex_lock(&g_mus_lock);
+    int i = mus_slot(a[0]);
+    if (i >= 0) {
+        if (i == g_mplaying) mus_stop();
+        if (g_mus[i].ap) [g_mus[i].ap release]; else DisposeMusicSequence(g_mus[i].seq);
+        g_mus[i].ap = nil; g_mus[i].seq = 0; *(uint32_t *)P(a[0]) = NMUS;
+    }
+    pthread_mutex_unlock(&g_mus_lock); return 0;
+}
+MAC(Mix_PlayingMusic) {
+    pthread_mutex_lock(&g_mus_lock); int r = 0, i = g_mplaying;
+    if (i >= 0 && g_mpaused) r = 1;
+    else if (i >= 0 && g_mus[i].ap) r = g_mus[i].ap.playing;
+    else if (i >= 0) { Boolean on = 0; MusicPlayerIsPlaying(g_mp, &on); r = on; }
+    pthread_mutex_unlock(&g_mus_lock); return (uint32_t)r;
+}
+MAC(Mix_PausedMusic) { return (uint32_t)g_mpaused; }
+MAC(Mix_PauseMusic) {
+    pthread_mutex_lock(&g_mus_lock); int i = g_mplaying;
+    if (i >= 0 && !g_mpaused) { if (g_mus[i].ap) [g_mus[i].ap pause]; else MusicPlayerStop(g_mp); g_mpaused = 1; }
+    pthread_mutex_unlock(&g_mus_lock); return 0;
+}
+MAC(Mix_ResumeMusic) {
+    pthread_mutex_lock(&g_mus_lock); int i = g_mplaying;
+    if (i >= 0 && g_mpaused) { if (g_mus[i].ap) [g_mus[i].ap play]; else MusicPlayerStart(g_mp); g_mpaused = 0; }
+    pthread_mutex_unlock(&g_mus_lock); return 0;
+}
+MAC(Mix_VolumeMusic) {
+    pthread_mutex_lock(&g_mus_lock); int old = g_mvol, v = (int)a[0];
+    if (v >= 0) { g_mvol = v > 128 ? 128 : v; mus_apply_volume(); }
+    pthread_mutex_unlock(&g_mus_lock); return (uint32_t)old;
+}
+MAC(Mix_Linked_Version) { static uint32_t v; if (!v) { v = A32(lo_alloc(4, 1)); memcpy(P(v), "\x01\x02\x0c", 3); } return v; }   /* 1.2.12, the last 1.2: older ones carry bugs programs work around */
 MAC(SDL_BuildAudioCVT) { return 0; }                          /* "no conversion": the program then resamples itself */
 MAC(SDL_ConvertAudio) { return 0; }
 MAC(SDL_PauseAudio) { return 0; }

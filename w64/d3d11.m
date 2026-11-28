@@ -193,6 +193,33 @@ static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
+/* the helper runs once for the whole session (dxone.py --serve): one request line out, one answer line back */
+static pthread_mutex_t g_helper_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_helper_in, *g_helper_out; static int g_helper_dead;
+static int helper_ask(const char *tool, const char *src, const char *base, const char *gs) {
+    pthread_mutex_lock(&g_helper_lock);
+    if (!g_helper_in && !g_helper_dead) {
+        int to[2], from[2]; posix_spawn_file_actions_t fa; pid_t pid;
+        if (pipe(to) || pipe(from)) { g_helper_dead = 1; pthread_mutex_unlock(&g_helper_lock); return 0; }
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, to[0], 0); posix_spawn_file_actions_adddup2(&fa, from[1], 1);
+        posix_spawn_file_actions_addclose(&fa, to[1]); posix_spawn_file_actions_addclose(&fa, from[0]);
+        char *argv[] = {(char *)tool, "--serve", 0};
+        int e = posix_spawn(&pid, tool, &fa, 0, argv, environ); posix_spawn_file_actions_destroy(&fa);
+        close(to[0]); close(from[1]);
+        if (e) { close(to[1]); close(from[0]); g_helper_dead = 1; }
+        else { g_helper_in = fdopen(to[1], "w"); g_helper_out = fdopen(from[0], "r"); signal(SIGPIPE, SIG_IGN); }
+    }
+    int ok = 0; char ans[512];
+    if (g_helper_in && fprintf(g_helper_in, "%s\t%s%s%s\n", src, base, gs ? "\t" : "", gs ? gs : "") > 0 && !fflush(g_helper_in)
+            && fgets(ans, sizeof ans, g_helper_out)) {
+        ok = !strncmp(ans, "ok", 2);
+        if (!ok) fprintf(stderr, "d3d11: shader helper: %s", ans);
+    } else if (g_helper_in) {             /* the helper ended: say so once and make no more shaders */
+        fprintf(stderr, "d3d11: the shader helper stopped\n"); fclose(g_helper_in); fclose(g_helper_out); g_helper_in = 0; g_helper_dead = 1;
+    }
+    pthread_mutex_unlock(&g_helper_lock); return ok;
+}
 static void made_shader(const char *name, const void *code, uint64_t n, const void *gs, uint64_t gn, const char *gsname, id<MTLFunction> *fn, id *bi) {
     const char *dir = getenv("W64_LEARN_DIR"); if (!dir) return;
     NSString *tool = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Helpers/dxshader"]; if (access(tool.fileSystemRepresentation, X_OK)) return;
@@ -201,8 +228,7 @@ static void made_shader(const char *name, const void *code, uint64_t n, const vo
     if (access(p, R_OK)) {
         snprintf(p, sizeof p, "%s.dxbc", base); if (access(p, R_OK)) { FILE *f = fopen(p, "wb"); if (!f) return; fwrite(code, 1, n, f); fclose(f); }
         if (gs) { snprintf(g, sizeof g, "%s/%s.dxbc", dir, gsname); if (access(g, R_OK)) { FILE *f = fopen(g, "wb"); if (!f) return; fwrite(gs, 1, gn, f); fclose(f); } }
-        char *argv[] = {(char *)tool.fileSystemRepresentation, p, base, gs ? g : 0, 0}; pid_t pid; int st = 0;
-        if (posix_spawn(&pid, argv[0], 0, 0, argv, environ) || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) return;
+        if (!helper_ask(tool.fileSystemRepresentation, p, base, gs ? g : 0)) return;
     }
     NSData *j = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.json", base]]; if (!j) return;
     *bi = [[NSJSONSerialization JSONObjectWithData:j options:0 error:nil] retain];

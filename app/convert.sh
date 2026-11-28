@@ -104,8 +104,12 @@ echo "STAGE Rewriting $exe"
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs
 # libraries in sub-folders (add-ins the program loads by name: "plugins", Qt "platforms"...) are built in too
 plug=""; np=$(find "$top" -mindepth 2 -maxdepth 4 -iname '*.dll' 2>/dev/null | head -400 | wc -l); [ "$np" -gt 0 ] && [ "$np" -lt 400 ] && plug="--plugins"
+# Direct3D 12 and the Direct3D 11 stages that go through it (tessellation, geometry shaders): requests a run of the
+# program recorded are built into converted shaders now, with the shader tools inside DAISY (kit/sc)
+sc=""; if [ -d "$D/learn" ] && ls "$D/learn" 2>/dev/null | grep -q '\.req'; then rm -rf "$B/sc"; cp -R "$D/learn" "$B/sc" && sc="--sc $B/sc"; fi
+export DAISY_DXC="$K/kit/sc/bin/dxc" DAISY_DXLIB="$K/kit/sc/lib/libdxcompiler.dylib" DAISY_DXASM="$K/kit/sc/bin/dxasm" DAISY_DXBC2DXIL="$K/kit/sc/bin/dxbc2dxil" DAISY_CONV12="$K/kit/sc/bin/conv12"
 if [ "$bits" = 64 ]; then
-MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" ${known:+--args "$known"} $plug 2>&1 \
+MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0} DAISY_HOST=local DAISY_OUT="$B" DAISY_SYS="$K/kit/sys" "$PY" -I -B "$K/kit/tools/daisy64.py" "$f" "$exe" "$n" --top "$top" ${known:+--args "$known"} $plug $sc 2>&1 \
   | /usr/bin/awk -v lf="$B/build.log" 'BEGIN { lo["rewrite"]=12; hi["rewrite"]=50; lo["data"]=50; hi["data"]=60; lo["compile"]=60; hi["compile"]=97
           name["data"]="Copying game files"; name["compile"]="Building the Mac app" }
        $1 == "@P" { if ($2 != last) { last = $2; if ($2 in name) print "STAGE " name[$2] }

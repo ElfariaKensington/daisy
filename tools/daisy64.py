@@ -56,8 +56,11 @@ d9 = sh and os.path.join(sh, 'd3d9')   # Direct3D 9 shaders the program asked fo
 if d9 and os.path.isdir(d9) and any(f.endswith('.recipe') for f in os.listdir(d9)): subprocess.run([sys.executable, '-I', H + '/tools/build_shaderlib.py', d9, res + '/shaders9.metallib'], check=True)
 sc = opt('--sc')   # Direct3D 12: requests saved by a learning run -> converted shaders
 if sc and os.path.isdir(sc):
-    subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gsmerge.py'), sc], check=True)
-    subprocess.run([os.path.expanduser('~/Work/pe2mac-data/dxilconv/conv12'), sc, sc + '/out'], check=True); shutil.copytree(sc + '/out', res + '/sc')
+    # a shader that cannot be built is reported and left out; the program still builds and draws everything else
+    g = subprocess.run([sys.executable, '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gsmerge.py'), sc])
+    c = subprocess.run([os.environ.get('DAISY_CONV12', os.path.expanduser('~/Work/pe2mac-data/dxilconv/conv12')), sc, sc + '/out'])
+    if g.returncode or c.returncode: print(f'shaders: merge rc={g.returncode}, convert rc={c.returncode}; some recorded shaders were not built')
+    if os.path.isdir(sc + '/out'): shutil.copytree(sc + '/out', res + '/sc', dirs_exist_ok=True); print('shaders: %d converted' % len([f for f in os.listdir(sc + '/out') if f.endswith('.metallib')]))
 host = os.environ.get('DAISY_HOST', 'daisy-host'); R = f'pe2mac-run/app_{name}'
 script = f'''cd {R} && rm -f bin && clang -arch x86_64 -O1 -g -fdebug-prefix-map=$PWD=. -ffile-prefix-map=$PWD=. -Wl,-oso_prefix,$PWD/ -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework AudioToolbox -framework GameController -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
 A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp -R Resources/* $A/Contents/Resources/ 2>/dev/null

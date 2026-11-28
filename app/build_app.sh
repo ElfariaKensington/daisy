@@ -7,6 +7,11 @@ cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
 rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/tools" "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$C/Resources/kit/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$C/Resources/kit/tests/w64/"
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
+# shader tools for Direct3D 12 and for Direct3D 11 tessellation/geometry stages: the DirectX shader compiler (LLVM licence),
+# our DXIL assembler, bytecode converter and Metal converter front end, Apple's Metal shader converter library
+# (its licence allows distributing the dylib for shader conversion); built for macOS 13 and later
+S="${DAISY_SC:-$HOME/Work/pe2mac-data/sc}"; [ -x "$S/bin/conv12" ] || { echo "missing shader tools in $S" >&2; exit 1; }
+rsync -a "$S/" "$C/Resources/kit/sc/"
 # self-contained: a standalone Python 3.12 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
 X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
 T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json, lzma, bz2, zlib, multiprocessing.spawn, multiprocessing.popen_spawn_posix, multiprocessing.resource_tracker, multiprocessing.queues, multiprocessing.synchronize, concurrent.futures.process, concurrent.futures.thread\n' > "$T/stub.py"

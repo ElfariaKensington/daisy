@@ -279,6 +279,7 @@ K(GetNativeSystemInfo, void, uint32_t *s) { w_KERNEL32_GetSystemInfo(s); }
 K(ExitProcess, void, uint32_t c) { fprintf(stderr, "w64: ExitProcess(%u) from %p\n", c, __builtin_return_address(0)); exit(c); }   /* a quiet exit names its caller */
 K(IsDebuggerPresent, int, void) { return 0; }
 K(SetErrorMode, uint32_t, uint32_t m) { return 0; }
+K(SetHandleCount, uint32_t, uint32_t n) { return n; }   /* the old C runtime asks for file handles; there is no limit to raise */
 K(MulDiv, int, int a, int b, int c) { if (!c) return -1; int64_t p = (int64_t)a * b; return (int)((p + (p < 0 ? -1 : 1) * (c < 0 ? -c : c) / 2) / c); }
 K(LoadLibraryA, void *, const char *n) { void *h = w64_module(n); if (!h) err(126); return h; }
 K(SetThreadExecutionState, uint32_t, uint32_t f) { return 0x80000000u; }

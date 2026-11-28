@@ -43,12 +43,17 @@ def _pick_dll(d, need):
 def visit(f):
     if f in seen: return
     seen.add(f)
-    imps = {}; [imps.setdefault(d, set()).update(n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()]
+    pe = pe64.PE64(files[f])
+    imps = {}; [imps.setdefault(d, set()).update(n if isinstance(n, (list, tuple)) else [n]) for d, n in pe.imports()]
+    dimps = {}; [dimps.setdefault(d, set()).update(n if isinstance(n, (list, tuple)) else [n]) for d, n in pe.delay_imports()]
     for d in sorted(imps):
         if d in files and d not in skip and not d.startswith(NATIVE):
-            _pick_dll(d, {n for n in imps[d] if isinstance(n, str) and not n.startswith('#')})
+            _pick_dll(d, ({n for n in imps[d] if isinstance(n, str) and not n.startswith('#')} | {n for n in dimps.get(d, ()) if isinstance(n, str) and not n.startswith('#')}))
             visit(d)
-    if any('__CxxFrameHandler' in (n if isinstance(n, (list, tuple)) else [n]) for d, n in pe64.PE64(files[f]).imports()) and 'vcruntime140.dll' in files: visit('vcruntime140.dll')
+    for d in sorted(dimps):
+        if d in files and d not in imps and d not in skip and not d.startswith(NATIVE):
+            _pick_dll(d, {n for n in dimps[d] if isinstance(n, str) and not n.startswith('#')})
+    if any('__CxxFrameHandler' in (n if isinstance(n, (list, tuple)) else [n]) for d, n in pe.imports()) and 'vcruntime140.dll' in files: visit('vcruntime140.dll')
     order.append(f)
     b = open(files[f], 'rb').read().lower()   # libraries loaded by name while running are built in too
     for x in sorted(os.listdir(folder)):

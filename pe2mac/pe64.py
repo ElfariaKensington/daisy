@@ -42,6 +42,24 @@ class PE64:
                 out.append((s.cstr(nm).lower(), '#%d' % (v & 0xffff) if v >> (8*w - 1) else s.cstr(v + 2))); i += 1
             r += 20
         return out
+    def delay_imports(s):
+        out, (r, sz) = [], s.dirs[13]; w = 8 if s.is64 else 4; top = len(s.img)
+        if not r or not sz: return out
+        rv = lambda p, at: p if (at & 1 or p < s.base) else p - s.base
+        while r + 32 <= top:
+            at, nm, _, _, it = struct.unpack_from('<IIIII', s.img, r)
+            if not nm: break
+            nm = rv(nm, at); t = rv(it, at)
+            if nm >= top or not t or t >= top: break
+            dll = s.cstr(nm).lower(); i = 0
+            while t + (i + 1) * w <= top and (v := int.from_bytes(s.img[t+i*w:t+i*w+w], 'little')):
+                if not (v >> (8*w - 1)):
+                    v = rv(v, at)
+                    if v + 2 < top: out.append((dll, s.cstr(v + 2)))
+                else: out.append((dll, '#%d' % (v & 0xffff)))
+                i += 1
+            r += 32
+        return out
     def functions(s):
         r, n = s.dirs[3]
         return sorted({struct.unpack_from('<II', s.img, r + 12*i) for i in range(n // 12)} - {(0, 0)})

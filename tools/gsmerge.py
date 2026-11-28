@@ -4,9 +4,10 @@ shader, once, at build. Every <merged>_<vs>_<gs>_<rs>.reqm becomes <merged>.dxc 
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import glob, os, re, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import stagemerge
-DXC = os.environ.get('DAISY_DXC', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/bin/dxc'))
-LIB = os.environ.get('DAISY_DXLIB', os.path.expanduser('~/Work/tools/DirectXShaderCompiler/build/lib/libdxcompiler.dylib'))
-ASM = os.environ.get('DAISY_DXASM', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxasm'))
+DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '..', 'pe2mac-data')   # the developer's build data; the app passes each tool's path
+DXC = os.environ.get('DAISY_DXC', os.path.join(DATA, 'sc/bin/dxc'))
+LIB = os.environ.get('DAISY_DXLIB', os.path.join(DATA, 'sc/lib/libdxcompiler.dylib'))
+ASM = os.environ.get('DAISY_DXASM', os.path.join(DATA, 'dxilconv/dxasm'))
 def text(p): return subprocess.run([DXC, '-dumpbin', p], capture_output=True, text=True, errors='replace').stdout
 def md(t): return {int(m[1]): m[2] for m in re.finditer(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', t, re.M)}
 def refs(s): return [None if x.strip() == 'null' else int(x.strip()[1:]) for x in s.split(',')]
@@ -58,7 +59,7 @@ def merge(v, g):
             v = v.replace(old, new); nxt += 1; done.add(n); break
         else: return f'no vertex output {want}'
     return (v.rstrip() + '\n' + '\n'.join(extra) + '\n',)
-D2D = os.environ.get('DAISY_DXBC2DXIL', os.path.expanduser('~/Work/pe2mac-data/dxilconv/dxbc2dxil'))
+D2D = os.environ.get('DAISY_DXBC2DXIL', os.path.join(DATA, 'dxilconv/dxbc2dxil'))
 SPACE = {'ps': 0, 'vs': 1, 'gs': 2, 'hs': 3, 'ds': 4, 'cs': 5}   # w64/d3d12.h d11sp: one register space per Direct3D 11 stage
 def parts(b): return [b[o:o + 4] for o in (int.from_bytes(b[32 + 4 * i:36 + 4 * i], 'little') for i in range(int.from_bytes(b[28:32], 'little')))]
 def rts(path):

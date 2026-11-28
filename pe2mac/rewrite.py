@@ -347,7 +347,7 @@ class Rewriter:
         # an address the code reads or writes as memory ([X], [X + reg*4]) is data, even where its bytes were also
         # decoded as instructions (a constant set or table in the code section); pointers to it stay original
         for r, ins in self.insns.items():
-            if ins.disp_offset and r + ins.disp_offset in pe.relocs:
+            if ins.disp_offset and r + ins.disp_offset in pe.relocs and ins.mnemonic != 'lea':   # lea takes an address, it reads nothing
                 for op in ins.operands:
                     if op.type == X.X86_OP_MEM and op.mem.disp and (op.mem.disp & 0xffffffff) == pe.u32(r + ins.disp_offset):
                         self.data_targets.add((op.mem.disp & 0xffffffff) - pe.base)

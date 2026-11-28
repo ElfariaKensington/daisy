@@ -89,7 +89,7 @@ class MachO:
         if dys:
             for i in range(dys[15]):
                 addr, info = struct.unpack_from('<II', b, dys[14] + 8 * i)
-                if addr & 0x80000000 or not (info >> 27) & 1 or (info >> 25) & 3 != 2 or (info >> 24) & 1:
+                if addr & 0x80000000 or not (info >> 27) & 1 or (info >> 25) & 3 != 2 or (info >> 24) & 1 or info >> 28:
                     continue                                          # only plain 32-bit absolute words
                 k = info & 0xffffff
                 if k < len(self.syms):

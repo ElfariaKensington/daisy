@@ -174,8 +174,8 @@ int main(int argc, char **argv) {
             *(uint32_t *)P(m->slots[i].addr) = v;
         }
     }
-    if (m32_main_kind) m32_objc_init();
-    run_initializers();       /* (kind 2, a plug-in, may carry Objective-C too) */                              /* an SDL program's own Objective-C stub is not used */
+    if (m32_main_kind) m32_objc_init();       /* (kind 2, a plug-in, may carry Objective-C too); an SDL program's own Objective-C stub is not used */
+    run_initializers();                       /* after Objective-C, as dyld orders them */
     if (g_nmissing && getenv("M32_TRACE")) for (uint32_t i = 0; i < g_nmissing; i++) fprintf(stderr, "m32: not implemented: %s\n", g_missing[i]);
     /* the program's files are in "data" next to the app; it starts there */
     char p[4096], real[4096]; uint32_t n = sizeof p;

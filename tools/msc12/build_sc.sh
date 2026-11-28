@@ -4,7 +4,7 @@
 # bin/dxc + lib/libdxcompiler.dylib (the DirectX shader compiler), bin/dxbc2dxil (Direct3D 11 bytecode to DXIL),
 # bin/dxasm (DXIL text to a container), bin/conv12 (DXIL to Metal, with lib/libmetalirconverter.dylib).
 set -e
-D="$1"; B="$2"; H="$3"; M="$4"; O="$5"; T="-arch x86_64 -mmacosx-version-min=13.0"
+D="$1"; B="$2"; H="$3"; M="$4"; O="$5"; T="-arch x86_64 -mmacosx-version-min=13.0 -ffile-prefix-map=$(cd "$D/.." && pwd)=. -ffile-prefix-map=$HOME=~"   # no build folder or home path inside the tools
 mkdir -p "$O/bin" "$O/lib" "$H/o"
 I="-I$H/shim -I$H/include -I$H/lib -I$H -I$D/include -I$B/include -I$D/external/DirectX-Headers/include -I$D/external/DirectX-Headers/include/wsl/stubs -I$D/external/DirectX-Headers/include/directx"
 F="-std=c++17 -O2 -fno-rtti -fexceptions -fms-extensions -w -DNDEBUG -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS"

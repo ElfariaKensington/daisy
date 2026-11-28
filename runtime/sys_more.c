@@ -824,6 +824,7 @@ NATIVE(kernel32, WritePrivateProfileStringW, 4) {
         EMIT("%s", line);
     }
     if (f) fclose(f);
+    if (key && val && !done && len && out[len - 1] != '\n') EMIT("\r\n");   /* a last line without its line end */
     if (key && val && !done) { if (!seen || !in) EMIT("[%s]\r\n", sec); EMIT("%s=%s\r\n", key, val); }
 #undef EMIT
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", h); FILE *o = fopen(tmp, "w"); int ok = o && fwrite(out, 1, len, o) == len; if (o) fclose(o);

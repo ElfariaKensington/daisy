@@ -238,7 +238,10 @@ static OSStatus GetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
         strlcpy(pi->name, n, sizeof pi->name);
         pi->cfNameString = CFStringCreateWithCString(NULL, n, kCFStringEncodingMacRoman);
         pi->unit = kAudioUnitParameterUnit_Generic; pi->minValue = 0; pi->maxValue = 1; pi->defaultValue = a->defaults[el];
-        pi->flags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable | kAudioUnitParameterFlag_HasCFNameString | kAudioUnitParameterFlag_CFNameRelease;
+        /* meta: a VST plug-in may change its other parameters when one is set (a mode switch, a linked control) and
+           has no way to say which; hosts then read the others again (auval fails a unit that changes them unannounced) */
+        pi->flags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable | kAudioUnitParameterFlag_HasCFNameString | kAudioUnitParameterFlag_CFNameRelease
+                  | kAudioUnitParameterFlag_IsGlobalMeta;
         break; }
     case kAudioUnitProperty_Latency: *(Float64 *)out = a->info.initialDelay / a->rate; break;
     case kAudioUnitProperty_TailTime: *(Float64 *)out = 0; break;

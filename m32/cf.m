@@ -399,7 +399,15 @@ MAC(CSCopyUserName)  { return H(CSCopyUserName(a[0] & 0xff)); }
 MAC(NSApplicationMain) {
     int argc = (int)a[0]; const char **argv = calloc(argc + 1, sizeof *argv);
     for (int i = 0; i < argc; i++) argv[i] = (const char *)P(((uint32_t *)P(a[1]))[i]);
-    return (uint32_t)NSApplicationMain(argc, argv);
+    /* An exception nobody catches must not unwind into the program's 32-bit frames (the unwinder cannot read them and
+       the process dies with a bad access): it is caught here, reported, and the event loop goes on, as AppKit of the
+       time did for exceptions raised while handling an event. */
+    @try { return (uint32_t)NSApplicationMain(argc, argv); }
+    @catch (NSException *e) { fprintf(stderr, "m32: exception in the event loop: %s: %s (the app goes on)\n", e.name.UTF8String, e.reason.UTF8String); }
+    for (;;) {
+        @try { [NSApp run]; return 0; }
+        @catch (NSException *e) { fprintf(stderr, "m32: exception in the event loop: %s: %s (the app goes on)\n", e.name.UTF8String, e.reason.UTF8String); }
+    }
 }
 MAC(NSApplicationLoad) { return ret_bool(NSApplicationLoad()); }
 MAC(NSBeep)          { NSBeep(); return 0; }

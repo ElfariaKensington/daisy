@@ -323,7 +323,10 @@ MAC(ConvertEventRefToEventRecord) {
 }
 MAC(RunApplicationEventLoop) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp activateIgnoringOtherApps:YES];
-    x_RunApplicationEventLoop(); return 0;
+    for (;;) {      /* an uncaught exception is reported and the loop goes on (see NSApplicationMain in cf.m) */
+        @try { x_RunApplicationEventLoop(); return 0; }
+        @catch (NSException *e) { fprintf(stderr, "m32: exception in the event loop: %s: %s (the app goes on)\n", e.name.UTF8String, e.reason.UTF8String); }
+    }
 }
 MAC(QuitApplicationEventLoop) { x_QuitApplicationEventLoop(); return 0; }
 

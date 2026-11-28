@@ -13,13 +13,14 @@ static NSMenuItem *find_item(NSMenu *m, NSArray<NSString *> *path, NSUInteger k)
     }
     return nil;
 }
-static void post_key(unichar c) {
+static void post_key_mods(unichar c, unsigned short code, NSEventModifierFlags mods);
+static void post_key(unichar c) { post_key_mods(c, c == '\r' ? 36 : c == 27 ? 53 : 0, 0); }
+static void post_key_mods(unichar c, unsigned short code, NSEventModifierFlags mods) {
     NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
     if (!w) for (NSWindow *x in NSApp.orderedWindows) if (x.visible && x.canBecomeKeyWindow) { w = x; break; }   /* the frontmost of the app's own */
     NSString *s = [NSString stringWithCharacters:&c length:1];
-    unsigned short code = c == '\r' ? 36 : c == 27 ? 53 : 0;
     for (int up = 0; up < 2; up++) {
-        NSEvent *e = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        NSEvent *e = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:mods timestamp:NSProcessInfo.processInfo.systemUptime
                                   windowNumber:w.windowNumber context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
         [NSApp postEvent:e atStart:NO];    /* queued, so a program waiting for its next event receives it */
     }
@@ -39,6 +40,13 @@ static void run_step(NSString *act) {
     } else if ([act hasPrefix:@"shot "]) {       /* a Carbon window's bitmap (carbon.m) */
         extern int m32_carbon_shot(const char *);
         fprintf(stderr, "m32 script: shot %s: %s\n", [act substringFromIndex:5].UTF8String, m32_carbon_shot([act substringFromIndex:5].UTF8String) ? "written" : "no window");
+    } else if ([act hasPrefix:@"chord "]) {    /* "chord cmd-shift-g": one key with modifiers (letters only) */
+        NSArray *parts = [[act substringFromIndex:6] componentsSeparatedByString:@"-"]; NSEventModifierFlags m = 0;
+        for (NSString *x in parts) { if ([x isEqual:@"cmd"]) m |= NSEventModifierFlagCommand; else if ([x isEqual:@"shift"]) m |= NSEventModifierFlagShift; else if ([x isEqual:@"opt"]) m |= NSEventModifierFlagOption; else if ([x isEqual:@"ctrl"]) m |= NSEventModifierFlagControl; }
+        static const unsigned short codes[26] = {0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6};
+        unichar c = [parts.lastObject characterAtIndex:0];
+        fprintf(stderr, "m32 script: chord %s\n", [act substringFromIndex:6].UTF8String);
+        post_key_mods(c, c >= 'a' && c <= 'z' ? codes[c - 'a'] : 0, m);
     } else if ([act hasPrefix:@"keys "]) {
         NSString *k = [act substringFromIndex:5];
         k = [[k stringByReplacingOccurrencesOfString:@"\\r" withString:@"\r"] stringByReplacingOccurrencesOfString:@"\\e" withString:@"\x1b"];

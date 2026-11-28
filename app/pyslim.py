@@ -24,6 +24,7 @@ os.makedirs(os.path.join(out, 'lib', 'python3.12', 'lib-dynload'), exist_ok=True
 # into, so they are put back to the upstream build prefix
 sc = os.path.join(lib, '_sysconfigdata__darwin_darwin.py'); q = os.path.join(out, 'lib', 'python3.12', os.path.basename(sc))
 t = open(sc).read().replace(src, '/install')
+import re; t = re.sub(r'[^\'" ]*/inst/' + re.escape(os.path.basename(src.rstrip('/'))), '/install', t)   # also the folder it was first unpacked into, on any Mac
 if os.path.expanduser('~') in t: sys.exit('pyslim: the build settings still name this Mac')
 open(q, 'w').write(t)
 for p in sorted(files):

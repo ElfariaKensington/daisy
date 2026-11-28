@@ -79,7 +79,10 @@ static void events(int wait) {
             case NSEventTypeScrollWheel: { int d = (int)(e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 12 : e.scrollingDeltaY * 120); g_mx = p.x; g_my = H - p.y; if (d) mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); break; }
             default: break; } }
         if (fwd) [NSApp sendEvent:e]; } } }
-void w64_main_loop(void) { for (;;) @autoreleasepool { if (g_app) events(1); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true); } }
+/* Core Animation sends the main thread's layer changes to the screen when the run loop goes to sleep; this loop polls for
+   events and may never sleep, so it flushes them itself. Without it a Metal layer added for a game never reached the
+   screen and every frame presented into it was dropped (presentedTime 0). */
+void w64_main_loop(void) { for (;;) @autoreleasepool { if (g_app) events(1); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true); [CATransaction flush]; } }
 static void pump(int wait) { drain(); if (wait) { pthread_mutex_lock(&g_m); qwait(10); pthread_mutex_unlock(&g_m); drain(); } }
 typedef struct { w64win *w; uint64_t id; uint32_t ms, tid; uint64_t due; void *f; } tmr; static tmr g_tm[256]; static uint64_t g_tid = 1000;
 static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }

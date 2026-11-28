@@ -13,6 +13,8 @@
 static int g_tr = -1;
 #define TR(...) do { if (g_tr < 0) g_tr = getenv("PE2_TRACE_D3D") != 0; if (g_tr) fprintf(stderr, __VA_ARGS__); } while (0)
 CAMetalLayer *pe2_window_layer(gp h);
+__attribute__((weak)) void pe2_layer_trace(CAMetalLayer *ly);
+__attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>));
 void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
@@ -310,7 +312,7 @@ static void make_backbuffer(device *d) {
     d->bb = surf_create(d, w, h, f, 1);
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
-    d->layer.drawableSize = CGSizeMake(w, h);
+    d->layer.drawableSize = CGSizeMake(w, h); [CATransaction flush];   /* this thread never sleeps in a run loop: send the change now */
     extern void pe2_set_mode(gp, int, int);
     if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
     set_default_viewport(d);
@@ -326,6 +328,7 @@ COM(IDirect3D9, CreateDevice, 7) {
         if (!d->layer) { fprintf(stderr, "d3d: no window layer\n"); return D3DERR_INVALIDCALL; }
         d->layer.device = d->dev; d->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; d->layer.framebufferOnly = NO;
         d->layer.displaySyncEnabled = pp[13] != 0x80000000u && !getenv("PE2_NO_VSYNC");
+        [CATransaction flush];   /* the layer's device and format reach the compositor; without it every frame was dropped (presentedTime 0) */
         d->inflight = dispatch_semaphore_create(2);
         d->libs = [NSMutableDictionary new]; d->pipes = [NSMutableDictionary new]; d->dss = [NSMutableDictionary new];
         d->samplers = [NSMutableDictionary new]; d->fvfdecls = [NSMutableDictionary new];
@@ -422,20 +425,25 @@ static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
+        if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
+        if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
         id<CAMetalDrawable> dr = [d->layer nextDrawable];
         if (dr) {
             id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
             res *bt = d->bb->parent;
             uint32_t w = bt->w < dr.texture.width ? bt->w : (uint32_t)dr.texture.width, h = bt->h < dr.texture.height ? bt->h : (uint32_t)dr.texture.height;
+            { static int said; if (!said++) fprintf(stderr, "d3d: present %ux%u format %lu -> drawable %lux%lu format %lu\n", bt->w, bt->h, (unsigned long)bt->tex.pixelFormat, (unsigned long)dr.texture.width, (unsigned long)dr.texture.height, (unsigned long)dr.texture.pixelFormat); }
             [be copyFromTexture:bt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                       toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [be endEncoding];
+            if (g_total_frames % 600 == 3 && getenv("PE2_LAYER_TRACE")) [dr addPresentedHandler:^(id<MTLDrawable> x) { fprintf(stderr, "d3d: drawable presented at %.3f (0 = never shown)\n", x.presentedTime); }];
             [d->cmd presentDrawable:dr];
         }
+        shown:;
         dispatch_semaphore_t sem = d->inflight;
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; dispatch_semaphore_signal(sem); }];
+        [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { if (cb.status == MTLCommandBufferStatusError) { static int said; if (said++ < 3) fprintf(stderr, "d3d: frame command buffer failed: %s\n", cb.error.localizedDescription.UTF8String); } dispatch_semaphore_signal(sem); }];   /* a failed buffer drops its frame */
         d->ring_use[d->ring_idx] = d->submit;
         cmd_commit(d, 0);
         /* next frame's transient data goes to the next ring; wait if that ring is still in use */

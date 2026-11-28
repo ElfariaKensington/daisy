@@ -61,10 +61,54 @@ CAMetalLayer *pe2_window_layer(gp h) {
     NSView *v = w64_view((void *)(uintptr_t)h); if (!v) return nil;
     CAMetalLayer *ly = [CAMetalLayer layer];
     void (^at)(void) = ^{ ly.frame = v.bounds; ly.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        [CATransaction begin]; [CATransaction setDisableActions:YES]; v.layer = ly; v.wantsLayer = YES; [CATransaction commit]; };
+        [CATransaction begin]; [CATransaction setDisableActions:YES]; v.wantsLayer = YES; ly.frame = v.layer.bounds; ly.opaque = YES; [v.layer addSublayer:ly]; [CATransaction commit]; [CATransaction flush];   /* on top of the window's own layer, as Direct3D 11 */
+        fprintf(stderr, "d3d: layer on %s %.0fx%.0f\n", v.className.UTF8String, v.bounds.size.width, v.bounds.size.height); };
     if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at);
     return ly;
 }
+/* Frames reach the window as IOSurfaces set as the layer's contents, the way the window's own drawing reaches it.
+   CAMetalLayer drawables presented from a converted program were never shown (presentedTime 0 on Intel, M1 and M6)
+   although the layer itself was on screen. Three surfaces in turn, so the compositor always sees a new one. */
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+@interface PE2Ring : NSObject { @public IOSurfaceRef s[3]; id<MTLTexture> t[3]; int n, w, h; MTLPixelFormat f; } @end
+@implementation PE2Ring - (void)dealloc { for (int i = 0; i < 3; i++) { if (s[i]) CFRelease(s[i]); [t[i] release]; } [super dealloc]; } @end
+int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffer> cb, void (*draw)(id<MTLTexture>, id<MTLTexture>)) {   /* draw: converts other formats */
+    static char key; PE2Ring *r = objc_getAssociatedObject(ly, &key);
+    int w = (int)src.width, h = (int)src.height; MTLPixelFormat f = src.pixelFormat;
+    int copy = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; if (!copy && !draw) return 0;   /* other formats need a drawing pass */
+    if (!copy) f = MTLPixelFormatBGRA8Unorm;
+    if (!r || r->w != w || r->h != h || r->f != f) {
+        r = [[PE2Ring new] autorelease]; r->w = w; r->h = h; r->f = f;
+        for (int i = 0; i < 3; i++) {
+            NSDictionary *pr = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+            r->s[i] = IOSurfaceCreate((__bridge CFDictionaryRef)pr); if (!r->s[i]) return 0;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            d.storageMode = cb.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+            r->t[i] = [cb.device newTextureWithDescriptor:d iosurface:r->s[i] plane:0]; if (!r->t[i]) return 0;
+        }
+        objc_setAssociatedObject(ly, &key, r, OBJC_ASSOCIATION_RETAIN);
+        dispatch_async(dispatch_get_main_queue(), ^{ ly.contentsGravity = kCAGravityResize; });
+        fprintf(stderr, "d3d: frames shown through IOSurfaces %dx%d\n", w, h);
+    }
+    int i = r->n++ % 3; if (!copy) draw(src, r->t[i]);
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    if (copy) [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:r->t[i] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (!cb.device.hasUnifiedMemory) [e synchronizeResource:r->t[i]];   /* a discrete GPU writes the surface's memory only when asked */
+    [e endEncoding];
+    IOSurfaceRef sf = r->s[i]; CFRetain(sf);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_async(dispatch_get_main_queue(), ^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (__bridge id)sf; [CATransaction commit]; [CATransaction flush]; CFRelease(sf); }); }];
+    return 1;
+}
+void pe2_layer_trace(CAMetalLayer *ly) { dispatch_async(dispatch_get_main_queue(), ^{
+    if (getenv("PE2_LAYER_COLOR")) { [CATransaction begin]; ly.superlayer.backgroundColor = CGColorCreateGenericRGB(1, 0, 0, 1); ly.backgroundColor = CGColorCreateGenericRGB(0, 1, 0, 1); [CATransaction commit]; [CATransaction flush]; }
+    CALayer *sup = ly.superlayer; NSWindow *wn = nil; for (NSWindow *w in NSApp.windows) if (w.contentView.layer == sup || w.contentView.layer == ly) wn = w;
+    fprintf(stderr, "d3d: layer trace: super %p in window '%s' visible %d, frame %.0fx%.0f at %.0f,%.0f, hidden %d opacity %.1f, drawable %.0fx%.0f, %lu windows, key window content layer %p with %lu sublayers, contents %p\n",
+        (void *)sup, wn ? wn.title.UTF8String : "none", wn ? (int)wn.isVisible : -1, ly.frame.size.width, ly.frame.size.height, ly.frame.origin.x, ly.frame.origin.y, ly.hidden, ly.opacity,
+        ly.drawableSize.width, ly.drawableSize.height, (unsigned long)NSApp.windows.count, (void *)NSApp.keyWindow.contentView.layer, (unsigned long)NSApp.keyWindow.contentView.layer.sublayers.count, (void *)sup.contents);
+    if (wn) fprintf(stderr, "d3d: window alpha %.2f opaque %d occlusion %lu, content view hidden %d alpha %.2f subviews %lu\n", wn.alphaValue, wn.isOpaque, (unsigned long)wn.occlusionState, wn.contentView.isHidden, wn.contentView.alphaValue, (unsigned long)wn.contentView.subviews.count); }); }
 void pe2_window_size(gp h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view((void *)(uintptr_t)h)) w64_client_size((void *)(uintptr_t)h, cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
 void pe2_set_mode(gp h, int w, int hh) { (void)h; (void)w; (void)hh; }  /* fullscreen is the window's size on the Mac */
 void pe2_pump_events(void) {}            /* the program's own message loop pumps on 64-bit */

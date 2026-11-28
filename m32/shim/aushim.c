@@ -23,6 +23,8 @@ typedef struct {
     float *inbuf[PIPC_MAXCH];
     float *defaults; char (*names)[64];
     AUPreset preset;                        /* the present preset: a number and a name the host gives or reads back */
+    int synth;                              /* an instrument: no audio input, MIDI in (type 'aumu') */
+    uint8_t midi[256][32]; int nmidi; pthread_mutex_t mlock;   /* VstMidiEvents waiting for the next render */
     int started;                            /* the helper runs (it starts when audio or live values are first needed) */
 } au;
 static int start_helper(au *a);
@@ -63,6 +65,7 @@ static int read_info(au *a) {
     a->info.magic = 0x56737450;
     while (fgets(line, sizeof line, f)) {
         int i; float v; char name[128] = "";
+        if (sscanf(line, "flags %d", &a->info.flags) == 1) continue;
         if (sscanf(line, "inputs %d", &a->info.numInputs) == 1 || sscanf(line, "outputs %d", &a->info.numOutputs) == 1 || sscanf(line, "delay %d", &a->info.initialDelay) == 1) continue;
         if (sscanf(line, "params %d", &n) == 1 && n >= 0 && n < 4096) { a->info.numParams = n; a->defaults = calloc(n + 1, sizeof(float)); a->names = calloc(n + 1, 64); continue; }
         if (a->defaults && sscanf(line, "param %d %f %127[^\n]", &i, &v, name) >= 2 && i >= 0 && i < n) { a->defaults[i] = v; strlcpy(a->names[i], name, 64); }
@@ -84,7 +87,10 @@ static OSStatus Open(void *self, AudioComponentInstance ci) {
     au *a = self; a->inst = ci; a->rate = 44100; a->maxframes = 4096;
     if (read_info(a)) return kAudioUnitErr_FailedInitialization;
     if (a->info.numInputs > PIPC_MAXCH) a->info.numInputs = PIPC_MAXCH; if (a->info.numOutputs > PIPC_MAXCH) a->info.numOutputs = PIPC_MAXCH;
-    if (a->info.numInputs < 1 || a->info.numOutputs < 1) return kAudioUnitErr_FailedInitialization;   /* an effect has both */
+    a->synth = (a->info.flags & 0x100) != 0;                   /* effFlagsIsSynth */
+    if (a->synth) a->info.numInputs = 0;
+    if ((!a->synth && a->info.numInputs < 1) || a->info.numOutputs < 1) return kAudioUnitErr_FailedInitialization;   /* an effect has both */
+    pthread_mutex_init(&a->mlock, NULL);
     for (int c = 0; c < PIPC_MAXCH; c++) a->inbuf[c] = calloc(PIPC_MAXFRAMES, sizeof(float));
     a->ok = 1;
     return noErr;
@@ -148,12 +154,12 @@ static OSStatus GetPropertyInfo(void *self, AudioUnitPropertyID id, AudioUnitSco
     au *a = self; UInt32 s = 0; Boolean w = false;
     switch (id) {
     case kAudioUnitProperty_ClassInfo: s = sizeof(CFPropertyListRef); w = true; break;
-    case kAudioUnitProperty_MakeConnection: if (sc != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope; s = sizeof(AudioUnitConnection); w = true; break;
-    case kAudioUnitProperty_SetRenderCallback: if (sc != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope; s = sizeof(AURenderCallbackStruct); w = true; break;
+    case kAudioUnitProperty_MakeConnection: if (a->synth) return kAudioUnitErr_InvalidProperty; if (sc != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope; s = sizeof(AudioUnitConnection); w = true; break;
+    case kAudioUnitProperty_SetRenderCallback: if (a->synth) return kAudioUnitErr_InvalidProperty; if (sc != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope; s = sizeof(AURenderCallbackStruct); w = true; break;
     case kAudioUnitProperty_SampleRate: s = sizeof(Float64); w = true; break;
     case kAudioUnitProperty_StreamFormat:
         if (sc != kAudioUnitScope_Input && sc != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
-        if (el) return kAudioUnitErr_InvalidElement; s = sizeof(AudioStreamBasicDescription); w = true; break;
+        if (el || (a->synth && sc == kAudioUnitScope_Input)) return kAudioUnitErr_InvalidElement;     /* an instrument has no input bus */ s = sizeof(AudioStreamBasicDescription); w = true; break;
     case kAudioUnitProperty_ElementCount: s = sizeof(UInt32); break;
     case kAudioUnitProperty_ParameterList: s = sc == kAudioUnitScope_Global ? sizeof(AudioUnitParameterID) * a->info.numParams : 0; break;
     case kAudioUnitProperty_ParameterInfo: if (sc != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope; s = sizeof(AudioUnitParameterInfo); break;
@@ -180,7 +186,7 @@ static OSStatus GetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
     case kAudioUnitProperty_ClassInfo: *(CFPropertyListRef *)out = class_info(a); break;
     case kAudioUnitProperty_SampleRate: *(Float64 *)out = a->rate; break;
     case kAudioUnitProperty_StreamFormat: format(a, sc, out); break;
-    case kAudioUnitProperty_ElementCount: *(UInt32 *)out = sc == kAudioUnitScope_Global || sc == kAudioUnitScope_Input || sc == kAudioUnitScope_Output ? 1 : 0; break;
+    case kAudioUnitProperty_ElementCount: *(UInt32 *)out = sc == kAudioUnitScope_Global || sc == kAudioUnitScope_Output || (sc == kAudioUnitScope_Input && !a->synth) ? 1 : 0; break;
     case kAudioUnitProperty_ParameterList: for (int i = 0; i < a->info.numParams && sc == kAudioUnitScope_Global; i++) ((AudioUnitParameterID *)out)[i] = i; break;
     case kAudioUnitProperty_ParameterInfo: {
         if ((int)el >= a->info.numParams) return kAudioUnitErr_InvalidParameter;
@@ -289,17 +295,22 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
     if (!io || io->mNumberBuffers < (UInt32)a->info.numOutputs) return kAudio_ParamError;
     AudioUnitRenderActionFlags f0 = flags ? *flags : 0;
     for (int i = 0; i < a->nnotify; i++) { AudioUnitRenderActionFlags f = f0 | kAudioUnitRenderAction_PreRender; a->notify[i].inputProc(a->notify[i].inputProcRefCon, &f, ts, bus, frames, io); }
-    /* the input: pulled from the connected unit or the render callback, into buffers of our own */
+    /* the input: pulled from the connected unit or the render callback, into buffers of our own; an instrument's
+       input is the MIDI that arrived since the last render, handed to the plug-in first */
     int nin = a->info.numInputs;
+    if (a->synth) {
+        pthread_mutex_lock(&a->mlock); int n = a->nmidi; if (n && a->c.sh) memcpy(a->c.sh->chunk, a->midi, 32 * (size_t)n); a->nmidi = 0; pthread_mutex_unlock(&a->mlock);
+        if (n) { pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_PROCESSEVENTS; m.len = n * 32; pc_call(&a->c, &m); }
+    }
     struct { UInt32 n; AudioBuffer b[PIPC_MAXCH]; } in; in.n = nin;
     for (int c = 0; c < nin; c++) { in.b[c].mNumberChannels = 1; in.b[c].mDataByteSize = frames * 4; in.b[c].mData = a->inbuf[c]; memset(a->inbuf[c], 0, frames * 4); }
     OSStatus r = noErr; AudioUnitRenderActionFlags pf = 0;
     if (a->has_conn) r = AudioUnitRender(a->conn.sourceAudioUnit, &pf, ts, a->conn.sourceOutputNumber, frames, (AudioBufferList *)&in);
     else if (a->has_cb) r = a->input_cb.inputProc(a->input_cb.inputProcRefCon, &pf, ts, 0, frames, (AudioBufferList *)&in);
-    else return kAudioUnitErr_NoConnection;
+    else if (!a->synth) return kAudioUnitErr_NoConnection;
     if (r) return r;
-    for (int c = 0; c < a->info.numOutputs; c++) if (!io->mBuffers[c].mData) io->mBuffers[c].mData = in.b[c < nin ? c : 0].mData;   /* host asked us to provide */
-    if (a->bypass) {
+    for (int c = 0; c < a->info.numOutputs; c++) if (!io->mBuffers[c].mData) io->mBuffers[c].mData = nin ? in.b[c < nin ? c : 0].mData : a->inbuf[c];   /* host asked us to provide */
+    if (a->bypass && nin) {
         for (int c = 0; c < a->info.numOutputs; c++) if (io->mBuffers[c].mData != in.b[c < nin ? c : 0].mData) memcpy(io->mBuffers[c].mData, in.b[c < nin ? c : 0].mData, frames * 4);
     } else {
         pipc_shm *sh = a->c.sh;
@@ -312,6 +323,27 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
     for (int i = 0; i < a->nnotify; i++) { AudioUnitRenderActionFlags f = f0 | kAudioUnitRenderAction_PostRender; a->notify[i].inputProc(a->notify[i].inputProcRefCon, &f, ts, bus, frames, io); }
     return r;
 }
+
+/* MIDI for an instrument: kept as 32-byte VstMidiEvents (type 1, size 32, delta frames, ..., 4 MIDI bytes) */
+static OSStatus queue_midi(au *a, UInt32 st, UInt32 d1, UInt32 d2, UInt32 offset) {
+    if (!a->synth) return kAudioUnitErr_InvalidProperty;
+    pthread_mutex_lock(&a->mlock);
+    if (a->nmidi < 256) {
+        uint8_t *e = a->midi[a->nmidi++]; memset(e, 0, 32);
+        int32_t h[3] = {1, 32, (int32_t)offset}; memcpy(e, h, 12);
+        e[24] = (uint8_t)st; e[25] = (uint8_t)d1; e[26] = (uint8_t)d2;
+    }
+    pthread_mutex_unlock(&a->mlock);
+    return noErr;
+}
+static OSStatus MIDIEvent(void *self, UInt32 st, UInt32 d1, UInt32 d2, UInt32 offset) { return queue_midi(self, st, d1, d2, offset); }
+static OSStatus SysEx(void *self, const UInt8 *data, UInt32 len) { return noErr; }       /* system exclusive is not passed on */
+static OSStatus StartNote(void *self, MusicDeviceInstrumentID inst, MusicDeviceGroupID group, NoteInstanceID *id, UInt32 offset, const MusicDeviceNoteParams *p) {
+    UInt32 note = p ? (UInt32)p->mPitch : 60, vel = p ? (UInt32)p->mVelocity : 100;
+    if (id) *id = note;
+    return queue_midi(self, 0x90 | (group & 15), note & 127, vel & 127, offset);
+}
+static OSStatus StopNote(void *self, MusicDeviceGroupID group, NoteInstanceID id, UInt32 offset) { return queue_midi(self, 0x80 | (group & 15), id & 127, 0, offset); }
 
 static AudioComponentMethod Lookup(SInt16 sel) {
     switch (sel) {
@@ -330,6 +362,10 @@ static AudioComponentMethod Lookup(SInt16 sel) {
     case kAudioUnitScheduleParametersSelect: return (AudioComponentMethod)ScheduleParameters;
     case kAudioUnitRenderSelect: return (AudioComponentMethod)Render;
     case kAudioUnitResetSelect: return (AudioComponentMethod)Reset;
+    case kMusicDeviceMIDIEventSelect: return (AudioComponentMethod)MIDIEvent;
+    case kMusicDeviceSysExSelect: return (AudioComponentMethod)SysEx;
+    case kMusicDeviceStartNoteSelect: return (AudioComponentMethod)StartNote;
+    case kMusicDeviceStopNoteSelect: return (AudioComponentMethod)StopNote;
     default: return NULL;
     }
 }

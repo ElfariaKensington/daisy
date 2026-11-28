@@ -84,8 +84,9 @@ if [ ${#PLUGS[@]} -gt 0 ]; then
         codesign -s - -f "$S/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.vst" >/dev/null 2>&1
         mkdir -p "$PLUG/VST"; rm -rf "$PLUG/VST/$n.vst"; mv "$B/$n.vst" "$PLUG/VST/$n.vst" || { echo "FAILED: could not install $n in $PLUG/VST"; exit 1; }
         made="$made $n.vst"
-        # Audio Unit (effects; an instrument has no inputs and stays a VST)
-        if [ "${nin:-0}" -gt 0 ] && [ $(( 0x${flags:-0} & 0x100 )) = 0 ]; then
+        # Audio Unit: an effect ('aufx') or, for a synth (effFlagsIsSynth), an instrument ('aumu') played by MIDI
+        autype=""; [ $(( 0x${flags:-0} & 0x100 )) != 0 ] && autype=aumu; [ -z "$autype" ] && [ "${nin:-0}" -gt 0 ] && autype=aufx
+        if [ -n "$autype" ]; then
             C="$B/$n.component/Contents"; mkdir -p "$C/MacOS" "$C/Helpers" "$C/Resources"
             cp -R "$V/Contents/Resources/." "$C/Resources/" 2>/dev/null; cp "$B/daisy-plugin.info" "$C/Resources/"   # what the unit tells hosts before its helper runs
             cat > "$C/Info.plist" <<PLIST
@@ -98,7 +99,7 @@ if [ ${#PLUGS[@]} -gt 0 ]; then
 <key>CFBundlePackageType</key><string>BNDL</string>
 <key>CFBundleVersion</key><string>1.0</string>
 <key>AudioComponents</key><array><dict>
-<key>type</key><string>aufx</string><key>subtype</key><string>$id</string><key>manufacturer</key><string>$manu</string>
+<key>type</key><string>$autype</string><key>subtype</key><string>$id</string><key>manufacturer</key><string>$manu</string>
 <key>name</key><string>${vendor:-DAISY}: $n</string><key>description</key><string>$n (converted 32-bit plug-in)</string>
 <key>version</key><integer>65536</integer><key>factoryFunction</key><string>M32AUFactory</string>
 </dict></array>
@@ -109,7 +110,7 @@ PLIST
                || clang -bundle -O2 -mmacosx-version-min=11.0 "$K/kit/m32/shim/aushim.c" -framework AudioToolbox -framework CoreFoundation -o "$C/MacOS/$n" >> "$B/build.log" 2>&1; then
                 codesign -s - -f "$C/Helpers/$n-host" >/dev/null 2>&1; codesign -s - -f --deep "$B/$n.component" >/dev/null 2>&1
                 mkdir -p "$PLUG/Components"; rm -rf "$PLUG/Components/$n.component"; mv "$B/$n.component" "$PLUG/Components/$n.component" && made="$made $n.component"
-                echo "AU $n aufx $id $manu"
+                echo "AU $n $autype $id $manu"
             fi
         fi
         rm -rf "$B"; done_n=$((done_n + 1))

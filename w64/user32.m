@@ -19,16 +19,16 @@ static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_raw
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
 static uint32_t g_qt[4096]; static pthread_cond_t g_qc = PTHREAD_COND_INITIALIZER; static uint32_t g_quit_t;
-static uint32_t self(void) { uint8_t *t = w64_teb(); return t ? *(uint32_t *)(t + 0x48) : 0; }
+static uint32_t self(void) { uint8_t *t = w64_teb(); return t ? *(uint32_t *)(t + DAISY_W32_TID) : 0; }
 /* Cocoa lives on the Mac main thread; the program runs on its own threads */
 static void on_main(void (^b)(void)) { if (pthread_main_np()) b(); else dispatch_sync(dispatch_get_main_queue(), b); }
 static void postt(uint32_t tid, w64win *w, uint32_t m, uint64_t wp, int64_t lp) { pthread_mutex_lock(&g_m); if (g_qw - g_qr < 4096) { g_qt[g_qw % 4096] = tid; msg64 *x = &g_q[g_qw++ % 4096]; x->h = w; x->m = m; x->w = wp; x->l = lp; x->t = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); x->x = (int)g_mx; x->y = (int)g_my; } else fprintf(stderr, "user32: message queue full\n"); pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); void w64_wake(void); w64_wake(); }
 static void post(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (w && m == 0x200) { pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) { msg64 *x = &g_q[i % 4096]; if (x->h == w && x->m == m && (i + 1 == g_qw)) { x->w = wp; x->l = lp; x->x = (int)g_mx; x->y = (int)g_my; pthread_mutex_unlock(&g_m); return; } } pthread_mutex_unlock(&g_m); } postt(w ? w->tid : self(), w, m, wp, lp); }
 /* a message sent to another thread's window runs on that thread, when it next looks at its messages */
 typedef struct sreq { struct sreq *next; w64win *w; uint32_t m; uint64_t wp; int64_t lp, res; int done; } sreq; static sreq *g_sr;
-static void drain(void) { uint32_t me = self(); for (;;) { pthread_mutex_lock(&g_m); sreq **p = &g_sr; while (*p && (*p)->w->tid != me) p = &(*p)->next; sreq *q = *p; if (q) *p = q->next; pthread_mutex_unlock(&g_m); if (!q) return; q->res = q->w->proc ? q->w->proc(q->w, q->m, q->wp, q->lp) : 0; pthread_mutex_lock(&g_m); q->done = 1; pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); } }
+static void drain(void) { uint32_t me = self(); for (;;) { pthread_mutex_lock(&g_m); sreq **p = &g_sr; while (*p && (*p)->w->tid != me) p = &(*p)->next; sreq *q = *p; if (q) *p = q->next; pthread_mutex_unlock(&g_m); if (!q) return; q->res = q->w->proc ? WCALL(q->w->proc, q->w, q->m, q->wp, q->lp) : 0; pthread_mutex_lock(&g_m); q->done = 1; pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); } }
 static void qwait(int ms) { struct timespec ts = {0, ms * 1000000}; pthread_cond_timedwait_relative_np(&g_qc, &g_m, &ts); }
-static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!w || !w->proc) return 0; uint32_t me = self(); if (!w->tid || w->tid == me) return w->proc(w, m, wp, lp); if (!me) { postt(w->tid, w, m, wp, lp); return 0; }
+static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!w || !w->proc) return 0; uint32_t me = self(); if (!w->tid || w->tid == me) return WCALL(w->proc, w, m, wp, lp); if (!me) { postt(w->tid, w, m, wp, lp); return 0; }
     sreq q = {0, w, m, wp, lp}; pthread_mutex_lock(&g_m); sreq **p = &g_sr; while (*p) p = &(*p)->next; *p = &q; pthread_cond_broadcast(&g_qc); while (!q.done) { pthread_mutex_unlock(&g_m); drain(); pthread_mutex_lock(&g_m); if (!q.done) qwait(10); } pthread_mutex_unlock(&g_m); return q.res; }
 @interface W64View : NSView @end
 @implementation W64View
@@ -108,7 +108,7 @@ U(RegisterRawInputDevices, int, const uint8_t *d, uint32_t n, uint32_t sz) { for
 U(GetRawInputData, uint32_t, uint64_t h, uint32_t cmd, uint8_t *o, uint32_t *n, uint32_t hs) { uint32_t i = (uint32_t)(h - 0x1000) & 255, k = g_rawq[i].kind, need = cmd == 0x10000005 ? 24 : k ? 40 : 48; if (!o) { *n = need; return 0; } if (*n < need) return ~0u; memset(o, 0, need); uint32_t hd[2] = {k ? 1 : 0, k ? 40 : 48}; memcpy(o, hd, 8); o[8] = 1; if (need == 24) return 24;
     if (k) { uint16_t v[4] = {g_rawq[i].scan & 0xff, (g_rawq[i].up ? 1 : 0) | (g_rawq[i].scan >> 8 ? 2 : 0), 0, g_rawq[i].vk}; memcpy(o + 24, v, 8); uint32_t m = g_rawq[i].up ? 0x101 : 0x100; memcpy(o + 32, &m, 4); } else { uint16_t f[2] = {g_rawq[i].btn, g_rawq[i].wheel}; memcpy(o + 28, f, 4); memcpy(o + 36, &g_rawq[i].dx, 4); memcpy(o + 40, &g_rawq[i].dy, 4); } return need; }
 /* ---- second group: displays, properties, cursors, clipboard, timers */
-U(EnumDisplayMonitors, int, void *dc, void *clip, WINAPI64 int (*f)(void *, void *, int32_t *, int64_t), int64_t l) { int32_t r[4] = {0, 0, CX1, CY1}; return f((void *)0x77, 0, r, l); }
+U(EnumDisplayMonitors, int, void *dc, void *clip, WINAPI64 int (*f)(void *, void *, int32_t *, int64_t), int64_t l) { int32_t r[4] = {0, 0, CX1, CY1}; return GCALL(int, f, 4, (void *)0x77, (void *)0, W32_LOW(r, 16), l); }
 static void minfo(uint8_t *o, int wide) { int32_t r[4] = {0, 0, CX1, CY1}; memcpy(o + 4, r, 16); memcpy(o + 20, r, 16); uint32_t one = 1; memcpy(o + 36, &one, 4); uint32_t n; memcpy(&n, o, 4); if (wide && n >= 104) { const char *s = "\\\\.\\DISPLAY1"; uint16_t *d = (uint16_t *)(o + 40); while ((*d++ = *s++)) ; } else if (!wide && n >= 72) strcpy((char *)o + 40, "\\\\.\\DISPLAY1"); }
 U(GetMonitorInfoW, int, void *m, uint8_t *o) { minfo(o, 1); return 1; }
 U(GetMonitorInfoA, int, void *m, uint8_t *o) { minfo(o, 0); return 1; }

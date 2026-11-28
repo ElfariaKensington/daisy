@@ -187,10 +187,10 @@ U(GetTopWindow, void *, void *h) { w64win *w = W(h); if (w) return w->kid; for (
 U(GetLastActivePopup, void *, void *h) { return h; }
 U(GetDlgItem, void *, void *h, int id) { w64win *w = W(h); if (w) for (w64win *k = w->kid; k; k = k->next) if ((int)k->id == id) return k; return 0; }
 U(GetDlgCtrlID, int, void *h) { w64win *w = W(h); return w ? (int)w->id : 0; }
-static int enumk(w64win *w, WINAPI64 int (*f)(void *, int64_t), int64_t l) { w64win *a[512]; int n = 0; for (w64win *k = w->kid; k && n < 512; k = k->next) a[n++] = k; for (int i = 0; i < n; i++) if (W(a[i])) { if (!f(a[i], l)) return 0; if (W(a[i]) && !enumk(a[i], f, l)) return 0; } return 1; }
+static int enumk(w64win *w, WINAPI64 int (*f)(void *, int64_t), int64_t l) { w64win *a[512]; int n = 0; for (w64win *k = w->kid; k && n < 512; k = k->next) a[n++] = k; for (int i = 0; i < n; i++) if (W(a[i])) { if (!GCALL(int, f, 2, a[i], l)) return 0; if (W(a[i]) && !enumk(a[i], f, l)) return 0; } return 1; }
 U(EnumChildWindows, int, void *h, void *f, int64_t l) { w64win *w = W(h); return w ? enumk(w, f, l) : 1; }
-U(EnumThreadWindows, int, uint32_t t, WINAPI64 int (*f)(void *, int64_t), int64_t l) { for (int i = 0; i < g_nw; i++) if (g_w[i] && !g_w[i]->parent && !g_w[i]->msgonly && g_w[i]->tid == t && !f(g_w[i], l)) return 0; return 1; }
-U(EnumWindows, int, WINAPI64 int (*f)(void *, int64_t), int64_t l) { for (int i = 0; i < g_nw; i++) if (g_w[i] && !g_w[i]->parent && !g_w[i]->msgonly && !f(g_w[i], l)) return 0; return 1; }
+U(EnumThreadWindows, int, uint32_t t, WINAPI64 int (*f)(void *, int64_t), int64_t l) { for (int i = 0; i < g_nw; i++) if (g_w[i] && !g_w[i]->parent && !g_w[i]->msgonly && g_w[i]->tid == t && !GCALL(int, f, 2, g_w[i], l)) return 0; return 1; }
+U(EnumWindows, int, WINAPI64 int (*f)(void *, int64_t), int64_t l) { for (int i = 0; i < g_nw; i++) if (g_w[i] && !g_w[i]->parent && !g_w[i]->msgonly && !GCALL(int, f, 2, g_w[i], l)) return 0; return 1; }
 static void *findw(w64win *p, w64win *after, const char *c, const uint16_t *t) { if (p) { w64win *k = after ? after->next : p->kid; for (; k; k = k->next) if ((!c || !strcasecmp(k->cls, c)) && (!t || (k->t16 && wl(k->t16) == wl(t) && !memcmp(k->t16, t, 2 * wl(t))))) return k; return 0; } for (int i = 0; i < g_nw; i++) { w64win *k = g_w[i]; if (k && !k->parent && !k->msgonly && (!c || !strcasecmp(k->cls, c)) && (!t || (k->t16 && wl(k->t16) == wl(t) && !memcmp(k->t16, t, 2 * wl(t))))) return k; } return 0; }
 U(FindWindowW, void *, const uint16_t *c, const uint16_t *t) { char b[64]; return findw(0, 0, c ? (cname(c, 0, b), b) : 0, t); }
 U(FindWindowExW, void *, void *p, void *a, const uint16_t *c, const uint16_t *t) { char b[64]; return findw(W(p), W(a), c ? (cname(c, 0, b), b) : 0, t); }
@@ -263,8 +263,8 @@ static int64_t defp(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!W(w))
     case 0x104: if (wp == 0x73) wsend(top(w), 0x10, 0, 0); return 0; case 0x31: return 0; case 0x7f: return 0; case 0x129: return 0; case 0x55: return 2; } return 0; }
 U(DefWindowProcA, int64_t, void *w, uint32_t m, uint64_t wp, int64_t lp) { return defp(W(w), m, wp, lp); }
 U(DefWindowProcW, int64_t, void *w, uint32_t m, uint64_t wp, int64_t lp) { return defp(W(w), m, wp, lp); }
-U(CallWindowProcW, int64_t, wndproc p, void *w, uint32_t m, uint64_t a, int64_t b) { return p ? p(w, m, a, b) : 0; }
-U(CallWindowProcA, int64_t, wndproc p, void *w, uint32_t m, uint64_t a, int64_t b) { return p ? p(w, m, a, b) : 0; }
+U(CallWindowProcW, int64_t, wndproc p, void *w, uint32_t m, uint64_t a, int64_t b) { return p ? WCALL(p, w, m, a, b) : 0; }
+U(CallWindowProcA, int64_t, wndproc p, void *w, uint32_t m, uint64_t a, int64_t b) { return p ? WCALL(p, w, m, a, b) : 0; }
 /* getting messages */
 static int take(msg64 *o, w64win *w, uint32_t lo, uint32_t hi, int rm) { uint32_t me = self(); pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) { msg64 x = g_q[i % 4096]; if ((g_qt[i % 4096] && g_qt[i % 4096] != me) || (w && x.h != w && w != (w64win *)-1 && !(x.m >= 0x100 && x.m <= 0x20e) && !(x.m == 0x7fe0 || x.m == 0x7fe1)) || ((lo || hi) && (x.m < lo || x.m > hi) && x.m != 0x7fe0 && x.m != 0x7fe1)) continue; *o = x; if (rm || x.m == 0x7fe0 || x.m == 0x7fe1) { for (uint32_t j = i; j != g_qr; j--) { g_q[j % 4096] = g_q[(j - 1) % 4096]; g_qt[j % 4096] = g_qt[(j - 1) % 4096]; } g_qr++; } pthread_mutex_unlock(&g_m); return 1; } int q = g_quit_t == me ? g_quit : -1; if (q >= 0) { memset(o, 0, sizeof *o); o->m = 0x12; o->w = q; if (rm) g_quit = -1; } pthread_mutex_unlock(&g_m); return q >= 0; }
 static int taken(msg64 *o, w64win *w, uint32_t lo, uint32_t hi, int rm) { for (;;) { if (!take(o, w, lo, hi, rm)) return 0; if (o->m == 0x7fe0 || o->m == 0x7fe1) { fix(o); continue; } if (o->m == 0x12 || !o->h) { if (o->m == 0 && !o->h) { if (!rm) take(o, w, lo, hi, 1); continue; } return 1; } if (!rm) { if (o->m >= 0x200 && o->m <= 0x20e && !((w64win *)o->h)->parent && W(o->h) && ((w64win *)o->h)->kid) return 1; return 1; } if (fix(o)) return 1; } }
@@ -273,7 +273,7 @@ static int peek(msg64 *o, w64win *w, uint32_t lo, uint32_t hi, uint32_t rm) { pu
 static int get(msg64 *o, w64win *w, uint32_t lo, uint32_t hi) { for (;;) { drain(); if (taken(o, w, lo, hi, 1)) break; if ((!lo || (lo <= 0x113 && hi >= 0x113)) && due(o, w)) break; if (wantpaint(lo, hi) && paintmsg(o, w)) break; blink(0); w64_surface_flush(); pump(1); } return o->m != 0x12; }
 /* the next untranslated message of this thread, for drag loops */
 static int nextraw(msg64 *o) { drain(); if (take(o, 0, 0x200, 0x20e, 1)) return 1; if (take(o, 0, 0x7fe0, 0x7fe1, 1)) { if (o->m < 0x7fe0) return 1; fix(o); return 0; } blink(0); w64_surface_flush(); pump(1); return 0; }
-static int64_t disp(msg64 *m) { if (m->m == 0x113 && m->l) { ((WINAPI64 void (*)(void *, uint32_t, uint64_t, uint32_t))m->l)(m->h, 0x113, m->w, m->t); return 0; } if (!W(m->h)) return 0; return wsend(m->h, m->m, m->w, m->l); }
+static int64_t disp(msg64 *m) { if (m->m == 0x113 && m->l) { GCALL(int, (WINAPI64 void (*)(void *, uint32_t, uint64_t, uint32_t))m->l, 4, m->h, 0x113, m->w, m->t); return 0; } if (!W(m->h)) return 0; return wsend(m->h, m->m, m->w, m->l); }
 U(PeekMessageA, int, msg64 *o, void *w, uint32_t a, uint32_t b, uint32_t r) { return peek(o, w, a, b, r); }
 U(PeekMessageW, int, msg64 *o, void *w, uint32_t a, uint32_t b, uint32_t r) { return peek(o, w, a, b, r); }
 U(GetMessageA, int, msg64 *o, void *w, uint32_t a, uint32_t b) { return get(o, w, a, b); }

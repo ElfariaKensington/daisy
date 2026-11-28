@@ -9,6 +9,9 @@
    CoreGraphics answers from any thread. */
 static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()).size; }
 #endif
+#ifdef DAISY_W32
+#include "w32.h"
+#else
 #define WINAPI64 __attribute__((ms_abi))
 typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
 typedef struct { const char *dll, *name; void *fn; } w64_native;
@@ -18,6 +21,14 @@ typedef struct { const char *dll, *name; void *fn; } w64_native;
 #define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)};
 #define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
 void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m, int argc, char **argv);
+#define W64ADDRN(dll, nm, sym, n) W64ADDR(dll, nm, sym)
+/* calls into the program's own code; the 32-bit build (w32.h) routes these through the runtime */
+#define WCALL(p, h, m, wp, lp) ((wndproc)(p))((void *)(h), (m), (wp), (lp))
+#define GCALL(type, f, n, ...) (f)(__VA_ARGS__)
+#define W32_PROC(p) (p)
+#define W32_LOW(p, n) (p)
+#define DAISY_W32_TID 0x48                       /* thread id in the 64-bit TEB */
+#endif
 /* a C function whose Windows name is the same as the macOS one */
 void  w64_init(void);                       /* once, main thread */
 void  w64_thread_attach(void);              /* each thread, before it runs Windows code */

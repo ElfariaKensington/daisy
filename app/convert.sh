@@ -33,7 +33,7 @@ esac
 if [ -d "$MA/Contents/MacOS" ]; then
     t=$(basename "${MA%/}"); t="${t%.app}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
     case "$t" in ''|.|..|-*|*/*) t="$n";; esac
-    D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1; : > "$B/build.log"
+    D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
     echo "STAGE Reading $t"; echo "PROGRESS 5"
     main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MA/Contents/Info.plist" 2>/dev/null); ok=""; any32=""; has64=""
     for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
@@ -88,7 +88,7 @@ else n0=$(basename "$in"); n0="${n0%.*}"; in=$(basename "$(dirname "$in")")
 fi
 t="${DAISY_TITLE:-$in}"; t=$(printf '%s' "$t" | tr -d '/:'); n=$(printf '%s' "$t" | tr -cd 'A-Za-z0-9' | cut -c1-24); [ -n "$n" ] || n=game
 case "$t" in ''|.|..|-*|*/*) t="$n";; esac   # the folder below is replaced: it must be a plain child of OUT
-D="$OUT/$t"; B=$(mktemp -d /tmp/daisy.XXXXXX) || exit 1
+D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1
 echo "STAGE Rewriting $exe"
 # daisy64 prints "@P <stage> <fraction>"; each stage owns a slice of the bar: rewrite 12-50, copy 50-60, compile 60-97
 known=$("$PY" -I -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2].lower(), ""))' "$K/kit/tools/known.json" "$exe" 2>/dev/null)   # start-up settings a known program needs

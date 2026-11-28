@@ -150,7 +150,8 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     os.chdir(L); shutil.rmtree('obj', ignore_errors=True); os.makedirs('obj')
     srcs = sorted([f'src/{f}' for f in os.listdir('src') if f.endswith(('.c', '.m')) or (f.startswith('m') and f.endswith('.s'))] + [f'src/w64/{f}' for f in os.listdir('src/w64') if f.endswith(('.c', '.s', '.m'))])
     cc = ['clang', '-arch', 'x86_64', '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-I', 'src', '-Wa,-Isrc', '-c']
-    one = lambda f: subprocess.run(cc + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
+    cc_opt = ['clang', '-arch', 'x86_64', '-O2', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-I', 'src', '-Wa,-Isrc', '-c']
+    one = lambda f: subprocess.run((cc_opt if f.startswith('src/w64/') and not f.endswith('.s') else cc) + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
     stot = sum(os.path.getsize(f) for f in srcs); sdone = 0; bad = []
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         for f, r in zip(srcs, ex.map(one, srcs)):

@@ -16,7 +16,8 @@ void *w64_proc_or_missing(const char *dll, const char *name);
 typedef struct obj obj;
 enum { K_DEV = 1, K_CTX, K_BUF, K_TEX, K_SRV, K_RTV, K_DSV, K_UAV, K_SH, K_IL, K_BLEND, K_DS, K_RS, K_SAMP, K_QUERY, K_FACTORY, K_ADAPTER, K_OUTPUT, K_SWAP, K_DXGIDEV };
 typedef struct { uint32_t fmt, aspect; MTLPixelFormat pf; uint32_t bpp, blk; } fmtinfo;
-struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void *priv;
+typedef struct priv11 priv11;
+struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void *priv; priv11 *pd;
     id<MTLCommandBuffer> wcb; /* last GPU work that wrote this staging resource */ /* buffer */ id<MTLBuffer> buf; uint32_t size, usage, bind, cpu, misc, stride; void *shadow;
     /* texture */ id<MTLTexture> tex; uint32_t w, h, d, mips, arr, fmt, samples, dim; id<MTLBuffer> stg; uint32_t stgoff[512], stgpitch[16];
     /* view */ uint32_t vfmt, first, num, vmip, vslice, vcount, vdim, desc[8];
@@ -47,8 +48,10 @@ static void **vtfor(const char *iface) {
 static obj *mk(int kind, const char *iface, const char *also) { obj *o = calloc(1, sizeof *o); o->ref = 1; o->kind = kind; o->iface = iface; o->also = also; o->vt = vtfor(iface); return o; }
 static WINAPI64 uint32_t c_addref(obj *o) { return __sync_add_and_fetch(&o->ref, 1); }
 static void end_enc(void) { if (g_re) { [g_re endEncoding]; [g_re release]; g_re = nil; } }
+static void pd_free(priv11 **ps);
 static WINAPI64 uint32_t c_release(obj *o) {
     uint32_t r = __sync_sub_and_fetch(&o->ref, 1); if (r || o->kind == K_DEV || o->kind == K_CTX || o->kind == K_FACTORY || o->kind == K_ADAPTER) return r;
+    pd_free(&o->pd);
     [o->buf release]; [o->tex release]; [o->stg release]; [o->dss release]; [o->ss release]; [o->fn release]; [o->cps release]; [o->qcb release]; [o->wcb release]; free(o->shadow);
     if (o->res) c_release(o->res);
     for (int s = 0; s < 6; s++) { stage *g = &C.s[s]; if (g->sh == o) g->sh = 0; for (int i = 0; i < 14; i++) if (g->cb[i] == o) g->cb[i] = 0; for (int i = 0; i < 128; i++) if (g->srv[i] == o) g->srv[i] = 0; for (int i = 0; i < 16; i++) if (g->samp[i] == o) g->samp[i] = 0; }
@@ -76,8 +79,67 @@ static WINAPI64 uint32_t c_qi(obj *o, const uint8_t *iid, obj **out) {
 #define UNK(I) W64ADDR(I, QueryInterface, c_qi) W64ADDR(I, AddRef, c_addref) W64ADDR(I, Release, c_release)
 static WINAPI64 void c_getdev(obj *o, obj **d) { *d = g_device; c_addref(g_device); }
 static WINAPI64 uint32_t c_zero(void) { return 0; }
-static WINAPI64 uint32_t c_getpriv(void *o, void *g, uint32_t *n, void *d) { if (n) *n = 0; return 0x887a0002u; }
-#define CHILD(I) UNK(I) W64ADDR(I, GetDevice, c_getdev) W64ADDR(I, GetPrivateData, c_getpriv) W64ADDR(I, SetPrivateData, c_zero) W64ADDR(I, SetPrivateDataInterface, c_zero)
+typedef struct { uint8_t g[16]; void *p; uint32_t n; int iface; } privent;
+struct priv11 { pthread_mutex_t mu; int n, cap; privent *e; };
+typedef WINAPI64 uint32_t (*com_unk_fn)(void *);
+static uint32_t pd_get(priv11 **ps, const void *g, uint32_t *n, void *d) {
+    if (!g || !n) return E_INVALIDARG;
+    priv11 *pd = __atomic_load_n(ps, __ATOMIC_ACQUIRE);
+    if (!pd) { *n = 0; return 0x887a0002u; }
+    pthread_mutex_lock(&pd->mu);
+    for (int i = 0; i < pd->n; i++) if (!memcmp(pd->e[i].g, g, 16)) {
+        privent *e = &pd->e[i];
+        if (!d) { *n = e->n; pthread_mutex_unlock(&pd->mu); return 0; }
+        if (*n < e->n) { *n = e->n; pthread_mutex_unlock(&pd->mu); return 0x887a0003u; }
+        *n = e->n;
+        if (e->iface) { void *ip = e->p; ((com_unk_fn)(*(void ***)ip)[1])(ip); *(void **)d = ip; }
+        else memcpy(d, e->p, e->n);
+        pthread_mutex_unlock(&pd->mu); return 0;
+    }
+    pthread_mutex_unlock(&pd->mu); *n = 0; return 0x887a0002u;
+}
+static uint32_t pd_set_raw(priv11 **ps, const void *g, uint32_t n, const void *d, int is_if) {
+    if (!g) return E_INVALIDARG;
+    priv11 *pd = __atomic_load_n(ps, __ATOMIC_ACQUIRE);
+    if (!pd) {
+        if (!d || (!is_if && !n)) return 0;
+        priv11 *np = calloc(1, sizeof *np); pthread_mutex_init(&np->mu, 0);
+        priv11 *exp = NULL;
+        if (!__atomic_compare_exchange_n(ps, &exp, np, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { pthread_mutex_destroy(&np->mu); free(np); pd = exp; }
+        else pd = np;
+    }
+    void *cp = 0;
+    if (d && (is_if || n)) {
+        if (is_if) { cp = (void *)d; ((com_unk_fn)(*(void ***)cp)[1])(cp); }
+        else { cp = malloc(n); memcpy(cp, d, n); }
+    }
+    void *oldp = 0; int oldif = 0;
+    pthread_mutex_lock(&pd->mu);
+    int idx = -1;
+    for (int i = 0; i < pd->n; i++) if (!memcmp(pd->e[i].g, g, 16)) { idx = i; break; }
+    if (idx >= 0) { oldp = pd->e[idx].p; oldif = pd->e[idx].iface; }
+    if (!cp) {
+        if (idx >= 0) pd->e[idx] = pd->e[--pd->n];
+    } else {
+        if (idx < 0) {
+            if (pd->n == pd->cap) { pd->cap = pd->cap ? 2 * pd->cap : 4; pd->e = realloc(pd->e, pd->cap * sizeof *pd->e); }
+            idx = pd->n++; memcpy(pd->e[idx].g, g, 16);
+        }
+        pd->e[idx].p = cp; pd->e[idx].n = is_if ? 8 : n; pd->e[idx].iface = is_if;
+    }
+    pthread_mutex_unlock(&pd->mu);
+    if (oldp) { if (oldif) ((com_unk_fn)(*(void ***)oldp)[2])(oldp); else free(oldp); }
+    return 0;
+}
+static void pd_free(priv11 **ps) {
+    priv11 *pd = *ps; if (!pd) return; *ps = 0;
+    for (int i = 0; i < pd->n; i++) { if (pd->e[i].iface) ((com_unk_fn)(*(void ***)pd->e[i].p)[2])(pd->e[i].p); else free(pd->e[i].p); }
+    free(pd->e); pthread_mutex_destroy(&pd->mu); free(pd);
+}
+static WINAPI64 uint32_t c_getpriv(obj *o, const void *g, uint32_t *n, void *d) { return pd_get(&o->pd, g, n, d); }
+static WINAPI64 uint32_t c_setpriv(obj *o, const void *g, uint32_t n, const void *d) { return pd_set_raw(&o->pd, g, n, d, 0); }
+static WINAPI64 uint32_t c_setprivi(obj *o, const void *g, const void *d) { return pd_set_raw(&o->pd, g, 8, d, 1); }
+#define CHILD(I) UNK(I) W64ADDR(I, GetDevice, c_getdev) W64ADDR(I, GetPrivateData, c_getpriv) W64ADDR(I, SetPrivateData, c_setpriv) W64ADDR(I, SetPrivateDataInterface, c_setprivi)
 /* ---- formats */
 static fmtinfo fi(uint32_t f, int depth) {
 #define F(n, p, b, k) case n: return (fmtinfo){f, 0, MTLPixelFormat##p, b, k};
@@ -302,7 +364,7 @@ static WINAPI64 void v_res(obj *o, obj **r) { *r = o->res; c_addref(o->res); }
 #define VIEWO(I) CHILD(I) W64ADDR(I, GetResource, v_res)
 UNK(ID3D11Device) RESO(ID3D11Buffer) RESO(ID3D11Texture1D) RESO(ID3D11Texture2D) RESO(ID3D11Texture3D) VIEWO(ID3D11ShaderResourceView) VIEWO(ID3D11RenderTargetView) VIEWO(ID3D11DepthStencilView) VIEWO(ID3D11UnorderedAccessView)
 CHILD(ID3D11VertexShader) CHILD(ID3D11PixelShader) CHILD(ID3D11ComputeShader) CHILD(ID3D11GeometryShader) CHILD(ID3D11HullShader) CHILD(ID3D11DomainShader) CHILD(ID3D11InputLayout) CHILD(ID3D11BlendState) CHILD(ID3D11DepthStencilState) CHILD(ID3D11RasterizerState) CHILD(ID3D11SamplerState) CHILD(ID3D11Query) CHILD(ID3D11Predicate) CHILD(ID3D11DeviceContext)
-W64ADDR(ID3D11Device, GetPrivateData, c_getpriv) W64ADDR(ID3D11Device, SetPrivateData, c_zero)
+W64ADDR(ID3D11Device, GetPrivateData, c_getpriv) W64ADDR(ID3D11Device, SetPrivateData, c_setpriv) W64ADDR(ID3D11Device, SetPrivateDataInterface, c_setprivi)
 /* ---- context */
 #define X(n, ret, ...) M(ID3D11DeviceContext, n, ret, obj *self, __VA_ARGS__)
 #define STAGE(P, S) \
@@ -465,7 +527,7 @@ W64(d3d11, D3D11CreateDevice, uint32_t, void *ad, uint32_t ty, void *sw, uint32_
 static obj *g_fac, *g_ada, *g_outp;
 static obj *fac(void) { if (!g_fac) { init(); g_fac = mk(K_FACTORY, "IDXGIFactory6", "IDXGIObject IDXGIFactory IDXGIFactory1 IDXGIFactory2 IDXGIFactory3 IDXGIFactory4 IDXGIFactory5"); g_ada = mk(K_ADAPTER, "IDXGIAdapter4", "IDXGIObject IDXGIAdapter IDXGIAdapter1 IDXGIAdapter2 IDXGIAdapter3"); g_outp = mk(K_ADAPTER, "IDXGIOutput6", "IDXGIObject IDXGIOutput IDXGIOutput1 IDXGIOutput2 IDXGIOutput3 IDXGIOutput4 IDXGIOutput5"); } c_addref(g_fac); return g_fac; }
 static WINAPI64 uint32_t d_parent(obj *t, const void *iid, obj **o) { *o = fac(); return 0; }
-#define DXGIUNK(I) UNK(I) W64ADDR(I, SetPrivateData, c_zero) W64ADDR(I, SetPrivateDataInterface, c_zero) W64ADDR(I, GetPrivateData, c_getpriv) W64ADDR(I, GetParent, d_parent)
+#define DXGIUNK(I) UNK(I) W64ADDR(I, SetPrivateData, c_setpriv) W64ADDR(I, SetPrivateDataInterface, c_setprivi) W64ADDR(I, GetPrivateData, c_getpriv) W64ADDR(I, GetParent, d_parent)
 DXGIUNK(IDXGIFactory1) DXGIUNK(IDXGIAdapter1) DXGIUNK(IDXGIOutput) DXGIUNK(IDXGISwapChain) DXGIUNK(IDXGIDevice1)
 W64(dxgi, CreateDXGIFactory, uint32_t, const void *iid, obj **o) { *o = fac(); return 0; }
 W64(dxgi, CreateDXGIFactory1, uint32_t, const void *iid, obj **o) { *o = fac(); return 0; }

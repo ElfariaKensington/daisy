@@ -94,10 +94,12 @@ int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffe
         fprintf(stderr, "d3d: frames shown through IOSurfaces %dx%d\n", w, h);
     }
     int i = r->n++ % 3; if (!copy) draw(src, r->t[i]);
-    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; if (pe2_present_fence) [e waitForFence:pe2_present_fence];
-    if (copy) [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:r->t[i] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    if (!cb.device.hasUnifiedMemory) [e synchronizeResource:r->t[i]];   /* a discrete GPU writes the surface's memory only when asked */
-    [e endEncoding];
+    if (copy || !cb.device.hasUnifiedMemory) {
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; if (pe2_present_fence) [e waitForFence:pe2_present_fence];
+        if (copy) [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:r->t[i] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (!cb.device.hasUnifiedMemory) [e synchronizeResource:r->t[i]];   /* a discrete GPU writes the surface's memory only when asked */
+        [e endEncoding];
+    }
     IOSurfaceRef sf = r->s[i]; CFRetain(sf);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c;
         dispatch_async(dispatch_get_main_queue(), ^{

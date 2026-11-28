@@ -71,7 +71,9 @@ if [ -d "$MA/Contents/MacOS" ]; then
     rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
-    [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    # the app's own icon: the largest .icns its bundle carried (now in data); DAISY's only when it had none
+    ic=$(ls -S "$D/data"/*.icns 2>/dev/null | head -1); [ -n "$ic" ] || ic="$R/daisy.icns"
+    [ -f "$ic" ] && cp "$ic" "$t.app/Contents/Resources/AppIcon.icns" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
     strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"; exit 0
 fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"
@@ -150,5 +152,8 @@ rm -rf "$B"/{src,bin,bin.dSYM,obj,Resources,build.log} "$K/kit/build" "$W"; rm -
 cd "$D" || exit 1
 [ "$n" = "$t" ] || mv "$n.app" "$t.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
-[ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+# the program's own icon, from the .exe's resources; DAISY's only when it has none
+ep="$f/$exe"; [ -f "$ep" ] || ep=$(find "$f" -iname "$(basename "$exe")" 2>/dev/null | head -1)
+"$PY" -I -B "$K/kit/tools/exeicon.py" "$ep" "$t.app/Contents/Resources/AppIcon.icns" 2>>"$D/build-icon.log" || cp "$R/daisy.icns" "$t.app/Contents/Resources/AppIcon.icns" 2>/dev/null
+[ -f "$t.app/Contents/Resources/AppIcon.icns" ] && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$t.app/Contents/Info.plist" >/dev/null 2>&1
 strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"

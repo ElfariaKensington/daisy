@@ -39,6 +39,7 @@ typedef struct {
     int started;                            /* the helper runs (it starts when audio or live values are first needed) */
     HostCallbackInfo host; int has_host;    /* the host's transport, for plug-ins that follow tempo */
     void *view;                             /* the editor view the host was given, while it lives */
+    int hin, hout;                          /* the channels the host uses (mono or stereo of a wider plug-in) */
 } au;
 static int start_helper(au *a);
 void *M32AUFactory(const AudioComponentDescription *desc);
@@ -59,7 +60,19 @@ static void set_param(au *a, int i, float v) { if (start_helper(a)) return; pipc
 static void notify(au *a, AudioUnitPropertyID id, AudioUnitScope sc, AudioUnitElement el) {
     for (int i = 0; i < a->nls; i++) if (a->ls[i].id == id) a->ls[i].proc(a->ls[i].user, a->inst, id, sc, el);
 }
-static UInt32 channels(au *a, AudioUnitScope sc) { return (UInt32)(sc == kAudioUnitScope_Input ? a->info.numInputs : a->info.numOutputs); }
+/* The host may use fewer channels than the plug-in has (a stereo track on an 8-channel analyser): its inputs are
+   spread over the plug-in's (a mono input feeds every one) and its outputs are the plug-in's first ones. Stereo
+   is offered by default; Logic lists an effect only for the channel layouts it says it can take. */
+static UInt32 channels(au *a, AudioUnitScope sc) { return (UInt32)(sc == kAudioUnitScope_Input ? a->hin : a->hout); }
+static int max_channels(au *a, AudioUnitScope sc) { return sc == kAudioUnitScope_Input ? a->info.numInputs : a->info.numOutputs; }
+static int channel_layouts(au *a, AUChannelInfo *o) {
+    int n = 0, ni = a->info.numInputs, no = a->info.numOutputs;
+    #define LAYOUT(i, x) do { int dup_ = 0; for (int k_ = 0; k_ < n; k_++) dup_ |= o[k_].inChannels == (i) && o[k_].outChannels == (x); if (!dup_) { o[n].inChannels = (SInt16)(i); o[n].outChannels = (SInt16)(x); n++; } } while (0)
+    if (a->synth) { if (no >= 2) LAYOUT(0, 2); LAYOUT(0, 1); LAYOUT(0, no); }
+    else { if (ni >= 1 && no >= 2) { LAYOUT(2, 2); LAYOUT(1, 2); } LAYOUT(1, 1); LAYOUT(ni, no); }
+    #undef LAYOUT
+    return n;
+}
 static void format(au *a, AudioUnitScope sc, AudioStreamBasicDescription *f) {
     memset(f, 0, sizeof *f);
     f->mSampleRate = a->rate; f->mFormatID = kAudioFormatLinearPCM;
@@ -105,6 +118,7 @@ static OSStatus Open(void *self, AudioComponentInstance ci) {
     if (a->info.numInputs > PIPC_MAXCH) a->info.numInputs = PIPC_MAXCH; if (a->info.numOutputs > PIPC_MAXCH) a->info.numOutputs = PIPC_MAXCH;
     a->synth = (a->info.flags & 0x100) != 0;                   /* effFlagsIsSynth */
     if (a->synth) a->info.numInputs = 0;
+    a->hin = a->info.numInputs < 2 ? a->info.numInputs : 2; a->hout = a->info.numOutputs < 2 ? a->info.numOutputs : 2;
     if ((!a->synth && a->info.numInputs < 1) || a->info.numOutputs < 1) return kAudioUnitErr_FailedInitialization;   /* an effect has both */
     pthread_mutex_init(&a->mlock, NULL);
     for (int c = 0; c < PIPC_MAXCH; c++) a->inbuf[c] = calloc(PIPC_MAXFRAMES, sizeof(float));
@@ -182,7 +196,7 @@ static OSStatus GetPropertyInfo(void *self, AudioUnitPropertyID id, AudioUnitSco
     case kAudioUnitProperty_ParameterInfo: if (sc != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope; s = sizeof(AudioUnitParameterInfo); break;
     case kAudioUnitProperty_Latency: case kAudioUnitProperty_TailTime: if (sc != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope; s = sizeof(Float64); break;
     case kAudioUnitProperty_PresentPreset: case kAudioUnitProperty_CurrentPreset: if (sc != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope; s = sizeof(AUPreset); w = true; break;
-    case kAudioUnitProperty_SupportedNumChannels: s = sizeof(AUChannelInfo); break;
+    case kAudioUnitProperty_SupportedNumChannels: { AUChannelInfo l[8]; s = (UInt32)(sizeof(AUChannelInfo) * channel_layouts(a, l)); break; }
     case kAudioUnitProperty_MaximumFramesPerSlice: s = sizeof(UInt32); w = true; break;
     case kAudioUnitProperty_BypassEffect: case kAudioUnitProperty_InPlaceProcessing:
         if (sc != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope; s = sizeof(UInt32); w = true; break;
@@ -228,7 +242,7 @@ static OSStatus GetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
         break; }
     case kAudioUnitProperty_Latency: *(Float64 *)out = a->info.initialDelay / a->rate; break;
     case kAudioUnitProperty_TailTime: *(Float64 *)out = 0; break;
-    case kAudioUnitProperty_SupportedNumChannels: { AUChannelInfo ci = {(SInt16)a->info.numInputs, (SInt16)a->info.numOutputs}; *(AUChannelInfo *)out = ci; break; }
+    case kAudioUnitProperty_SupportedNumChannels: { AUChannelInfo l[8]; int n = channel_layouts(a, l); memcpy(out, l, sizeof(AUChannelInfo) * n); break; }
     case kAudioUnitProperty_MaximumFramesPerSlice: *(UInt32 *)out = a->maxframes; break;
     case kAudioUnitProperty_BypassEffect: *(UInt32 *)out = a->bypass; break;
     case kAudioUnitProperty_InPlaceProcessing: *(UInt32 *)out = 0; break;
@@ -262,7 +276,9 @@ static OSStatus SetProperty(void *self, AudioUnitPropertyID id, AudioUnitScope s
         if (id == kAudioUnitProperty_StreamFormat) {
             const AudioStreamBasicDescription *f = in;
             if (f->mFormatID != kAudioFormatLinearPCM || f->mBitsPerChannel != 32 || !(f->mFormatFlags & kAudioFormatFlagIsFloat)
-                || !(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved) || f->mChannelsPerFrame != ch) return kAudioUnitErr_FormatNotSupported;
+                || !(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved) || f->mChannelsPerFrame < 1 || (int)f->mChannelsPerFrame > max_channels(a, sc)) return kAudioUnitErr_FormatNotSupported;
+            if (f->mChannelsPerFrame != ch && a->initialized) return kAudioUnitErr_Initialized;
+            if (sc == kAudioUnitScope_Input) a->hin = (int)f->mChannelsPerFrame; else a->hout = (int)f->mChannelsPerFrame;
             sr = f->mSampleRate;
         } else sr = *(const Float64 *)in;
         if (sr <= 0) return kAudioUnitErr_InvalidPropertyValue;
@@ -321,12 +337,12 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
     if (!a->initialized) return kAudioUnitErr_Uninitialized;
     if (bus) return kAudioUnitErr_InvalidElement;
     if (frames > a->maxframes) return kAudioUnitErr_TooManyFramesToProcess;
-    if (!io || io->mNumberBuffers < (UInt32)a->info.numOutputs) return kAudio_ParamError;
+    if (!io || io->mNumberBuffers < (UInt32)a->hout) return kAudio_ParamError;
     AudioUnitRenderActionFlags f0 = flags ? *flags : 0;
     for (int i = 0; i < a->nnotify; i++) { AudioUnitRenderActionFlags f = f0 | kAudioUnitRenderAction_PreRender; a->notify[i].inputProc(a->notify[i].inputProcRefCon, &f, ts, bus, frames, io); }
     /* the input: pulled from the connected unit or the render callback, into buffers of our own; an instrument's
        input is the MIDI that arrived since the last render, handed to the plug-in first */
-    int nin = a->info.numInputs;
+    int nin = a->hin, hout = a->hout;
     if (a->synth) {
         pthread_mutex_lock(&a->mlock); int n = a->nmidi; if (n && a->c.sh) memcpy(a->c.sh->events, a->midi, 32 * (size_t)n); a->nmidi = 0; pthread_mutex_unlock(&a->mlock);
         if (n) { pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_DISPATCH; m.opcode = PV_PROCESSEVENTS; m.len = n * 32; pc_call(&a->c, &m); }
@@ -338,16 +354,16 @@ static OSStatus Render(void *self, AudioUnitRenderActionFlags *flags, const Audi
     else if (a->has_cb) r = a->input_cb.inputProc(a->input_cb.inputProcRefCon, &pf, ts, 0, frames, (AudioBufferList *)&in);
     else if (!a->synth) return kAudioUnitErr_NoConnection;
     if (r) return r;
-    for (int c = 0; c < a->info.numOutputs; c++) if (!io->mBuffers[c].mData) io->mBuffers[c].mData = nin ? in.b[c < nin ? c : 0].mData : a->inbuf[c];   /* host asked us to provide */
+    for (int c = 0; c < hout; c++) if (!io->mBuffers[c].mData) io->mBuffers[c].mData = nin ? in.b[c < nin ? c : 0].mData : a->inbuf[c];   /* host asked us to provide */
     if (a->bypass && nin) {
-        for (int c = 0; c < a->info.numOutputs; c++) if (io->mBuffers[c].mData != in.b[c < nin ? c : 0].mData) memcpy(io->mBuffers[c].mData, in.b[c < nin ? c : 0].mData, frames * 4);
+        for (int c = 0; c < hout; c++) if (io->mBuffers[c].mData != in.b[c < nin ? c : 0].mData) memcpy(io->mBuffers[c].mData, in.b[c < nin ? c : 0].mData, frames * 4);
     } else {
         pipc_shm *sh = a->c.sh;
-        for (int c = 0; c < nin; c++) memcpy(sh->in[c], in.b[c].mData, frames * 4);
+        for (int c = 0; c < a->info.numInputs && nin; c++) memcpy(sh->in[c], in.b[c % nin].mData, frames * 4);
         au_transport(a);
         pipc_msg m; memset(&m, 0, sizeof m - PIPC_DATA); m.op = PIPC_PROCESS; m.value = frames;
         int ok = !pc_call(&a->c, &m);
-        for (int c = 0; c < a->info.numOutputs; c++) { if (ok) memcpy(io->mBuffers[c].mData, sh->out[c], frames * 4); else memset(io->mBuffers[c].mData, 0, frames * 4); io->mBuffers[c].mDataByteSize = frames * 4; }
+        for (int c = 0; c < hout; c++) { if (ok) memcpy(io->mBuffers[c].mData, sh->out[c], frames * 4); else memset(io->mBuffers[c].mData, 0, frames * 4); io->mBuffers[c].mDataByteSize = frames * 4; }
         if (!ok) r = kAudioUnitErr_FailedInitialization;      /* the helper is gone */
     }
     for (int i = 0; i < a->nnotify; i++) { AudioUnitRenderActionFlags f = f0 | kAudioUnitRenderAction_PostRender; a->notify[i].inputProc(a->notify[i].inputProcRefCon, &f, ts, bus, frames, io); }

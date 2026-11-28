@@ -48,7 +48,7 @@ class MachO:
                     name = b[s:s + 16].rstrip(b'\0').decode()
                     addr, ssize, off, _, reloff, nreloc, fl, r1, r2 = struct.unpack_from('<IIIIIIIII', b, s + 32)
                     zero = (fl & 0xff) in (1, 12)                    # zero-fill: no bytes in the file
-                    code = seg == '__TEXT' and (fl & 0x80000400) and (fl & 0xff) == 0
+                    code = seg == '__TEXT' and (fl & 0x80000400) and (fl & 0xff) in (0, 0xb)   # regular or coalesced (__textcoal_nt: pc thunks)
                     self.sections.append((f'{seg},{name}', addr, ssize, 0 if zero else ssize, off, 0x20000000 if code else 0))
                     self.msects.append(dict(seg=seg, name=name, addr=addr, size=ssize, type=fl & 0xff, r1=r1, r2=r2))
                 if seg == '__TEXT':
@@ -465,13 +465,17 @@ class MRewriter(Rewriter):
         w(f'{self.prefix}_slots:\n')
         for a in sorted(img.slots):
             w(f'    .quad {self.prefix}_n{idx[img.slots[a][0]]}, {a:#x}\n')
-        w(f'{self.prefix}_exports:\n')
-        for n in sorted(img.exports):
-            if img.exports[n] in self.insns:
-                w(f'    .quad 0, {self.L(img.exports[n])}\n')
+        exps = [n for n in sorted(img.exports) if img.exports[n] in self.insns]
+        w('.section __TEXT,__cstring\n')
+        for k, n in enumerate(exps):
+            w(f'{self.prefix}_x{k}: .asciz "{n}"\n')
+        w(f'.data\n.p2align 3\n{self.prefix}_exports:\n')
+        for k, n in enumerate(exps):                                  # name, original address: other images bind to these
+            w(f'    .quad {self.prefix}_x{k}, {img.exports[n]:#x}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
         w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
-          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n')
+          f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots)}\n'
+          f'    .quad {self.prefix}_exports, {len(exps)}, {img.text_vmaddr:#x}\n')     # the image's own header is at its __TEXT address
         self.stats['stubs'] = ns
         self.stats['slots'] = len(img.slots)
 
@@ -504,6 +508,34 @@ def find_sdl_main(img, rw):
     return None
 
 
+def find_c_main(img, rw):
+    """A plain C or Cocoa program: its main, by symbol when the image has one, else the own-code call that start's
+    helper makes just before it calls exit (crt1: start -> _start -> exit(main(argc, argv, envp)))."""
+    for n, t, _, _, v in img.syms:
+        if n == '_main' and t & 0x0e == 0x0e and not t & 0xe0 and v in rw.insns:
+            return v
+    exits = {a for a, n in img.stubs.items() if n == '_exit'}
+
+    def calls(f):
+        out, a = [], f
+        for _ in range(600):
+            insn = rw.insns.get(a)
+            if insn is None or insn.mnemonic in ('ret', 'hlt'):
+                break
+            if insn.mnemonic == 'call' and insn.operands[0].type == X.X86_OP_IMM:
+                out.append(insn.operands[0].imm)
+            a += insn.size
+        return out
+    for f in [img.entry_rva] + calls(img.entry_rva)[:2]:
+        cs = calls(f)
+        for i, t in enumerate(cs):
+            if t in exits:
+                own = [c for c in cs[:i] if c not in img.stubs and not rw.is_pc_thunk(c) and c in rw.insns]
+                if own:
+                    return own[-1]
+    return None
+
+
 def main():
     img = MachO(sys.argv[1])
     if '--imports' in sys.argv:
@@ -530,7 +562,8 @@ def main():
         bad += len(v)
     print(f'  problems total: {bad}')
     m = find_sdl_main(img, rw)
-    print(f'  main: {m:#x} (SDL_main)' if m else f'  main: {img.entry_rva:#x} (entry)')
+    c = None if m or img.is_dylib else find_c_main(img, rw)
+    print(f'  main: {m:#x} (SDL_main)' if m else f'  main: {c:#x} (main)' if c else f'  main: {img.entry_rva or 0:#x} (entry)')
 
 
 if __name__ == '__main__':

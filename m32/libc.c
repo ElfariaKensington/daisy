@@ -216,7 +216,12 @@ MAC(srand)   { srand(a[0]); return 0; }
 
 /* ---- maths (results come back on the x87 stack) ---- */
 #define M1(n) MAC(n) { return ret_double(n(arg_double(a, 0))); }
-M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sqrt) M1(floor) M1(ceil) M1(fabs) M1(exp) M1(exp2) M1(log) M1(log10)
+M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sqrt) M1(floor) M1(ceil) M1(fabs) M1(exp) M1(exp2) M1(log) M1(log10) M1(round) M1(rint) M1(trunc)
+#define F1(n) MAC(n) { float f; memcpy(&f, a, 4); return ret_double(n(f)); }      /* float arguments are 4 bytes */
+F1(sinf) F1(cosf) F1(tanf) F1(sqrtf) F1(floorf) F1(ceilf) F1(fabsf) F1(roundf) F1(rintf) F1(truncf) F1(expf) F1(logf) F1(atanf)
+MAC(remainder) { return ret_double(remainder(arg_double(a, 0), arg_double(a, 2))); }
+MAC(powf)  { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(powf(x, y)); }
+MAC(atan2f) { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(atan2f(x, y)); }
 MAC(pow)   { return ret_double(pow(arg_double(a, 0), arg_double(a, 2))); }
 MAC(atan2) { return ret_double(atan2(arg_double(a, 0), arg_double(a, 2))); }
 MAC(fmod)  { return ret_double(fmod(arg_double(a, 0), arg_double(a, 2))); }

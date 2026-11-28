@@ -47,14 +47,29 @@ if [ -d "$MA/Contents/MacOS" ]; then
     D="$OUT/$t"; B=$(mktemp -d "${DAISY_TMP:-/tmp}/daisy.XXXXXX") || exit 1; : > "$B/build.log"
     echo "STAGE Reading $t"; echo "PROGRESS 5"
     main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MA/Contents/Info.plist" 2>/dev/null); ok=""; any32=""; has64=""
-    for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
-        [ -f "$x" ] || continue; ar=$(lipo -archs "$x" 2>/dev/null) || continue
-        case " $ar " in *" x86_64 "*|*" arm64 "*) has64=1; continue;; esac
-        case " $ar " in *" i386 "*) ;; *) continue;; esac
-        any32=1; thin="$B/thin"; case "$ar" in i386) cp "$x" "$thin";; *) lipo -thin i386 "$x" -o "$thin" || continue;; esac
-        echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
-        if MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ]; then ok=1; break; fi
-        rm -rf "$B/o"
+    # The libraries the app ships inside it (Frameworks): rewritten with the program, 32-bit Intel ones only.
+    libs=(); k=0; kind=""
+    while IFS= read -r f; do
+        ar=$(lipo -archs "$f" 2>/dev/null) || continue; case " $ar " in *" i386 "*) ;; *) continue;; esac
+        k=$((k + 1)); lt="$B/lib$k"; case "$ar" in i386) cp "$f" "$lt";; *) lipo -thin i386 "$f" -o "$lt" || continue;; esac; libs+=(--lib "$lt")
+    done < <(find "$MA/Contents/Frameworks" -type f -perm -u+x 2>/dev/null | grep -v '/Headers/\|/Resources/' | sort -u)
+    # First pass: an SDL game anywhere in the bundle (an SDL game often ships a Cocoa launcher as the bundle's main
+    # program). Second pass: the bundle's own program as a Cocoa or Carbon app, with its libraries.
+    for pass in sdl app; do
+        for x in "$MA/Contents/MacOS/$main" "$MA/Contents/MacOS"/*; do   # the bundle's own program first, then the others in it
+            [ -f "$x" ] || continue; ar=$(lipo -archs "$x" 2>/dev/null) || continue
+            case " $ar " in *" x86_64 "*|*" arm64 "*) has64=1; continue;; esac
+            case " $ar " in *" i386 "*) ;; *) continue;; esac
+            any32=1; thin="$B/thin"; case "$ar" in i386) cp "$x" "$thin";; *) lipo -thin i386 "$x" -o "$thin" || continue;; esac
+            echo "STAGE Rewriting $(basename "$x")"; echo "PROGRESS 15"
+            if [ $pass = sdl ]; then
+                M32_REQUIRE_SDL=1 MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; break 2; }
+            else
+                MACOSX_DEPLOYMENT_TARGET=13.0 "$PY" -I -B "$K/kit/tools/build_m32.py" "$thin" "$B/o" "${libs[@]}" >> "$B/build.log" 2>&1 && [ -x "$B/o/program" ] && { ok=1; kind=app; break 2; }
+                rm -rf "$B/o"; break                  # an app is its bundle's own program, not a helper beside it
+            fi
+            rm -rf "$B/o"
+        done
     done
     cp "$B/build.log" "$K/last-build.log" 2>/dev/null
     if [ -z "$ok" ]; then
@@ -64,14 +79,24 @@ if [ -d "$MA/Contents/MacOS" ]; then
     fi
     echo "STAGE Building the Mac app"; echo "PROGRESS 90"
     mkdir -p "$B/$n.app/Contents/MacOS" "$B/$n.app/Contents/Resources" "$B/data"
-    cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"; cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
-    printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"
+    if [ "$kind" = app ]; then       # a Cocoa or Carbon app: its own Info.plist (document types, main nib) and resources
+        cp -R "$MA/Contents/Resources/." "$B/$n.app/Contents/Resources/" 2>/dev/null; cp "$MA/Contents/Info.plist" "$B/$n.app/Contents/Info.plist"
+        plutil -convert xml1 "$B/$n.app/Contents/Info.plist" 2>/dev/null
+        for kv in "CFBundleExecutable string $n" "LSMinimumSystemVersion string 13.0"; do set -- $kv
+            /usr/libexec/PlistBuddy -c "Set :$1 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
+        done
+        /usr/libexec/PlistBuddy -c "Delete :LSRequiresCarbon" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
+    else
+        cp -R "$MA/Contents/Resources/." "$B/data/" 2>/dev/null
+        printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>daisy.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/></dict></plist>' "$n" "$n" "$n" > "$B/$n.app/Contents/Info.plist"
+    fi
     echo "STAGE Finishing"; echo "PROGRESS 97"
-    rm -rf "$B/o" "$B/thin" "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
+    rm -rf "$B/o" "$B/thin" "$B"/lib[0-9]* "$B/build.log" "$W"; [ -d "$D/data" ] && cp -Rn "$D/data/." "$B/data/" 2>/dev/null   # files the user added to data are kept
     rm -rf "$D"; mkdir -p "$OUT"; mv "$B" "$D"; chmod 755 "$D"; cd "$D" || exit 1
     [ "$n" = "$t" ] || mv "$n.app" "$t.app"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $t" "$t.app/Contents/Info.plist" >/dev/null 2>&1
-    [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
+    [ "$kind" != app ] && [ -f "$R/daisy.icns" ] && cp "$R/daisy.icns" "$t.app/Contents/Resources/" && /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string daisy' "$t.app/Contents/Info.plist" >/dev/null 2>&1
     strip -S "$t.app/Contents/MacOS/"* 2>/dev/null; install_app "$t" "$D"; exit 0
 fi
 echo "STAGE Unpacking $(basename "$1")"; echo "PROGRESS 2"

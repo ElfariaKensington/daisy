@@ -6,20 +6,30 @@ import os, re, subprocess
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H)
 from pe2mac.macho32 import MachO
 args = sys.argv[1:]; libs = []
+plugin = '--plugin' in args                     # a plug-in bundle: no main; the runtime's plug-in host drives it
+if plugin: args.remove('--plugin')
 while '--lib' in args:
     k = args.index('--lib'); libs.append(os.path.abspath(args[k + 1])); del args[k:k + 2]
 src, out = os.path.abspath(args[0]), os.path.abspath(args[1]); os.makedirs(out, exist_ok=True)
 images, flags, used, main_at, kind = [src] + libs, [], [], None, None
+next_base = 0x30000000                          # where images built to be moved (linked at address 0) are placed
 for k, path in enumerate(images):
-    r = subprocess.run([sys.executable, '-I', H + '/pe2mac/macho32.py', path, f'm{k}', f'{out}/m{k}.s'], capture_output=True, text=True)
+    slide = 0
+    if min(va for _, va, _, _, _ in MachO(path).segments) < 0x1000:
+        slide, next_base = next_base, next_base + 0x1000000
+    r = subprocess.run([sys.executable, '-I', H + '/pe2mac/macho32.py', path, f'm{k}', f'{out}/m{k}.s'] + (['--slide', hex(slide)] if slide else []), capture_output=True, text=True)
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode: sys.exit(1)
-    if k == 0:
+    if k == 0 and plugin:
+        main_at, kind = '0', 2
+    elif k == 0:
         m = re.search(r'main: (0x[0-9a-f]+) \((\w+)\)', r.stdout)
         if not m or m.group(2) not in ('SDL_main', 'main'): sys.exit('the program\'s main function was not found: not supported yet')
         if os.environ.get('M32_REQUIRE_SDL') and m.group(2) != 'SDL_main': sys.exit('not an SDL program (skipped on the first pass)')
         main_at, kind = m.group(1), 0 if m.group(2) == 'SDL_main' else 1
-    img = MachO(path)
+    img = MachO(path, slide)
+    if slide:                                   # the moved image's bytes, with its pointers adjusted
+        open(f'{out}/m{k}.img', 'wb').write(img.b); path = f'{out}/m{k}.img'
     with open(f'{out}/image{k}.s', 'w') as f:        # each original segment, at its original address, writable
         for i, (seg, vmaddr, vmsize, fileoff, filesize) in enumerate(img.segments):
             if any(vmaddr < b and a < vmaddr + vmsize for a, b in used):

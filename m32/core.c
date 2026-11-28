@@ -46,6 +46,13 @@ static uint32_t native_addr(const char *sym) {
     g_missing[g_nmissing] = sym; return A32(pe2_missing_tab + 16 * g_nmissing++);
 }
 
+uint32_t m32_native_addr(const char *sym) { return native_addr(sym); }
+uint32_t m32_export_addr(const char *sym) {          /* a function one of the rewritten images exports, at its original address */
+    for (const m32_mod *const *m = m32_modules; *m; m++)
+        for (uint64_t i = 0; i < (*m)->nexports; i++) if (!strcmp((*m)->exports[i].name, sym)) return (uint32_t)(*m)->exports[i].addr;
+    return 0;
+}
+
 /* ---- data the program imports by name: each is a variable in low memory ---- */
 static struct { const char *name; uint32_t addr; } g_data[64]; static int g_ndata;
 uint32_t m32_data(const char *name, uint32_t size) {
@@ -123,7 +130,7 @@ int main(int argc, char **argv) {
             *(uint32_t *)P(m->slots[i].addr) = v;
         }
     }
-    if (m32_main_kind) m32_objc_init();                              /* an SDL program's own Objective-C stub is not used */
+    if (m32_main_kind) m32_objc_init();       /* (kind 2, a plug-in, may carry Objective-C too) */                              /* an SDL program's own Objective-C stub is not used */
     if (g_nmissing && getenv("M32_TRACE")) for (uint32_t i = 0; i < g_nmissing; i++) fprintf(stderr, "m32: not implemented: %s\n", g_missing[i]);
     /* the program's files are in "data" next to the app; it starts there */
     char p[4096], real[4096]; uint32_t n = sizeof p;
@@ -140,6 +147,7 @@ int main(int argc, char **argv) {
     uint32_t *av = lo_alloc(4 * (argc + 1), 1);
     for (int i = 0; i < argc; i++) av[i] = A32(lo_strdup(argv[i]));
     uint32_t args[2] = {(uint32_t)argc, A32(av)};
+    if (m32_main_kind == 2) { extern int m32_plugin_host(void); fflush(0); int rc = m32_plugin_host(); fflush(0); return rc; }   /* a plug-in */
     if (!m32_main) m32_fatal("the program's main function was not found");
     uint64_t r = m32_call(m32_main, args, 2);
     fflush(0); return (int)r;

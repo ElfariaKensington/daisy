@@ -750,12 +750,19 @@ static void read_img(const m32_mod *m, objc_img *o) {
     const struct mach_header *h = P(m->header);
     if (!m->header || h->magic != MH_MAGIC) return;
     const uint8_t *lc = (const uint8_t *)(h + 1);
+    uint32_t slide = 0;                    /* an image the build moved: its load commands still give the old addresses */
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        const struct segment_command *sg = (const void *)lc;
+        if (sg->cmd == LC_SEGMENT && !strncmp(sg->segname, "__TEXT", 16)) slide = (uint32_t)m->header - sg->vmaddr;
+        lc += sg->cmdsize;
+    }
+    lc = (const uint8_t *)(h + 1);
     for (uint32_t i = 0; i < h->ncmds; i++) {
         const struct load_command *c = (const void *)lc;
         if (c->cmd == LC_SEGMENT) {
             const struct segment_command *sg = (const void *)c; const struct section *s = (const void *)(sg + 1);
             for (uint32_t k = 0; k < sg->nsects; k++, s++) {
-                span sp = {s->addr, s->size};
+                span sp = {s->addr + slide, s->size};
                 if (!strncmp(s->segname, "__OBJC", 16)) {
                     if (!strncmp(s->sectname, "__message_refs", 16)) o->mrefs = sp;
                     else if (!strncmp(s->sectname, "__cls_refs", 16)) o->crefs = sp;

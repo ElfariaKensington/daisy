@@ -26,7 +26,7 @@ INDIRECT_LOCAL, INDIRECT_ABS = 0x80000000, 0x40000000
 class MachO:
     """A thin 32-bit Mach-O image with the interface rewrite.Rewriter expects (addresses are the file's own: base 0)."""
 
-    def __init__(self, path):
+    def __init__(self, path, slide=0):
         self.path = path
         self.b = b = bytearray(open(path, 'rb').read())
         magic, cpu, _, ftype, ncmds, _, self.flags = struct.unpack_from('<IiiIIII', b, 0)
@@ -83,6 +83,8 @@ class MachO:
                         continue                                      # scattered: a difference of two addresses
                     if (info >> 25) & 3 == 2 and not (info >> 24) & 1 and (info >> 28) == 0:
                         self.relocs.add(addr)
+        if slide:
+            self.move(slide)
         # defined symbols in code: what other images and the loader may call by name
         code_sects = {i + 1 for i, s in enumerate(self.sections) if s[5]}
         self.exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and s in code_sects and not t & 0xe0}
@@ -97,6 +99,25 @@ class MachO:
                     n = self._indirect_name(s['r1'] + k)
                     if n:
                         self.slots[s['addr'] + 4 * k] = (n, s['type'] == S_LAZY)
+
+    def move(self, slide):
+        """Place an image that was built to be moved (a plug-in bundle, a library linked at address 0) 'slide' bytes
+        higher: every address it records moves, and each pointer its relocations name is adjusted in the bytes
+        (self.b, which the build then embeds instead of the file)."""
+        for a in self.relocs:
+            o = self.off(a)
+            if o is not None:
+                struct.pack_into('<I', self.b, o, (struct.unpack_from('<I', self.b, o)[0] + slide) & 0xffffffff)
+        self.relocs = {a + slide for a in self.relocs}
+        self.sections = [(n, va + slide, vs, rs, rp, ch) for n, va, vs, rs, rp, ch in self.sections]
+        for m in self.msects:
+            m['addr'] += slide
+        self.segments = [(sg, va + slide, vs, fo, fs) for sg, va, vs, fo, fs in self.segments]
+        self.text_vmaddr += slide
+        if self.entry_rva is not None:
+            self.entry_rva += slide
+        self.syms = [(n, t, sc, d, v + slide if t & 0x0e == 0x0e else v) for n, t, sc, d, v in self.syms]
+        self.slide = slide
 
     def _indirect_name(self, i):
         if i >= len(self.indirect) or self.indirect[i] & (INDIRECT_LOCAL | INDIRECT_ABS):
@@ -213,6 +234,9 @@ class MRewriter(Rewriter):
         # Candidates: pointers the image holds into its own code (relocations), then the code position-independent
         # sequences name: jump tables and function addresses formed from the function's own address.
         cands = {img.u32(r) for r in img.relocs if img.u32(r) is not None}
+        # A relocated word into code is a real pointer the linker recorded (a vtable entry, a callback): it is
+        # trusted like an address the code forms, even where the function keeps no frame pointer.
+        reloc_code = {c for c in cands if img.is_exec(c)}
         # Images linked for a fixed address list no such pointers, so every aligned word of data that holds a code
         # address is tried too. A wrong guess only decodes bytes nobody runs: data is never changed by this.
         lo, hi = img.text_range()
@@ -223,7 +247,7 @@ class MRewriter(Rewriter):
                 v = struct.unpack_from('<I', img.b, rp + k)[0]
                 if lo <= v < hi:
                     cands.add(v)
-        pointed = set()                 # addresses the code itself forms: trusted without a function start
+        pointed = set(reloc_code)       # addresses the code itself forms (or relocations name): trusted without a function start
         late = set()                    # data words that look like code addresses but not like function starts
         for _pass in range(12):
             pointed |= self.pic_targets(); cands |= pointed
@@ -586,7 +610,10 @@ def find_c_main(img, rw):
 
 
 def main():
-    img = MachO(sys.argv[1])
+    slide = 0
+    if '--slide' in sys.argv:
+        k = sys.argv.index('--slide'); slide = int(sys.argv[k + 1], 0); del sys.argv[k:k + 2]
+    img = MachO(sys.argv[1], slide)
     if '--imports' in sys.argv:
         by = {}
         for n in sorted({n for n in img.stubs.values() if n} | {n for n, _ in img.slots.values()}):

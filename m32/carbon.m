@@ -76,6 +76,24 @@ typedef struct cwin {
 static cwin *g_wins[256]; static int g_nwins;
 static cwin *win_of(uint32_t h) { cwin *c = P(h); return h && c->magic == (uint32_t)WIN_MAGIC && c->self == h ? c : NULL; }
 static cwin *target_win(uint32_t t) { uint32_t *p = P(t); if (!t || ((uintptr_t)HP(t) >> 32)) return NULL; return p[0] == (uint32_t)WIN_MAGIC + 1 ? win_of(p[1]) : NULL; }
+/* the plug-in editor's views and window (plugview.h, included at the end) */
+#define VIEW_MAGIC 0x6d333256u
+enum { VMAXH = 32 };
+typedef struct hview {
+    uint32_t magic, self;            /* the HIViewRef / ControlRef: this block's own low address */
+    uint32_t target[2];              /* {WIN_MAGIC + 2, view}: the view's event target */
+    struct hview *parent, *kid, *next;
+    cwin *win;                       /* set for a root view */
+    float x, y, w, h, bx, by;        /* frame in the parent, bounds origin */
+    int visible, refs;
+    uint32_t sig, id, refcon, features;
+    whandler hs[VMAXH]; int nh;
+    NSMutableString *text; int edit;  /* a text field (CreateEditUnicodeTextControl) */
+} hview;
+static cwin *g_pwin;                      /* the plug-in editor's window, when this process is a plug-in helper */
+static int g_dirty_present; static int32_t g_sx, g_sy;
+static hview *target_view(uint32_t t); static int pwin(uint32_t h);
+static void dirty_rect(cwin *c, float x, float y, float w, float h); static void pwin_resize(int w, int h); static void plug_present(int force);
 static CGFloat screen_h(void) { return NSScreen.screens.count ? NSScreen.screens[0].frame.size.height : 1080; }
 
 /* The program keeps the context QDBeginCGContext gave it (often for its whole run), so the context must never be
@@ -230,6 +248,12 @@ MAC(GetCurrentEventQueue)   { return PH(GetCurrentEventQueue()); }
 MAC(GetCurrentEventTime)    { return ret_double(GetCurrentEventTime()); }
 MAC(InstallEventHandler) {   /* (target, upp, count, specs, userData, EventHandlerRef *out) */
     cwin *c = target_win(a[0]); const uint32_t *sp = P(a[3]);
+    hview *tv = target_view(a[0]);
+    if (tv) {                       /* a view's handlers (plugview.h) */
+        for (uint32_t i = 0; i < a[2] && tv->nh < VMAXH; i++) tv->hs[tv->nh++] = (whandler){sp[2 * i], sp[2 * i + 1], a[1], a[4], 1};
+        if (a[5]) *(uint32_t *)P(a[5]) = 0x7d000000u | (A32(tv) & 0xffffff);
+        return 0;
+    }
     if (c) {
         uint32_t first = c->nh;
         for (uint32_t i = 0; i < a[2] && c->nh < MAXH; i++) c->hs[c->nh++] = (whandler){sp[2 * i], sp[2 * i + 1], a[1], a[4], 1};
@@ -293,6 +317,9 @@ MAC(SendEventToEventTarget) {
         return 0;
     }
     cwin *c = target_win(a[1]);
+    hview *tv = target_view(a[1]);
+    if (tv) { extern OSStatus m32_view_send(hview *v, EventRef ev); return (uint32_t)m32_view_send(tv, ev); }   /* plugview.h */
+    if (c && c == g_pwin) { extern OSStatus m32_pwin_send(cwin *c, EventRef ev); return (uint32_t)m32_pwin_send(c, ev); }
     if (c) return (uint32_t)m32_dispatch(c, ev);
     return (uint32_t)SendEventToEventTarget(ev, HP(a[1]));
 }
@@ -523,14 +550,14 @@ MAC(ShowWindow)             { cwin *c = win_of(a[0]); if (c) show(c); return 0; 
 MAC(HideWindow)             { cwin *c = win_of(a[0]); if (c) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
 MAC(TransitionWindow)       { cwin *c = win_of(a[0]); if (!c) return 0; if (a[2] == kWindowShowTransitionAction) show(c); else if (a[2] == kWindowHideTransitionAction) { [c->win orderOut:nil]; c->visible = 0; } return 0; }
 MAC(SelectWindow)           { cwin *c = win_of(a[0]); if (c) show(c); return 0; }
-MAC(IsWindowVisible)        { cwin *c = win_of(a[0]); return c && c->win.visible; }
+MAC(IsWindowVisible)        { cwin *c = win_of(a[0]); return c && (c->win.visible || pwin(a[0])); }
 MAC(SetWRefCon)             { cwin *c = win_of(a[0]); if (c) c->refcon = a[1]; return 0; }
 MAC(GetWRefCon)             { cwin *c = win_of(a[0]); return c ? c->refcon : 0; }
 MAC(GetWindowClass)         { cwin *c = win_of(a[0]); if (a[1]) *(uint32_t *)P(a[1]) = c ? c->wclass : 0; return c ? 0 : (uint32_t)errInvalidWindowRef; }
 MAC(ChangeWindowAttributes) { return 0; }
 MAC(RepositionWindow)       { return 0; }
 MAC(ValidWindowRect)        { return 0; }
-MAC(InvalWindowRect)        { cwin *c = win_of(a[0]); if (c) c->view.needsDisplay = YES; return 0; }
+MAC(InvalWindowRect)        { cwin *c = win_of(a[0]); const int16_t *r = P(a[1]); if (pwin(a[0])) { if (r) dirty_rect(c, r[1], r[0], r[3] - r[1], r[2] - r[0]); else dirty_rect(c, 0, 0, c->w, c->h); } else if (c) c->view.needsDisplay = YES; return 0; }
 MAC(BeginUpdate)            { return 0; }
 MAC(EndUpdate)              { return 0; }
 MAC(SetPort)                { return 0; }
@@ -544,6 +571,7 @@ MAC(GetFrontWindowOfClass)  { for (NSWindow *w in [NSApp orderedWindows]) { cwin
 MAC(GetUserFocusWindow)     { cwin *c = cwin_of_nswindow(NSApp.keyWindow); return c ? c->self : 0; }
 MAC(GetWindowBounds) {      /* (window, region, Rect *out) in global coordinates */
     cwin *c = win_of(a[0]); int16_t *r = P(a[2]); if (!c || !r) return (uint32_t)errInvalidWindowRef;
+    if (pwin(a[0])) { r[0] = (int16_t)g_sy; r[1] = (int16_t)g_sx; r[2] = (int16_t)(g_sy + c->h); r[3] = (int16_t)(g_sx + c->w); return 0; }   /* the editor: where the host's view is */
     CGFloat sh = screen_h(); NSRect fr = c->win.frame, cr = [c->win contentRectForFrameRect:fr];
     NSRect use = a[1] == kWindowContentRgn || a[1] == kWindowGlobalPortRgn ? cr : fr;
     if (a[1] == kWindowTitleBarRgn) use = NSMakeRect(fr.origin.x, NSMaxY(cr), fr.size.width, NSMaxY(fr) - NSMaxY(cr));
@@ -558,7 +586,7 @@ MAC(SetWindowBounds) {
 }
 MAC(MoveWindowStructure)    { cwin *c = win_of(a[0]); if (c) [c->win setFrameTopLeftPoint:NSMakePoint((int16_t)a[1], screen_h() - (int16_t)a[2])]; return 0; }
 MAC(MoveWindow)             { cwin *c = win_of(a[0]); if (c) { NSRect cr = [c->win contentRectForFrameRect:c->win.frame]; cr.origin = NSMakePoint((int16_t)a[1], screen_h() - (int16_t)a[2] - cr.size.height); [c->win setFrame:[c->win frameRectForContentRect:cr] display:YES]; } return 0; }
-MAC(SizeWindow)             { cwin *c = win_of(a[0]); if (c) { NSPoint tl = NSMakePoint(NSMinX(c->win.frame), NSMaxY(c->win.frame)); [c->win setContentSize:NSMakeSize((int16_t)a[1], (int16_t)a[2])]; [c->win setFrameTopLeftPoint:tl]; make_backing(c, (int16_t)a[1], (int16_t)a[2]); } return 0; }
+MAC(SizeWindow)             { cwin *c = win_of(a[0]); if (pwin(a[0])) { pwin_resize((int16_t)a[1], (int16_t)a[2]); return 0; } if (c) { NSPoint tl = NSMakePoint(NSMinX(c->win.frame), NSMaxY(c->win.frame)); [c->win setContentSize:NSMakeSize((int16_t)a[1], (int16_t)a[2])]; [c->win setFrameTopLeftPoint:tl]; make_backing(c, (int16_t)a[1], (int16_t)a[2]); } return 0; }
 MAC(GetPortBounds)          { cwin *c = win_of(a[0]); int16_t *r = P(a[1]); if (r) { r[0] = r[1] = 0; r[2] = c ? c->h : 0; r[3] = c ? c->w : 0; } return a[1]; }
 /* the port's drawing context: the window's bitmap, origin at the bottom left like a Carbon port's CG context */
 static cwin *cwin_of_ctx(CGContextRef g) { for (int i = 0; i < g_nwins; i++) if (g_wins[i]->ctx == g) return g_wins[i]; return NULL; }
@@ -567,19 +595,15 @@ MAC(QDBeginCGContext) {
     CGContextSaveGState(c->ctx); CGContextTranslateCTM(c->ctx, 0, c->bh - c->h); CGContextClipToRect(c->ctx, CGRectMake(0, 0, c->w, c->h));
     *(uint32_t *)P(a[1]) = H(c->ctx); return 0;
 }
-MAC(QDEndCGContext)         { cwin *c = win_of(a[0]); CGContextRef g = a[1] ? O(*(uint32_t *)P(a[1])) : NULL; if (g) CGContextRestoreGState(g); if (c) c->view.needsDisplay = YES; return 0; }
-MAC(CGContextSynchronize)   { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c) c->view.needsDisplay = YES; else CGContextSynchronize(g); return 0; }
-MAC(CGContextFlush)         { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c) [c->view display]; else CGContextFlush(g); return 0; }
+MAC(QDEndCGContext)         { cwin *c = win_of(a[0]); CGContextRef g = a[1] ? O(*(uint32_t *)P(a[1])) : NULL; if (g) CGContextRestoreGState(g); if (c) c->view.needsDisplay = YES; if (c && c == g_pwin) g_dirty_present = 1; return 0; }
+MAC(CGContextSynchronize)   { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c && c == g_pwin) g_dirty_present = 1; if (c) c->view.needsDisplay = YES; else CGContextSynchronize(g); return 0; }
+MAC(CGContextFlush)         { CGContextRef g = CGC(0); cwin *c = cwin_of_ctx(g); if (c && c == g_pwin) { g_dirty_present = 1; plug_present(0); } if (c) [c->view display]; else CGContextFlush(g); return 0; }
 MAC(HIViewDrawCGImage) {    /* (context, const HIRect *, image): drawn upright in a flipped context */
     CGContextRef g = CGC(0); const float *r = P(a[1]); CGImageRef img = O(a[2]); if (!g || !r || !img) return (uint32_t)paramErr;
     CGContextSaveGState(g); CGContextTranslateCTM(g, r[0], r[1] + r[3]); CGContextScaleCTM(g, 1, -1);
     CGContextDrawImage(g, CGRectMake(0, 0, r[2], r[3]), img); CGContextRestoreGState(g); return 0;
 }
 /* the about box and other nib-made dialogs are not built: their views are absent */
-MAC(HIViewGetRoot)          { return 0; }
-MAC(HIViewFindByID)         { if (a[3]) *(uint32_t *)P(a[3]) = 0; return (uint32_t)errUnknownControl; }   /* (root, HIViewID by value, out) */
-MAC(GetControlByID)         { if (a[2]) *(uint32_t *)P(a[2]) = 0; return (uint32_t)errUnknownControl; }
-MAC(SetControlData)         { return (uint32_t)errUnknownControl; }
 MAC(HITextViewGetTXNObject) { return 0; }
 MAC(TXNSetTypeAttributes)   { return (uint32_t)paramErr; }
 
@@ -825,3 +849,5 @@ int m32_carbon_shot(const char *path) {
     return 0;
 }
 __attribute__((constructor)) static void carbon_trace_init(void) { g_ctrace = getenv("M32_TRACE") != NULL; }
+
+#include "plugview.h"

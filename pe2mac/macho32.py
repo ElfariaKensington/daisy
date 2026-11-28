@@ -37,12 +37,14 @@ class MachO:
         self.sections, self.msects, self.dylibs, self.segments = [], [], [], []
         self.entry_rva = None
         sym = dys = None
+        seg_order, dyld_info = [], None
         o = 28
         for _ in range(ncmds):
             cmd, size = struct.unpack_from('<II', b, o)
             if cmd == 1:                                              # LC_SEGMENT
                 seg = b[o + 8:o + 24].rstrip(b'\0').decode()
                 vmaddr, vmsize, fileoff, filesize, _, initprot, nsects, _ = struct.unpack_from('<IIIIiiII', b, o + 24)
+                seg_order.append(vmaddr)
                 for i in range(nsects):
                     s = o + 56 + 68 * i
                     name = b[s:s + 16].rstrip(b'\0').decode()
@@ -59,6 +61,8 @@ class MachO:
                 sym = struct.unpack_from('<IIII', b, o + 8)           # symoff nsyms stroff strsize
             elif cmd == 0xb:
                 dys = struct.unpack_from('<18I', b, o + 8)
+            elif cmd in (0x22, 0x80000022):                           # LC_DYLD_INFO(_ONLY): rebase and bind opcodes (10.6 and later)
+                dyld_info = struct.unpack_from('<10I', b, o + 8)
             elif cmd == 5:                                            # LC_UNIXTHREAD: eip is the 11th register
                 self.entry_rva = struct.unpack_from('<I', b, o + 16 + 4 * 10)[0]
             elif cmd == 0x80000028:                                   # LC_MAIN: file offset of main
@@ -86,6 +90,8 @@ class MachO:
         # words that hold another image's symbol plus an addend (C++ type_info vtables, pure-virtual slots): bound by
         # adding the symbol's address at load (r_extern relocations of the dynamic symbol table)
         self.xrelocs = {}
+        if dyld_info:
+            self._dyld_info(b, dyld_info, seg_order)
         if dys:
             for i in range(dys[15]):
                 addr, info = struct.unpack_from('<II', b, dys[14] + 8 * i)
@@ -110,6 +116,68 @@ class MachO:
                     n = self._indirect_name(s['r1'] + k)
                     if n:
                         self.slots[s['addr'] + 4 * k] = (n, s['type'] == S_LAZY)
+
+    def _dyld_info(self, b, info, segs):
+        """An image linked for 10.6 or later records its fix-ups as dyld opcodes instead of relocations: rebases (its
+        own pointers, which move with it) join self.relocs, and binds of data words (not the indirect pointer
+        tables, which the stubs cover) join self.xrelocs with their addend written into the word."""
+        rebase_off, rebase_size, bind_off, bind_size = info[0], info[1], info[2], info[3]
+        def uleb(p):
+            v = sh = 0
+            while True:
+                c = b[p]; p += 1; v |= (c & 0x7f) << sh; sh += 7
+                if not c & 0x80: return v, p
+        def sleb(p):
+            v = sh = 0
+            while True:
+                c = b[p]; p += 1; v |= (c & 0x7f) << sh; sh += 7
+                if not c & 0x80:
+                    if c & 0x40: v -= 1 << sh
+                    return v, p
+        p, end, seg, off, typ = rebase_off, rebase_off + rebase_size, 0, 0, 1
+        def rebase():
+            if typ == 1 and seg < len(segs): self.relocs.add((segs[seg] + off) & 0xffffffff)
+        while p < end:
+            c = b[p]; p += 1; op, imm = c & 0xf0, c & 0x0f
+            if op == 0x00: break
+            elif op == 0x10: typ = imm
+            elif op == 0x20: seg = imm; off, p = uleb(p)
+            elif op == 0x30: v, p = uleb(p); off += v
+            elif op == 0x40: off += imm * 4
+            elif op == 0x50:
+                for _ in range(imm): rebase(); off += 4
+            elif op == 0x60:
+                n, p = uleb(p)
+                for _ in range(n): rebase(); off += 4
+            elif op == 0x70: rebase(); v, p = uleb(p); off += v + 4
+            elif op == 0x80:
+                n, p = uleb(p); skip, p = uleb(p)
+                for _ in range(n): rebase(); off += skip + 4
+            else: break
+        tables = [(s['addr'], s['addr'] + s['size']) for s in self.msects if s['type'] in (6, 7, 8)]   # pointer tables, stubs
+        p, end, seg, off, name, addend = bind_off, bind_off + bind_size, 0, 0, None, 0
+        def bind():
+            a = (segs[seg] + off) & 0xffffffff if seg < len(segs) else None
+            if a is None or name is None or any(lo <= a < hi for lo, hi in tables): return
+            o = self.off(a)
+            if o is not None: struct.pack_into('<I', b, o, addend & 0xffffffff)
+            self.xrelocs[a] = name
+        while p < end:
+            c = b[p]; p += 1; op, imm = c & 0xf0, c & 0x0f
+            if op == 0x00: continue                                   # DONE ends one bind (lazy tables repeat it)
+            elif op in (0x10, 0x30, 0x50): pass
+            elif op == 0x20: _, p = uleb(p)
+            elif op == 0x40: q = b.index(b'\0', p); name = b[p:q].decode('latin1'); p = q + 1
+            elif op == 0x60: addend, p = sleb(p)
+            elif op == 0x70: seg = imm; off, p = uleb(p)
+            elif op == 0x80: v, p = uleb(p); off = (off + v) & 0xffffffff
+            elif op == 0x90: bind(); off += 4
+            elif op == 0xa0: bind(); v, p = uleb(p); off = (off + v + 4) & 0xffffffff
+            elif op == 0xb0: bind(); off += imm * 4 + 4
+            elif op == 0xc0:
+                n, p = uleb(p); skip, p = uleb(p)
+                for _ in range(n): bind(); off += skip + 4
+            else: break
 
     def move(self, slide):
         """Place an image that was built to be moved (a plug-in bundle, a library linked at address 0) 'slide' bytes
@@ -239,6 +307,13 @@ class MRewriter(Rewriter):
     def discover(self):
         img = self.pe
         seeds = ([img.entry_rva] if img.entry_rva is not None else []) + list(img.exports.values())
+        # static initializers and finalizers (C++ globals): only their tables point at them, and the runtime calls
+        # every entry (core.c run_initializers), so each is code to rewrite
+        for name, va, vs, rs, rp, _ in img.sections:
+            if name.endswith(('__mod_init_func', '__mod_term_func')):
+                for k in range(0, rs - 3, 4):
+                    t = struct.unpack_from('<I', img.b, rp + k)[0]
+                    if img.is_exec(t): seeds.append(t)
         self.entries.update(seeds)
         for s in seeds:
             self.commit(self.decode_from(s))

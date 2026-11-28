@@ -321,8 +321,9 @@ MAC(TickCount)       { return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 MAC(SysBeep)         { NSBeep(); return 0; }
 
 /* ---- CoreFoundation ---- */
-MAC(CFRelease)       { if (a[0]) CFRelease(CF(a[0])); return 0; }
-MAC(CFRetain)        { if (a[0]) CFRetain(CF(a[0])); return a[0]; }
+int m32_view_release(uint32_t h), m32_view_retain(uint32_t h);   /* a plug-in editor's views are released like CF objects (plugview.h) */
+MAC(CFRelease)       { if (a[0] && !m32_view_release(a[0])) CFRelease(CF(a[0])); return 0; }
+MAC(CFRetain)        { if (a[0] && !m32_view_retain(a[0])) CFRetain(CF(a[0])); return a[0]; }
 MAC(CFGetTypeID)     { return (uint32_t)CFGetTypeID(CF(a[0])); }
 MAC(CFStringGetTypeID) { return (uint32_t)CFStringGetTypeID(); }
 MAC(CFDataGetTypeID) { return (uint32_t)CFDataGetTypeID(); }

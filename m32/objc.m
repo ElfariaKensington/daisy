@@ -950,6 +950,7 @@ uint32_t m32_objc_data(const char *name) {
     if (strstr(n, "CallBacks")) {           /* a table of CF callbacks: the CF natives recognise its address */
         uint32_t *v = lo_alloc(32, 1); v[7] = 0x6d333262; memcpy(v, &p, 8); return A32(v);
     }
+    if (!strncmp(n, "kHIView", 7) && strstr(n, "ID")) { uint32_t *v = lo_alloc(16, 1); memcpy(v, p, 8); return A32(v); }   /* an HIViewID {signature, id}, as it is */
     if (strstr(n, "VersionNumber")) { double *d = lo_alloc(16, 1); *d = *(double *)p; return A32(d); }
     if (strstr(n, "Zero")) return A32(lo_alloc(32, 1));     /* NSZeroRect, NSZeroPoint, NSZeroSize */
     uint32_t *v = lo_alloc(16, 1); *v = H(*(id *)p);         /* the rest are objects (strings, mostly) */

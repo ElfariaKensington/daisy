@@ -2,7 +2,7 @@
 import sys, os, re, glob, subprocess
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 have = set()
-for f in glob.glob(H + '/m32/*.c') + glob.glob(H + '/m32/*.m'):
+for f in glob.glob(H + '/m32/*.c') + glob.glob(H + '/m32/*.m') + glob.glob(H + '/m32/*.h'):
     t = open(f).read(); have |= set(re.findall(r'^MAC\((\w+)\)', t, re.M))
     for m in re.finditer(r'^[MC]1\(.*$', t, re.M): have |= set(re.findall(r'[MC]1\((\w+)\)', m.group(0)))
     have |= set(re.findall(r'"_(\w+)"', t[t.find('is_data'):t.find('is_data') + 900])) if 'is_data' in t else set()
